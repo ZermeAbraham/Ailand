@@ -1,0 +1,621 @@
+"""Servicio de Gemini vía API multimodal (sin ventana web en 2º plano)."""
+
+from __future__ import annotations
+
+import base64
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from PySide6.QtCore import QObject, Signal
+
+from app.http_client import HttpClientError, http_get_json, http_post_json, http_post_sse
+from app.storage import StorageManager
+
+log = logging.getLogger("ailand.gemini")
+
+
+def build_gemini_payload(
+    history: list[dict[str, str]],
+    prompt: str,
+    image_path: str = "",
+    system_instruction: str = "",
+    model: str = "",
+    quick_mode: bool = False,
+) -> dict[str, Any]:
+    """Construye el JSON compatible con Gemini generateContent API (texto + imagen opcional)."""
+    contents: list[dict[str, Any]] = []
+    for msg in history[-10:]:
+        role = "model" if msg.get("role") == "model" else "user"
+        txt = (msg.get("text") or "").strip()
+        if txt:
+            contents.append({"role": role, "parts": [{"text": txt}]})
+
+    parts: list[dict[str, Any]] = []
+    if image_path and Path(image_path).is_file():
+        raw = Path(image_path).read_bytes()
+        ext = Path(image_path).suffix.lower()
+        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": mime,
+                    "data": base64.b64encode(raw).decode("ascii"),
+                }
+            }
+        )
+    parts.append({"text": prompt})
+    contents.append({"role": "user", "parts": parts})
+
+    payload: dict[str, Any] = {"contents": contents}
+    if system_instruction.strip():
+        payload["system_instruction"] = {"parts": [{"text": system_instruction.strip()}]}
+
+    gen_cfg: dict[str, Any] = {}
+    if quick_mode:
+        gen_cfg["maxOutputTokens"] = 512
+
+    model_low = (model or "").strip().lower()
+    if model_low.startswith("models/"):
+        model_low = model_low[len("models/") :]
+    if model_low.startswith("gemini-3"):
+        level = "minimal" if "flash-lite" in model_low else "low"
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
+
+    if gen_cfg:
+        payload["generationConfig"] = gen_cfg
+    return payload
+
+
+class GeminiService(QObject):
+    """Gestiona consultas por API a Gemini (chat completo y consulta rápida en píldora)."""
+
+    response_ready = Signal(str, str)        # reply_text, model_used
+    error_occurred = Signal(str)
+    stream_chunk = Signal(str, str)          # accumulated_text, model_used
+    quick_response_ready = Signal(str, str)  # reply_text, model_used
+    quick_error_occurred = Signal(str)
+    quick_stream_chunk = Signal(str, str)    # accumulated_text, model_used
+    model_changed = Signal(str)
+    models_updated = Signal()
+
+    DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+    DEFAULT_MODELS = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    ]
+
+    MODEL_META: dict[str, tuple[str, str]] = {
+        "gemini-3.5-flash-lite": ("3.5 Flash-Lite", "Ultrarrápido • Gratis en AI Studio"),
+        "gemini-3.8-flash": ("3.8 Flash", "Inteligente • Gratis en AI Studio"),
+        "gemini-2.5-flash-lite": ("2.5 Flash-Lite", "Ligero"),
+        "gemini-2.5-flash": ("2.5 Flash", "Equilibrado"),
+    }
+
+    DEPRECATED_MODEL_MIGRATIONS: dict[str, str] = {
+        "gemini-2.0-flash": "gemini-3.5-flash-lite",
+        "gemini-2.0-flash-001": "gemini-3.5-flash-lite",
+        "gemini-2.0-flash-exp": "gemini-3.5-flash-lite",
+        "gemini-2.0-flash-lite": "gemini-3.5-flash-lite",
+        "gemini-2.0-flash-lite-001": "gemini-3.5-flash-lite",
+        "gemini-1.5-flash": "gemini-3.5-flash-lite",
+        "gemini-1.5-pro": "gemini-3.5-flash-lite",
+        "gemini-1.0-pro": "gemini-3.5-flash-lite",
+    }
+
+    def __init__(self, storage: StorageManager, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self.storage = storage
+        self._lock = threading.Lock()
+        self._generation_id = 0
+        rows = self.storage.list_gemini_messages(limit=80)
+        self.history: list[dict[str, str]] = [
+            {
+                "role": str(r.get("role", "user")),
+                "text": str(r.get("text", "")),
+                "model": str(r.get("model", "")),
+            }
+            for r in rows
+            if str(r.get("text", "")).strip()
+        ]
+        self._discovered_models: list[tuple[str, str, str]] = []
+        self._models_refreshed_once = False
+        self._models_refreshing = False
+
+    @staticmethod
+    def _normalize_model_id(model_id: str) -> str:
+        clean = (model_id or "").strip()
+        if clean.startswith("models/"):
+            clean = clean[len("models/") :]
+        return clean
+
+    @classmethod
+    def short_model_label(cls, model_id: str) -> str:
+        clean = cls._normalize_model_id(model_id)
+        meta = cls.MODEL_META.get(clean)
+        if meta:
+            return meta[0]
+        if not clean:
+            return cls.MODEL_META[cls.DEFAULT_MODEL][0]
+        pretty = clean
+        if pretty.startswith("gemini-"):
+            pretty = pretty[len("gemini-") :]
+        if pretty.endswith("-preview"):
+            pretty = pretty[: -len("-preview")]
+        return " ".join(part.capitalize() for part in pretty.split("-") if part) or clean
+
+    def get_api_key(self) -> str:
+        saved = str(self.storage.get_setting("gemini_api_key", "") or "").strip()
+        if saved:
+            return saved
+        return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+
+    def set_api_key(self, key: str) -> None:
+        self.storage.set_setting("gemini_api_key", key.strip())
+
+    def get_model(self) -> str:
+        raw = str(self.storage.get_setting("gemini_model", self.DEFAULT_MODEL) or "")
+        clean = self._normalize_model_id(raw)
+        if not clean:
+            clean = self.DEFAULT_MODEL
+        migrated = self.DEPRECATED_MODEL_MIGRATIONS.get(clean)
+        if migrated:
+            log.info("Migrando modelo Gemini obsoleto '%s' -> '%s'", clean, migrated)
+            self.storage.set_setting("gemini_model", migrated)
+            return migrated
+        return clean
+
+    def set_model(self, model: str) -> None:
+        clean = self._normalize_model_id(model)
+        if not clean:
+            return
+        clean = self.DEPRECATED_MODEL_MIGRATIONS.get(clean, clean)
+        self.storage.set_setting("gemini_model", clean)
+        self.model_changed.emit(clean)
+
+    def get_available_models(self) -> list[tuple[str, str, str]]:
+        """Devuelve [(model_id, short_label, description)] priorizando modelos activos."""
+        with self._lock:
+            discovered = list(self._discovered_models)
+
+        seen: set[str] = set()
+        merged: list[tuple[str, str, str]] = []
+        if discovered:
+            by_id = {mid: (mid, short, desc) for mid, short, desc in discovered}
+            if self.DEFAULT_MODEL in by_id:
+                merged.append(by_id[self.DEFAULT_MODEL])
+                seen.add(self.DEFAULT_MODEL)
+            for mid, short, desc in discovered:
+                if mid not in seen:
+                    merged.append((mid, short, desc))
+                    seen.add(mid)
+            for mid in self.DEFAULT_MODELS:
+                if mid not in seen and mid == self.DEFAULT_MODEL:
+                    short, desc = self.MODEL_META[mid]
+                    merged.insert(0, (mid, short, desc))
+                    seen.add(mid)
+        else:
+            for mid in self.DEFAULT_MODELS:
+                short, desc = self.MODEL_META.get(mid, (self.short_model_label(mid), ""))
+                merged.append((mid, short, desc))
+                seen.add(mid)
+
+        cur = self.get_model()
+        if cur and cur not in seen:
+            short, desc = self.MODEL_META.get(cur, (self.short_model_label(cur), "Activo"))
+            merged.append((cur, short, desc))
+        return merged
+
+    def refresh_available_models(self, force: bool = False) -> None:
+        api_key = self.get_api_key()
+        if not api_key:
+            return
+        with self._lock:
+            if self._models_refreshing or (self._models_refreshed_once and not force):
+                return
+            self._models_refreshing = True
+
+        threading.Thread(
+            target=self._fetch_models_worker,
+            args=(api_key,),
+            daemon=True,
+        ).start()
+
+    @classmethod
+    def _filter_models_response(cls, data: dict[str, Any]) -> list[tuple[str, str, str]]:
+        models_raw = data.get("models") or []
+        excluded_tokens = (
+            "embedding",
+            "imagen",
+            "veo",
+            "tts",
+            "aqa",
+            "audio",
+            "live",
+            "robotics",
+            "computer-use",
+            "customtools",
+        )
+        legacy_prefixes = ("gemini-1.0", "gemini-1.5", "gemini-2.0")
+        out: list[tuple[str, str, str]] = []
+        for entry in models_raw:
+            name = str(entry.get("name") or "")
+            if not name.startswith("models/gemini-"):
+                continue
+            methods = entry.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            mid = cls._normalize_model_id(name)
+            low = mid.lower()
+            if low in cls.DEPRECATED_MODEL_MIGRATIONS or low.startswith(legacy_prefixes):
+                continue
+            if any(tok in low for tok in excluded_tokens):
+                continue
+            meta = cls.MODEL_META.get(mid)
+            short = meta[0] if meta else cls.short_model_label(mid)
+            desc = meta[1] if meta else str(entry.get("displayName") or "")[:42]
+            out.append((mid, short, desc))
+
+        def _rank(item: tuple[str, str, str]) -> tuple[int, str]:
+            mid_l = item[0].lower()
+            if mid_l == "gemini-3.5-flash-lite":
+                return (0, mid_l)
+            if mid_l == "gemini-3.8-flash":
+                return (1, mid_l)
+            if "flash-lite" in mid_l:
+                return (2, mid_l)
+            if "flash" in mid_l:
+                return (3, mid_l)
+            return (4, mid_l)
+
+        out.sort(key=_rank)
+        return out
+
+    def _fetch_models_worker(self, api_key: str) -> None:
+        try:
+            _st, data = http_get_json(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"pageSize": 100},
+                headers={"x-goog-api-key": api_key},
+                timeout=8.0,
+            )
+            parsed = self._filter_models_response(data)
+            with self._lock:
+                self._discovered_models = parsed
+                self._models_refreshed_once = True
+            if parsed:
+                self.models_updated.emit()
+        except Exception as exc:
+            log.info("No se pudo refrescar catálogo de modelos Gemini: %s", exc)
+        finally:
+            with self._lock:
+                self._models_refreshing = False
+
+    def clear_history(self) -> None:
+        with self._lock:
+            self._generation_id += 1
+            self.history.clear()
+        self.storage.clear_gemini_messages()
+
+    def ask(
+        self,
+        prompt: str,
+        image_path: str = "",
+        system_context: str = "",
+        quick_mode: bool = False,
+    ) -> None:
+        clean = prompt.strip()
+        if not clean:
+            return
+        api_key = self.get_api_key()
+        if not api_key:
+            msg = "Configura tu API Key de Google AI Studio en Configuración → Integraciones."
+            if quick_mode:
+                self.quick_error_occurred.emit(msg)
+            else:
+                self.error_occurred.emit(msg)
+            return
+
+        model = self.get_model()
+        with self._lock:
+            gen_id = self._generation_id
+            history_snapshot = list(self.history)
+            self.history.append({"role": "user", "text": clean})
+
+        threading.Thread(
+            target=self._ask_worker,
+            args=(gen_id, api_key, model, history_snapshot, clean, image_path, system_context, quick_mode),
+            daemon=True,
+        ).start()
+
+    def ask_quick(self, prompt: str, system_context: str = "") -> None:
+        self.ask(prompt, image_path="", system_context=system_context, quick_mode=True)
+
+    def _emit_error(self, message: str, quick_mode: bool) -> None:
+        if quick_mode:
+            self.quick_error_occurred.emit(message)
+        else:
+            self.error_occurred.emit(message)
+
+    @staticmethod
+    def _strip_thinking_config(payload: dict[str, Any]) -> dict[str, Any]:
+        if "generationConfig" not in payload or "thinkingConfig" not in payload["generationConfig"]:
+            return payload
+        stripped = dict(payload)
+        gen_cfg = dict(payload["generationConfig"])
+        gen_cfg.pop("thinkingConfig", None)
+        if gen_cfg:
+            stripped["generationConfig"] = gen_cfg
+        else:
+            stripped.pop("generationConfig", None)
+        return stripped
+
+    def _post_generate_content(
+        self,
+        api_key: str,
+        model: str,
+        payload: dict[str, Any],
+        timeout: float = 28.0,
+    ) -> dict[str, Any]:
+        clean = self._normalize_model_id(model)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean}:generateContent"
+        try:
+            _status, data = http_post_json(url, payload, headers={"x-goog-api-key": api_key}, timeout=timeout)
+            return data
+        except HttpClientError as exc:
+            if self._is_thinking_config_error(exc):
+                stripped = self._strip_thinking_config(payload)
+                if stripped is not payload:
+                    _status, data = http_post_json(url, stripped, headers={"x-goog-api-key": api_key}, timeout=timeout)
+                    return data
+            raise
+
+    def _stream_generate_content(
+        self,
+        api_key: str,
+        model: str,
+        payload: dict[str, Any],
+        timeout: float,
+        gen_id: int,
+        quick_mode: bool,
+    ) -> str:
+        clean = self._normalize_model_id(model)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean}:streamGenerateContent?alt=sse"
+        headers = {"x-goog-api-key": api_key}
+
+        def _consume_sse(req_payload: dict[str, Any]) -> str:
+            acc_parts: list[str] = []
+            last_emit_mono = 0.0
+            first_emitted = False
+            for chunk in http_post_sse(url, req_payload, headers=headers, timeout=timeout):
+                with self._lock:
+                    if gen_id != self._generation_id:
+                        return ""
+                candidates = chunk.get("candidates") or []
+                if not candidates:
+                    continue
+                parts = candidates[0].get("content", {}).get("parts", [])
+                chunk_txt = "".join(
+                    p.get("text", "") for p in parts if p.get("text") and not p.get("thought")
+                )
+                if not chunk_txt:
+                    continue
+                acc_parts.append(chunk_txt)
+                now = time.monotonic()
+                if not first_emitted or (now - last_emit_mono) >= 0.035:
+                    first_emitted = True
+                    last_emit_mono = now
+                    acc_str = "".join(acc_parts).strip()
+                    if acc_str:
+                        if quick_mode:
+                            self.quick_stream_chunk.emit(acc_str, clean)
+                        else:
+                            self.stream_chunk.emit(acc_str, clean)
+            return "".join(acc_parts).strip()
+
+        try:
+            reply = _consume_sse(payload)
+        except HttpClientError as exc:
+            if self._is_thinking_config_error(exc):
+                stripped = self._strip_thinking_config(payload)
+                if stripped is not payload:
+                    reply = _consume_sse(stripped)
+                else:
+                    raise
+            else:
+                raise
+
+        if not reply:
+            with self._lock:
+                if gen_id != self._generation_id:
+                    return ""
+            data = self._post_generate_content(api_key, clean, payload, timeout=timeout)
+            candidates = data.get("candidates") or []
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts", [])
+                reply = "\n".join(
+                    p.get("text", "") for p in parts if p.get("text") and not p.get("thought")
+                ).strip()
+        return reply
+
+    @staticmethod
+    def _is_thinking_config_error(exc: HttpClientError) -> bool:
+        if exc.status_code != 400:
+            return False
+        low = (exc.message or "").lower()
+        return "thinking" in low or "unknown name" in low
+
+    @staticmethod
+    def _is_model_unavailable_error(exc: HttpClientError) -> bool:
+        if exc.status_code not in (400, 404):
+            return False
+        low = (exc.message or "").lower()
+        return any(
+            tok in low
+            for tok in (
+                "no longer available",
+                "not found",
+                "not supported for generatecontent",
+                "deprecated",
+            )
+        )
+
+    @classmethod
+    def _should_fallback_model(cls, exc: HttpClientError) -> bool:
+        if cls._is_model_unavailable_error(exc):
+            return True
+        if exc.status_code in (403, 429):
+            return True
+        if exc.status_code == 0 and "timed out" in (exc.message or "").lower():
+            return True
+        return False
+
+    def _discover_fallback_model(self, api_key: str, failed_model: str) -> Optional[str]:
+        failed = self._normalize_model_id(failed_model)
+        if failed != self.DEFAULT_MODEL:
+            return self.DEFAULT_MODEL
+        try:
+            _st, data = http_get_json(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"pageSize": 100},
+                headers={"x-goog-api-key": api_key},
+                timeout=8.0,
+            )
+            parsed = self._filter_models_response(data)
+            with self._lock:
+                self._discovered_models = parsed
+                self._models_refreshed_once = True
+            for mid, _short, _desc in parsed:
+                if mid != failed:
+                    return mid
+        except Exception:
+            pass
+        for mid in self.DEFAULT_MODELS:
+            if mid != failed:
+                return mid
+        return None
+
+    def _rollback_failed_user_turn(self, gen_id: int, prompt: str) -> None:
+        with self._lock:
+            if (
+                gen_id == self._generation_id
+                and self.history
+                and self.history[-1].get("role") == "user"
+                and self.history[-1].get("text") == prompt
+            ):
+                self.history.pop()
+
+    def _ask_worker(
+        self,
+        gen_id: int,
+        api_key: str,
+        model: str,
+        history_snapshot: list[dict[str, str]],
+        prompt: str,
+        image_path: str,
+        system_context: str,
+        quick_mode: bool,
+    ) -> None:
+        if quick_mode:
+            sys_inst = (
+                "Eres el asistente de consulta rápida de Ailand en Windows. "
+                "Responde en español de forma muy concisa, directa y clara (idealmente 2 a 5 líneas)."
+            )
+        else:
+            sys_inst = (
+                "Eres el asistente inteligente integrado dentro de Ailand Dynamic Island en Windows. "
+                "Responde en español claro, directo y bien estructurado."
+            )
+        if system_context:
+            sys_inst += f"\nContexto actual del usuario:\n{system_context}"
+
+        active_model = self._normalize_model_id(model) or self.DEFAULT_MODEL
+        timeout = 22.0 if quick_mode else 28.0
+        payload = build_gemini_payload(
+            history_snapshot,
+            prompt,
+            image_path,
+            sys_inst,
+            model=active_model,
+            quick_mode=quick_mode,
+        )
+        try:
+            try:
+                reply = self._stream_generate_content(
+                    api_key, active_model, payload, timeout, gen_id, quick_mode
+                )
+            except HttpClientError as first_exc:
+                if not self._should_fallback_model(first_exc):
+                    raise
+                fallback_model = self._discover_fallback_model(api_key, active_model)
+                if not fallback_model or fallback_model == active_model:
+                    raise
+                log.info("Fallback automático de modelo Gemini '%s' -> '%s'", active_model, fallback_model)
+                fb_payload = build_gemini_payload(
+                    history_snapshot,
+                    prompt,
+                    image_path,
+                    sys_inst,
+                    model=fallback_model,
+                    quick_mode=quick_mode,
+                )
+                reply = self._stream_generate_content(
+                    api_key, fallback_model, fb_payload, timeout, gen_id, quick_mode
+                )
+                active_model = fallback_model
+                self.storage.set_setting("gemini_model", fallback_model)
+                self.model_changed.emit(fallback_model)
+
+            with self._lock:
+                if gen_id != self._generation_id:
+                    return
+
+            if not reply:
+                self._rollback_failed_user_turn(gen_id, prompt)
+                self._emit_error("Respuesta vacía de Gemini.", quick_mode)
+                return
+
+            with self._lock:
+                if gen_id != self._generation_id:
+                    return
+                self.history.append({"role": "model", "text": reply, "model": active_model})
+            self.storage.add_gemini_message("user", prompt)
+            self.storage.add_gemini_message("model", reply, active_model)
+            if quick_mode:
+                self.quick_response_ready.emit(reply, active_model)
+            else:
+                self.response_ready.emit(reply, active_model)
+        except HttpClientError as exc:
+            self._rollback_failed_user_turn(gen_id, prompt)
+            with self._lock:
+                if gen_id != self._generation_id:
+                    return
+            if exc.status_code == 0:
+                log.info("Error de red consultando Gemini API: %s", exc)
+                if "timed out" in (exc.message or "").lower():
+                    msg = (
+                        "Gemini tardó demasiado en responder (timeout). "
+                        "Prueba cambiar a 3.5 Flash-Lite en el selector de modelo."
+                    )
+                else:
+                    msg = "Sin conexión o tiempo de espera agotado al contactar Gemini."
+                self._emit_error(msg, quick_mode)
+            else:
+                try:
+                    import json as _json
+
+                    err_msg = _json.loads(exc.message).get("error", {}).get("message", exc.message[:220])
+                except Exception:
+                    err_msg = f"HTTP {exc.status_code}"
+                self._emit_error(f"Error Gemini ({active_model}): {err_msg}", quick_mode)
+        except Exception as exc:
+            self._rollback_failed_user_turn(gen_id, prompt)
+            log.warning("Error inesperado en GeminiService: %s", exc)
+            with self._lock:
+                if gen_id != self._generation_id:
+                    return
+            self._emit_error(f"Error consultando Gemini: {exc}", quick_mode)

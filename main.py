@@ -1,0 +1,284 @@
+"""Punto de entrada de Ailand v2.2 Dynamic Island."""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QLockFile, Qt, QTimer, qInstallMessageHandler
+from PySide6.QtGui import QIcon, QPixmapCache
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+from app.config import (
+    HOTKEY_ID_GEMINI_QUICK,
+    HOTKEY_ID_ORB_MODE,
+    HOTKEY_ID_SCREENSHOT,
+    HOTKEY_ID_UI_MODE,
+    LOCK_FILE,
+    LOG_FILE,
+    ensure_directories,
+    resource_path,
+)
+from app.icons import draw_icon_pixmap
+from app.storage import StorageManager
+from app.ui.island_window import GlobalHotkeyFilter, IslandWindow
+
+
+def _setup_logging() -> logging.Logger:
+    ensure_directories()
+    logger = logging.getLogger("ailand")
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
+        if sys.stdout is not None:
+            sh = logging.StreamHandler(sys.stdout)
+            sh.setFormatter(fmt)
+            logger.addHandler(sh)
+    return logger
+
+
+def _qt_message_handler(mode, _ctx, message: str) -> None:
+    log = logging.getLogger("ailand.qt")
+    if "Warning" in str(mode):
+        log.warning("Qt: %s", message)
+    elif "Critical" in str(mode) or "Fatal" in str(mode):
+        log.error("Qt: %s", message)
+
+
+def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool]:
+    ok_shot = False
+    ok_quick = False
+    ok_ui = False
+    ok_orb = False
+    try:
+        # Alt + Shift + S (0x4005 = MOD_ALT|MOD_SHIFT|MOD_NOREPEAT, 0x53 = 'S')
+        ok_shot = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_SCREENSHOT, 0x4005, 0x53))
+    except Exception:
+        pass
+    try:
+        # Ctrl + Alt + Espacio (0x4003 = MOD_ALT|MOD_CONTROL|MOD_NOREPEAT, 0x20 = VK_SPACE)
+        ok_quick = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_GEMINI_QUICK, 0x4003, 0x20))
+    except Exception:
+        pass
+    try:
+        # Ctrl + Alt + V (0x56 = 'V')
+        ok_ui = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_UI_MODE, 0x4003, 0x56))
+    except Exception:
+        pass
+    try:
+        # Ctrl + Alt + B (0x42 = 'B')
+        ok_orb = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE, 0x4003, 0x42))
+    except Exception:
+        pass
+    return ok_shot, ok_quick, ok_ui, ok_orb
+
+
+def _unregister_hotkeys(hwnd: int, ok_shot: bool, ok_quick: bool, ok_ui: bool, ok_orb: bool) -> None:
+    try:
+        if ok_shot:
+            ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_SCREENSHOT)
+        if ok_quick:
+            ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_GEMINI_QUICK)
+        if ok_ui:
+            ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_UI_MODE)
+        if ok_orb:
+            ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE)
+    except Exception:
+        pass
+
+
+def _load_app_icon() -> QIcon:
+    ico_path = resource_path("assets/ailand.ico")
+    if ico_path.exists():
+        icon = QIcon(str(ico_path))
+        if not icon.isNull():
+            return icon
+    return QIcon(draw_icon_pixmap("gemini", size=32, color="#C084FC"))
+
+
+def _run_smoke_test(app: QApplication) -> int:
+    import importlib
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ailand_smoke_"))
+    storage = None
+    island = None
+    try:
+        for mod_name in (
+            "winrt.windows.media.control",
+            "winrt.windows.media.ocr",
+            "winrt.windows.ui.notifications.management",
+            "icalendar",
+            "recurring_ical_events",
+            "pythoncom",
+            "win32com.client",
+            "app.ui.minimal_hub",
+            "app.ui.calendar_tab",
+            "app.ui.weather_tab",
+            "app.ui.clipboard_tab",
+            "app.ui.gemini_tab",
+            "app.ui.shelf_tab",
+            "app.ui.settings_window",
+            "app.ui.notifications_tab",
+            "app.ui.onboarding_dialog",
+        ):
+            importlib.import_module(mod_name)
+
+        storage = StorageManager(tmp_dir / "smoke.db")
+        island = IslandWindow(storage)
+        app.setWindowIcon(_load_app_icon())
+        island.show()
+
+        from app.ui.onboarding_dialog import OnboardingDialog
+
+        dlg = OnboardingDialog(storage)
+        dlg.close()
+
+        for _ in range(10):
+            app.processEvents()
+            time.sleep(0.02)
+
+        snap = island.telemetry.sample()
+        if sys.stdout is not None:
+            print(f"FROZEN_SMOKE_OK | Priv={snap.private_mb:.1f} MB", flush=True)
+        return 0
+    except Exception as exc:
+        logging.getLogger("ailand").exception("Fallo en --smoke-test")
+        if sys.stdout is not None:
+            print(f"FROZEN_SMOKE_FAIL: {exc}", flush=True)
+        return 1
+    finally:
+        if island is not None:
+            island.shutdown()
+        if storage is not None:
+            storage.close()
+        app.quit()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def main() -> int:
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Ailand.DynamicIsland.1")
+    except Exception:
+        pass
+    log = _setup_logging()
+    qInstallMessageHandler(_qt_message_handler)
+
+    def _excepthook(exc_type, exc_value, exc_tb):
+        log.critical("Excepción no controlada", exc_info=(exc_type, exc_value, exc_tb))
+
+    sys.excepthook = _excepthook
+
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    app = QApplication(sys.argv)
+    app.setApplicationName("Ailand")
+    app.setQuitOnLastWindowClosed(False)
+    QPixmapCache.setCacheLimit(2048)
+
+    if "--smoke-test" in sys.argv[1:]:
+        return _run_smoke_test(app)
+
+    lock = QLockFile(str(LOCK_FILE))
+    lock.setStaleLockTime(2000)
+    if not lock.tryLock(100):
+        log.info("Ailand ya se está ejecutando.")
+        return 0
+
+    storage = StorageManager()
+    island = IslandWindow(storage)
+    app_icon = _load_app_icon()
+    app.setWindowIcon(app_icon)
+    island.show()
+
+    hotkey_filter = GlobalHotkeyFilter(
+        island.screenshot.capture_region,
+        island.open_gemini_quick,
+        island.toggle_ui_mode,
+        island.toggle_orb_mode,
+    )
+    app.installNativeEventFilter(hotkey_filter)
+    hwnd = int(island.winId())
+    ok_shot, ok_quick, ok_ui, ok_orb = _register_hotkeys(hwnd)
+    if not ok_shot:
+        log.info("Atajo global Alt+Shift+S ocupado; captura disponible desde UI/Bandeja.")
+    if not ok_quick:
+        log.info("Atajo global Ctrl+Alt+Espacio ocupado; consulta rápida disponible desde UI/Bandeja.")
+
+    tray = QSystemTrayIcon(app_icon, app)
+    tray.setToolTip("Ailand Dynamic Island")
+    menu = QMenu()
+    act_open = menu.addAction("Abrir / Expandir Isla")
+    act_open.triggered.connect(lambda: island.expand("home"))
+    act_ui_mode = menu.addAction("Alternar Completa / Minimalista (Ctrl+Alt+V)")
+    act_ui_mode.triggered.connect(island.toggle_ui_mode)
+    act_orb = menu.addAction("Modo Bolita (Ctrl+Alt+B)")
+    act_orb.triggered.connect(island.toggle_orb_mode)
+    def _open_onboarding() -> None:
+        from app.ui.onboarding_dialog import OnboardingDialog
+
+        dlg = OnboardingDialog(storage)
+        dlg.exec()
+
+    act_guide = menu.addAction("Ver guía rápida")
+    act_guide.triggered.connect(_open_onboarding)
+    act_settings = menu.addAction("Configuración")
+    act_settings.triggered.connect(lambda: island.open_settings_window(False))
+    act_notifs = menu.addAction("Notificaciones en tiempo real")
+    act_notifs.triggered.connect(lambda: island.expand("notifications"))
+    act_gemini_quick = menu.addAction("Consulta rápida / Conversor (Ctrl+Alt+Espacio)")
+    act_gemini_quick.triggered.connect(island.open_gemini_quick)
+    act_snip = menu.addAction("Capturar Región (Alt+Shift+S)")
+    act_snip.triggered.connect(island.screenshot.capture_region)
+    act_ocr = menu.addAction("Capturar Región a Texto (OCR)")
+    act_ocr.triggered.connect(island.trigger_ocr_snip)
+    act_full = menu.addAction("Capturar Pantalla Completa")
+    act_full.triggered.connect(island.screenshot.capture_fullscreen)
+    menu.addSeparator()
+    act_center = menu.addAction("Recentrar Isla")
+    act_center.triggered.connect(island.recenter_island)
+    act_collapse = menu.addAction("Contraer")
+    act_collapse.triggered.connect(island.collapse)
+    menu.addSeparator()
+
+    def _quit_app() -> None:
+        _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb)
+        island.shutdown()
+        tray.hide()
+        lock.unlock()
+        app.quit()
+
+    island.request_quit.connect(_quit_app)
+    act_quit = menu.addAction("Salir de Ailand")
+    act_quit.triggered.connect(_quit_app)
+    tray.setContextMenu(menu)
+    tray.activated.connect(
+        lambda reason: island.expand() if reason == QSystemTrayIcon.ActivationReason.Trigger else None
+    )
+    tray.show()
+
+    if (
+        os.environ.get("AILAND_SKIP_ONBOARDING") != "1"
+        and not storage.get_setting("onboarding_done", False)
+    ):
+        QTimer.singleShot(350, _open_onboarding)
+
+    log.info("Ailand v3.1 iniciado correctamente.")
+    exit_code = app.exec()
+    _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb)
+    island.shutdown()
+    lock.unlock()
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

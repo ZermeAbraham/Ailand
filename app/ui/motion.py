@@ -1,0 +1,303 @@
+"""Motor ligero de física de resorte (Spring Physics), clamping de geometría y fades seguros."""
+
+from __future__ import annotations
+
+import math
+from typing import Callable, Optional
+
+from PySide6.QtCore import QEasingCurve, QObject, QPointF, QRectF, Qt, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QFrame, QGraphicsOpacityEffect, QPushButton, QWidget
+
+
+def eval_spring(t: float, stiffness: float = 260.0, damping: float = 20.0) -> float:
+    """Evalúa un resorte subamortiguado normalizado con fronteras exactas f(0)=0 y f(1)=1."""
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+
+    omega0 = math.sqrt(max(1.0, stiffness))
+    zeta = max(0.05, damping / (2.0 * omega0))
+
+    def _raw(u: float) -> float:
+        if zeta < 1.0:
+            omega_d = omega0 * math.sqrt(1.0 - zeta * zeta)
+            decay = math.exp(-zeta * omega0 * u)
+            return 1.0 - decay * (
+                math.cos(omega_d * u) + (zeta * omega0 / omega_d) * math.sin(omega_d * u)
+            )
+        if abs(zeta - 1.0) < 1e-4:
+            decay = math.exp(-omega0 * u)
+            return 1.0 - decay * (1.0 + omega0 * u)
+        root = math.sqrt(zeta * zeta - 1.0)
+        r1 = -omega0 * (zeta - root)
+        r2 = -omega0 * (zeta + root)
+        c2 = r1 / (r1 - r2)
+        c1 = 1.0 - c2
+        return 1.0 - (c1 * math.exp(r1 * u) + c2 * math.exp(r2 * u))
+
+    # Escalamos la ventana temporal para que el asentamiento ocurra en u = 1.0
+    span = max(0.55, 6.2 / max(1.0, zeta * omega0))
+    end_val = _raw(span)
+    if abs(end_val) < 1e-6:
+        return t
+    return _raw(t * span) / end_val
+
+
+def spring_expand(t: float) -> float:
+    """Rebote suave estilo Dynamic Island (~4-5% overshoot)."""
+    return eval_spring(t, stiffness=255.0, damping=23.0)
+
+
+def spring_collapse(t: float) -> float:
+    """Cierre ágil con asentamiento suave (~1-2% overshoot)."""
+    return eval_spring(t, stiffness=330.0, damping=31.0)
+
+
+def spring_orb_bounce(t: float) -> float:
+    """Rebote elástico vivo (~9-11% overshoot) para entrar a Modo Bolita."""
+    return eval_spring(t, stiffness=245.0, damping=18.0)
+
+
+def spring_micro(t: float) -> float:
+    """Deslizamiento exponencial sedoso sin rebotes bruscos para micro-barra y ajustes de píldora."""
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    end_val = 1.0 - math.exp(-6.2)
+    return (1.0 - math.exp(-6.2 * t)) / end_val
+
+
+def spring_drop_pop(t: float) -> float:
+    """Pulso elástico para confirmación al soltar archivo."""
+    return eval_spring(t, stiffness=290.0, damping=17.5)
+
+
+def lerp_rect_clamped(
+    start: QRectF,
+    target: QRectF,
+    k: float,
+    bounds: QRectF,
+    margin: float = 2.0,
+) -> QRectF:
+    """Interpola centro y tamaño con factor spring k asegurando permanencia estricta dentro de bounds."""
+    sc = start.center()
+    tc = target.center()
+    cx = sc.x() + (tc.x() - sc.x()) * k
+    cy = sc.y() + (tc.y() - sc.y()) * k
+
+    w = max(4.0, start.width() + (target.width() - start.width()) * k)
+    h = max(4.0, start.height() + (target.height() - start.height()) * k)
+
+    max_w = max(4.0, bounds.width() - margin * 2.0)
+    max_h = max(4.0, bounds.height() - margin)
+    w = min(w, max_w)
+    h = min(h, max_h)
+
+    left = cx - w / 2.0
+    top = cy - h / 2.0
+
+    min_left = bounds.left() + margin
+    max_left = bounds.right() - margin - w
+    if max_left < min_left:
+        left = min_left
+    else:
+        left = max(min_left, min(max_left, left))
+
+    min_top = bounds.top()
+    max_top = bounds.bottom() - margin - h
+    if max_top < min_top:
+        top = min_top
+    else:
+        top = max(min_top, min(max_top, top))
+
+    return QRectF(left, top, w, h)
+
+
+def fade_widget(
+    owner: QObject,
+    target: QWidget,
+    start: float,
+    end: float,
+    duration_ms: int,
+    on_finished: Optional[Callable[[], None]] = None,
+) -> QVariantAnimation:
+    """Anima la opacidad de un QWidget y limpia su QGraphicsOpacityEffect con protección RuntimeError."""
+    effect = QGraphicsOpacityEffect(target)
+    effect.setOpacity(max(0.0, min(1.0, float(start))))
+    target.setGraphicsEffect(effect)
+    if end > 0.01 and not target.isVisible():
+        target.setVisible(True)
+
+    anim = QVariantAnimation(owner)
+    anim.setDuration(max(1, int(duration_ms)))
+    anim.setStartValue(float(start))
+    anim.setEndValue(float(end))
+    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def _on_val(v: float) -> None:
+        try:
+            if target.graphicsEffect() is effect:
+                effect.setOpacity(max(0.0, min(1.0, float(v))))
+        except RuntimeError:
+            pass
+
+    def _cleanup() -> None:
+        try:
+            if target.graphicsEffect() is effect:
+                target.setGraphicsEffect(None)
+        except RuntimeError:
+            pass
+        if on_finished is not None:
+            try:
+                on_finished()
+            except RuntimeError:
+                pass
+        try:
+            anim.deleteLater()
+        except RuntimeError:
+            pass
+
+    anim.valueChanged.connect(_on_val)
+    anim.finished.connect(_cleanup)
+    anim.start()
+    return anim
+
+
+class SlidingNavCapsule(QFrame):
+    """Cápsula de navegación con dongle deslizante animado entre pestañas (0% CPU en reposo)."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("NavCapsule")
+        self._accent_color = QColor("#5AC8FA")
+        self._soft_fill = QColor(90, 200, 250, 54)
+        self._is_dark = True
+        self._radius = 10.0
+        self._pill_rect = QRectF()
+        self._start_rect = QRectF()
+        self._target_rect = QRectF()
+        self._active_btn: Optional[QPushButton] = None
+        self._pill_opacity = 1.0
+
+        self._slide_anim = QVariantAnimation(self)
+        self._slide_anim.setDuration(230)
+        self._slide_anim.setEasingCurve(QEasingCurve.Type.Linear)
+        self._slide_anim.setStartValue(0.0)
+        self._slide_anim.setEndValue(1.0)
+        self._slide_anim.valueChanged.connect(self._on_slide_tick)
+        self._slide_anim.finished.connect(self._on_slide_finished)
+
+    def set_colors(self, accent_hex: str, is_dark: bool = True, radius: float = 10.0) -> None:
+        col = QColor(accent_hex)
+        if col.isValid():
+            self._accent_color = col
+            self._soft_fill = QColor(col.red(), col.green(), col.blue(), 54 if is_dark else 48)
+        self._is_dark = bool(is_dark)
+        self._radius = max(4.0, float(radius))
+        self.update()
+
+    def set_active_button(self, btn: Optional[QPushButton], animate: bool = True) -> None:
+        self._active_btn = btn
+        if btn is None or not btn.isVisible():
+            self._slide_anim.stop()
+            self._pill_opacity = 0.0
+            self._pill_rect = QRectF()
+            self.update()
+            return
+
+        self._pill_opacity = 1.0
+        g = btn.geometry()
+        if g.width() <= 4 or g.height() <= 4 or not self.isVisible():
+            if g.width() > 4 and g.height() > 4:
+                self._pill_rect = QRectF(g)
+            QTimer.singleShot(0, self.sync_to_active)
+            return
+
+        target = QRectF(g)
+        if not animate or self._pill_rect.width() <= 4.0:
+            self._slide_anim.stop()
+            self._pill_rect = target
+            self.update()
+            return
+
+        if (
+            abs(target.x() - self._pill_rect.x()) < 0.8
+            and abs(target.width() - self._pill_rect.width()) < 0.8
+        ):
+            self._slide_anim.stop()
+            self._pill_rect = target
+            self.update()
+            return
+
+        self._start_rect = QRectF(self._pill_rect)
+        self._target_rect = target
+        self._slide_anim.stop()
+        self._slide_anim.start()
+
+    def sync_to_active(self) -> None:
+        btn = self._active_btn
+        if btn is None or not btn.isVisible():
+            return
+        g = btn.geometry()
+        if g.width() <= 4 or g.height() <= 4:
+            return
+        if self._slide_anim.state() == QVariantAnimation.State.Running:
+            self._target_rect = QRectF(g)
+            return
+        self._pill_opacity = 1.0
+        self._pill_rect = QRectF(g)
+        self.update()
+
+    def _on_slide_tick(self, value: float) -> None:
+        k = spring_expand(float(value))
+        bounds = QRectF(2.0, 2.0, max(4.0, float(self.width()) - 4.0), max(4.0, float(self.height()) - 4.0))
+        self._pill_rect = lerp_rect_clamped(self._start_rect, self._target_rect, k, bounds, margin=0.5)
+        self.update()
+
+    def _on_slide_finished(self) -> None:
+        if self._active_btn is not None and self._active_btn.isVisible():
+            g = self._active_btn.geometry()
+            if g.width() > 4 and g.height() > 4:
+                self._pill_rect = QRectF(g)
+        self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.sync_to_active()
+        QTimer.singleShot(0, self.sync_to_active)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.sync_to_active()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._pill_opacity <= 0.01 or self._pill_rect.width() <= 4.0 or self._pill_rect.height() <= 4.0:
+            return
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setOpacity(max(0.0, min(1.0, self._pill_opacity)))
+
+        r = self._pill_rect.adjusted(0.6, 0.6, -0.6, -0.6)
+        rad = min(self._radius, r.height() / 2.0)
+
+        path = QPainterPath()
+        path.addRoundedRect(r, rad, rad)
+        p.fillPath(path, self._soft_fill)
+
+        sheen = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + r.height() * 0.55))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 36 if self._is_dark else 70))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillPath(path, sheen)
+
+        b_col = QColor(self._accent_color)
+        b_col.setAlpha(225)
+        p.setPen(QPen(b_col, 1.1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, rad, rad)
+        p.end()
+

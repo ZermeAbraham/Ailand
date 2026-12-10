@@ -1,0 +1,17 @@
+PySide6-Essentials>=6.10.0
+PySide6-Addons>=6.10.0
+Pillow>=11.0.0
+icalendar>=6.1.0
+recurring-ical-events>=3.4.0
+pywin32>=308
+winrt-runtime>=3.0.0
+winrt-Windows.Media.Control>=3.0.0
+winrt-Windows.Media.Ocr>=3.0.0
+winrt-Windows.Graphics.Imaging>=3.0.0
+winrt-Windows.Globalization>=3.0.0
+winrt-Windows.UI.Notifications>=3.0.0
+winrt-Windows.UI.Notifications.Management>=3.0.0
+winrt-Windows.ApplicationModel>=3.0.0
+winrt-Windows.Storage.Streams>=3.0.0
+winrt-Windows.Foundation>=3.0.0
+winrt-Windows.Foundation.Collections>=3.0.0

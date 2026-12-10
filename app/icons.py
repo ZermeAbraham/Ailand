@@ -1,0 +1,503 @@
+"""Iconografía vectorial dibujada con QPainter (sin depender de fuentes externas o emojis rotos)."""
+
+from __future__ import annotations
+
+import functools
+import math
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+
+
+@functools.lru_cache(maxsize=160)
+def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixmap:
+    """Dibuja un icono vectorial nítido @2x con QPainter."""
+    dpr = 2
+    px = QPixmap(size * dpr, size * dpr)
+    px.setDevicePixelRatio(dpr)
+    px.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(px)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color)
+    pen = QPen(col, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    s = float(size)
+    m = s * 0.18
+
+    if name == "play":
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        path = QPainterPath()
+        path.moveTo(s * 0.30, s * 0.22)
+        path.lineTo(s * 0.80, s * 0.50)
+        path.lineTo(s * 0.30, s * 0.78)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif name == "pause":
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        w = s * 0.18
+        h = s * 0.54
+        p.drawRoundedRect(QRectF(s * 0.26, s * 0.23, w, h), 2.0, 2.0)
+        p.drawRoundedRect(QRectF(s * 0.56, s * 0.23, w, h), 2.0, 2.0)
+
+    elif name == "next":
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        path = QPainterPath()
+        path.moveTo(s * 0.22, s * 0.24)
+        path.lineTo(s * 0.62, s * 0.50)
+        path.lineTo(s * 0.22, s * 0.76)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawRoundedRect(QRectF(s * 0.68, s * 0.25, s * 0.11, s * 0.50), 1.5, 1.5)
+
+    elif name == "prev":
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(QRectF(s * 0.21, s * 0.25, s * 0.11, s * 0.50), 1.5, 1.5)
+        path = QPainterPath()
+        path.moveTo(s * 0.78, s * 0.24)
+        path.lineTo(s * 0.38, s * 0.50)
+        path.lineTo(s * 0.78, s * 0.76)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif name == "home":
+        path = QPainterPath()
+        path.moveTo(s * 0.16, s * 0.48)
+        path.lineTo(s * 0.50, s * 0.18)
+        path.lineTo(s * 0.84, s * 0.48)
+        p.drawPath(path)
+        p.drawRoundedRect(QRectF(s * 0.26, s * 0.45, s * 0.48, s * 0.36), 2.5, 2.5)
+
+    elif name == "music":
+        p.drawLine(QPointF(s * 0.38, s * 0.68), QPointF(s * 0.38, s * 0.24))
+        p.drawLine(QPointF(s * 0.38, s * 0.24), QPointF(s * 0.76, s * 0.18))
+        p.drawLine(QPointF(s * 0.76, s * 0.18), QPointF(s * 0.76, s * 0.60))
+        p.setBrush(col)
+        p.drawEllipse(QPointF(s * 0.30, s * 0.71), s * 0.10, s * 0.08)
+        p.drawEllipse(QPointF(s * 0.68, s * 0.63), s * 0.10, s * 0.08)
+
+    elif name == "todos":
+        p.drawRoundedRect(QRectF(m, m, s - 2 * m, s - 2 * m), 3.5, 3.5)
+        path = QPainterPath()
+        path.moveTo(s * 0.31, s * 0.51)
+        path.lineTo(s * 0.44, s * 0.64)
+        path.lineTo(s * 0.69, s * 0.37)
+        p.drawPath(path)
+
+    elif name == "calendar":
+        p.drawRoundedRect(QRectF(m, s * 0.24, s - 2 * m, s * 0.58), 3.0, 3.0)
+        p.drawLine(QPointF(m, s * 0.41), QPointF(s - m, s * 0.41))
+        p.drawLine(QPointF(s * 0.35, s * 0.16), QPointF(s * 0.35, s * 0.29))
+        p.drawLine(QPointF(s * 0.65, s * 0.16), QPointF(s * 0.65, s * 0.29))
+
+    elif name == "weather_sun":
+        c = QPointF(s * 0.5, s * 0.5)
+        r = s * 0.18
+        p.setBrush(col)
+        p.drawEllipse(c, r, r)
+        for deg in range(0, 360, 45):
+            rad = math.radians(deg)
+            p1 = QPointF(c.x() + math.cos(rad) * (s * 0.27), c.y() + math.sin(rad) * (s * 0.27))
+            p2 = QPointF(c.x() + math.cos(rad) * (s * 0.38), c.y() + math.sin(rad) * (s * 0.38))
+            p.drawLine(p1, p2)
+
+    elif name == "weather_moon":
+        path = QPainterPath()
+        path.addEllipse(QRectF(s * 0.22, s * 0.20, s * 0.56, s * 0.56))
+        cut = QPainterPath()
+        cut.addEllipse(QRectF(s * 0.36, s * 0.15, s * 0.48, s * 0.48))
+        crescent = path.subtracted(cut)
+        p.setBrush(col)
+        p.drawPath(crescent)
+
+    elif name in ("weather_cloud", "weather_partly", "weather_rain", "weather_storm"):
+        if name == "weather_partly":
+            p.setBrush(QColor("#FBBF24"))
+            p.setPen(QPen(QColor("#FBBF24"), 1.5))
+            p.drawEllipse(QPointF(s * 0.36, s * 0.36), s * 0.13, s * 0.13)
+            p.setPen(pen)
+        cloud = QPainterPath()
+        cloud.addRoundedRect(QRectF(s * 0.20, s * 0.44, s * 0.60, s * 0.24), s * 0.12, s * 0.12)
+        cloud.addEllipse(QPointF(s * 0.40, s * 0.43), s * 0.15, s * 0.15)
+        cloud.addEllipse(QPointF(s * 0.58, s * 0.46), s * 0.12, s * 0.12)
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPath(cloud)
+        p.setPen(pen)
+        if name == "weather_rain":
+            p.drawLine(QPointF(s * 0.35, s * 0.74), QPointF(s * 0.31, s * 0.86))
+            p.drawLine(QPointF(s * 0.51, s * 0.74), QPointF(s * 0.47, s * 0.86))
+            p.drawLine(QPointF(s * 0.66, s * 0.74), QPointF(s * 0.62, s * 0.86))
+        elif name == "weather_storm":
+            p.setPen(QPen(QColor("#FBBF24"), 1.8))
+            bolt = QPainterPath()
+            bolt.moveTo(s * 0.52, s * 0.68)
+            bolt.lineTo(s * 0.42, s * 0.80)
+            bolt.lineTo(s * 0.52, s * 0.80)
+            bolt.lineTo(s * 0.45, s * 0.92)
+            p.drawPath(bolt)
+
+    elif name == "pomodoro":
+        p.drawEllipse(QRectF(s * 0.20, s * 0.24, s * 0.60, s * 0.60))
+        p.drawLine(QPointF(s * 0.50, s * 0.54), QPointF(s * 0.50, s * 0.36))
+        p.drawLine(QPointF(s * 0.50, s * 0.54), QPointF(s * 0.64, s * 0.54))
+        p.drawLine(QPointF(s * 0.42, s * 0.16), QPointF(s * 0.58, s * 0.16))
+
+    elif name == "clipboard":
+        p.drawRoundedRect(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.60), 3.0, 3.0)
+        p.drawRoundedRect(QRectF(s * 0.37, s * 0.16, s * 0.26, s * 0.14), 2.0, 2.0)
+        p.drawLine(QPointF(s * 0.35, s * 0.48), QPointF(s * 0.65, s * 0.48))
+        p.drawLine(QPointF(s * 0.35, s * 0.63), QPointF(s * 0.58, s * 0.63))
+
+    elif name == "screenshot":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.28, s * 0.68, s * 0.52), 3.5, 3.5)
+        p.drawEllipse(QPointF(s * 0.50, s * 0.54), s * 0.13, s * 0.13)
+        p.drawLine(QPointF(s * 0.36, s * 0.28), QPointF(s * 0.42, s * 0.20))
+        p.drawLine(QPointF(s * 0.42, s * 0.20), QPointF(s * 0.58, s * 0.20))
+        p.drawLine(QPointF(s * 0.58, s * 0.20), QPointF(s * 0.64, s * 0.28))
+
+    elif name == "palette":
+        p.drawEllipse(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64))
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(s * 0.38, s * 0.38), s * 0.06, s * 0.06)
+        p.drawEllipse(QPointF(s * 0.58, s * 0.36), s * 0.06, s * 0.06)
+        p.drawEllipse(QPointF(s * 0.36, s * 0.58), s * 0.06, s * 0.06)
+        p.drawEllipse(QPointF(s * 0.60, s * 0.58), s * 0.08, s * 0.08)
+
+    elif name == "gemini":
+        # Estrella de 4 puntas estilo Gemini
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        cx, cy = s * 0.5, s * 0.5
+        r_out = s * 0.36
+        r_in = s * 0.11
+        star = QPainterPath()
+        star.moveTo(cx, cy - r_out)
+        star.quadTo(cx + r_in * 0.4, cy - r_in * 0.4, cx + r_out, cy)
+        star.quadTo(cx + r_in * 0.4, cy + r_in * 0.4, cx, cy + r_out)
+        star.quadTo(cx - r_in * 0.4, cy + r_in * 0.4, cx - r_out, cy)
+        star.quadTo(cx - r_in * 0.4, cy - r_in * 0.4, cx, cy - r_out)
+        p.drawPath(star)
+
+    elif name == "shelf":
+        # Estante / bandeja de archivos + OCR
+        p.drawRoundedRect(QRectF(s * 0.18, s * 0.24, s * 0.64, s * 0.54), 3.5, 3.5)
+        p.drawLine(QPointF(s * 0.18, s * 0.56), QPointF(s * 0.36, s * 0.56))
+        p.drawLine(QPointF(s * 0.36, s * 0.56), QPointF(s * 0.42, s * 0.65))
+        p.drawLine(QPointF(s * 0.42, s * 0.65), QPointF(s * 0.58, s * 0.65))
+        p.drawLine(QPointF(s * 0.58, s * 0.65), QPointF(s * 0.64, s * 0.56))
+        p.drawLine(QPointF(s * 0.64, s * 0.56), QPointF(s * 0.82, s * 0.56))
+
+    elif name == "ocr":
+        # Esquinas de escaneo + líneas de texto
+        p.drawLine(QPointF(s * 0.18, s * 0.32), QPointF(s * 0.18, s * 0.18))
+        p.drawLine(QPointF(s * 0.18, s * 0.18), QPointF(s * 0.32, s * 0.18))
+        p.drawLine(QPointF(s * 0.68, s * 0.18), QPointF(s * 0.82, s * 0.18))
+        p.drawLine(QPointF(s * 0.82, s * 0.18), QPointF(s * 0.82, s * 0.32))
+        p.drawLine(QPointF(s * 0.18, s * 0.68), QPointF(s * 0.18, s * 0.82))
+        p.drawLine(QPointF(s * 0.18, s * 0.82), QPointF(s * 0.32, s * 0.82))
+        p.drawLine(QPointF(s * 0.68, s * 0.82), QPointF(s * 0.82, s * 0.82))
+        p.drawLine(QPointF(s * 0.82, s * 0.82), QPointF(s * 0.82, s * 0.68))
+        p.drawLine(QPointF(s * 0.32, s * 0.40), QPointF(s * 0.68, s * 0.40))
+        p.drawLine(QPointF(s * 0.32, s * 0.52), QPointF(s * 0.68, s * 0.52))
+        p.drawLine(QPointF(s * 0.32, s * 0.64), QPointF(s * 0.56, s * 0.64))
+
+    elif name == "bell":
+        # Campana de notificaciones en tiempo real
+        path = QPainterPath()
+        path.moveTo(s * 0.24, s * 0.68)
+        path.lineTo(s * 0.29, s * 0.45)
+        path.quadTo(s * 0.32, s * 0.22, s * 0.50, s * 0.22)
+        path.quadTo(s * 0.68, s * 0.22, s * 0.71, s * 0.45)
+        path.lineTo(s * 0.76, s * 0.68)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(s * 0.50, s * 0.15), QPointF(s * 0.50, s * 0.22))
+        p.drawArc(QRectF(s * 0.40, s * 0.66, s * 0.20, s * 0.16), 0, -180 * 16)
+
+    elif name == "pin":
+        p.drawLine(QPointF(s * 0.36, s * 0.24), QPointF(s * 0.64, s * 0.24))
+        p.drawLine(QPointF(s * 0.40, s * 0.24), QPointF(s * 0.34, s * 0.54))
+        p.drawLine(QPointF(s * 0.60, s * 0.24), QPointF(s * 0.66, s * 0.54))
+        p.drawLine(QPointF(s * 0.28, s * 0.54), QPointF(s * 0.72, s * 0.54))
+        p.drawLine(QPointF(s * 0.50, s * 0.54), QPointF(s * 0.50, s * 0.82))
+
+    elif name == "collapse":
+        path = QPainterPath()
+        path.moveTo(s * 0.26, s * 0.60)
+        path.lineTo(s * 0.50, s * 0.36)
+        path.lineTo(s * 0.74, s * 0.60)
+        p.drawPath(path)
+
+    elif name == "trash":
+        p.drawLine(QPointF(s * 0.24, s * 0.30), QPointF(s * 0.76, s * 0.30))
+        p.drawLine(QPointF(s * 0.40, s * 0.22), QPointF(s * 0.60, s * 0.22))
+        p.drawRoundedRect(QRectF(s * 0.30, s * 0.30, s * 0.40, s * 0.48), 2.0, 2.0)
+        p.drawLine(QPointF(s * 0.43, s * 0.41), QPointF(s * 0.43, s * 0.67))
+        p.drawLine(QPointF(s * 0.57, s * 0.41), QPointF(s * 0.57, s * 0.67))
+
+    elif name == "copy":
+        p.drawRoundedRect(QRectF(s * 0.34, s * 0.34, s * 0.46, s * 0.46), 2.5, 2.5)
+        path = QPainterPath()
+        path.moveTo(s * 0.26, s * 0.62)
+        path.lineTo(s * 0.22, s * 0.62)
+        path.lineTo(s * 0.22, s * 0.22)
+        path.lineTo(s * 0.62, s * 0.22)
+        path.lineTo(s * 0.62, s * 0.28)
+        p.drawPath(path)
+
+    elif name == "gear":
+        c = QPointF(s * 0.5, s * 0.5)
+        p.drawEllipse(c, s * 0.14, s * 0.14)
+        p.drawEllipse(c, s * 0.27, s * 0.27)
+        for k in range(8):
+            a = math.radians(k * 45.0)
+            p.drawLine(
+                QPointF(c.x() + math.cos(a) * s * 0.30, c.y() + math.sin(a) * s * 0.30),
+                QPointF(c.x() + math.cos(a) * s * 0.40, c.y() + math.sin(a) * s * 0.40),
+            )
+
+    elif name == "lyrics":
+        for yy, ww in ((0.30, 0.56), (0.50, 0.40), (0.70, 0.50)):
+            p.drawLine(QPointF(s * (0.5 - ww / 2), s * yy), QPointF(s * (0.5 + ww / 2), s * yy))
+
+    elif name in ("vol_down", "vol_up", "vol_mute"):
+        spk = QPainterPath()
+        spk.moveTo(s * 0.18, s * 0.42)
+        spk.lineTo(s * 0.32, s * 0.42)
+        spk.lineTo(s * 0.48, s * 0.28)
+        spk.lineTo(s * 0.48, s * 0.72)
+        spk.lineTo(s * 0.32, s * 0.58)
+        spk.lineTo(s * 0.18, s * 0.58)
+        spk.closeSubpath()
+        p.drawPath(spk)
+        if name == "vol_down":
+            p.drawLine(QPointF(s * 0.62, s * 0.5), QPointF(s * 0.82, s * 0.5))
+        elif name == "vol_up":
+            p.drawLine(QPointF(s * 0.62, s * 0.5), QPointF(s * 0.82, s * 0.5))
+            p.drawLine(QPointF(s * 0.72, s * 0.40), QPointF(s * 0.72, s * 0.60))
+        else:
+            p.drawLine(QPointF(s * 0.62, s * 0.40), QPointF(s * 0.82, s * 0.60))
+            p.drawLine(QPointF(s * 0.82, s * 0.40), QPointF(s * 0.62, s * 0.60))
+
+    elif name == "orb":
+        c = QPointF(s * 0.5, s * 0.5)
+        p.drawEllipse(c, s * 0.30, s * 0.30)
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(c, s * 0.12, s * 0.12)
+
+    elif name == "minimal":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.28, s * 0.68, s * 0.44), 4.0, 4.0)
+        p.drawLine(QPointF(s * 0.30, s * 0.50), QPointF(s * 0.70, s * 0.50))
+
+    elif name == "expand_out":
+        p.drawLine(QPointF(s * 0.28, s * 0.72), QPointF(s * 0.74, s * 0.26))
+        p.drawLine(QPointF(s * 0.46, s * 0.26), QPointF(s * 0.74, s * 0.26))
+        p.drawLine(QPointF(s * 0.74, s * 0.26), QPointF(s * 0.74, s * 0.54))
+
+    elif name == "snow":
+        c = QPointF(s * 0.5, s * 0.5)
+        for deg in (0, 60, 120):
+            rad = math.radians(deg)
+            dx, dy = math.cos(rad) * s * 0.34, math.sin(rad) * s * 0.34
+            p.drawLine(QPointF(c.x() - dx, c.y() - dy), QPointF(c.x() + dx, c.y() + dy))
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(c, s * 0.08, s * 0.08)
+
+    elif name == "chevron_down":
+        path = QPainterPath()
+        path.moveTo(s * 0.26, s * 0.38)
+        path.lineTo(s * 0.50, s * 0.64)
+        path.lineTo(s * 0.74, s * 0.38)
+        p.drawPath(path)
+
+    elif name == "chevron_right":
+        path = QPainterPath()
+        path.moveTo(s * 0.38, s * 0.26)
+        path.lineTo(s * 0.64, s * 0.50)
+        path.lineTo(s * 0.38, s * 0.74)
+        p.drawPath(path)
+
+    elif name == "chevron_left":
+        path = QPainterPath()
+        path.moveTo(s * 0.62, s * 0.26)
+        path.lineTo(s * 0.36, s * 0.50)
+        path.lineTo(s * 0.62, s * 0.74)
+        p.drawPath(path)
+
+    elif name == "refresh":
+        p.drawArc(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 35 * 16, 285 * 16)
+        p.drawLine(QPointF(s * 0.66, s * 0.20), QPointF(s * 0.78, s * 0.32))
+        p.drawLine(QPointF(s * 0.66, s * 0.36), QPointF(s * 0.78, s * 0.32))
+
+    elif name == "video":
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.30, s * 0.48, s * 0.40), 3.0, 3.0)
+        cam = QPainterPath()
+        cam.moveTo(s * 0.64, s * 0.42)
+        cam.lineTo(s * 0.84, s * 0.31)
+        cam.lineTo(s * 0.84, s * 0.69)
+        cam.lineTo(s * 0.64, s * 0.58)
+        cam.closeSubpath()
+        p.drawPath(cam)
+
+    elif name == "eye":
+        eye = QPainterPath()
+        eye.moveTo(s * 0.14, s * 0.50)
+        eye.quadTo(s * 0.50, s * 0.20, s * 0.86, s * 0.50)
+        eye.quadTo(s * 0.50, s * 0.80, s * 0.14, s * 0.50)
+        p.drawPath(eye)
+        p.setBrush(col)
+        p.drawEllipse(QPointF(s * 0.50, s * 0.50), s * 0.10, s * 0.10)
+
+    elif name == "upload_drop":
+        p.drawLine(QPointF(s * 0.50, s * 0.20), QPointF(s * 0.50, s * 0.62))
+        p.drawLine(QPointF(s * 0.34, s * 0.48), QPointF(s * 0.50, s * 0.64))
+        p.drawLine(QPointF(s * 0.66, s * 0.48), QPointF(s * 0.50, s * 0.64))
+        p.drawLine(QPointF(s * 0.22, s * 0.78), QPointF(s * 0.78, s * 0.78))
+
+    p.end()
+    return px
+
+
+_FILE_TYPE_COLORS: dict[str, tuple[str, str]] = {
+    "pdf": ("#EF4444", "PDF"),
+    "doc": ("#3B82F6", "DOC"),
+    "docx": ("#3B82F6", "DOC"),
+    "xls": ("#22C55E", "XLS"),
+    "xlsx": ("#22C55E", "XLS"),
+    "csv": ("#10B981", "CSV"),
+    "ppt": ("#F97316", "PPT"),
+    "pptx": ("#F97316", "PPT"),
+    "zip": ("#EAB308", "ZIP"),
+    "rar": ("#EAB308", "RAR"),
+    "7z": ("#EAB308", "7Z"),
+    "py": ("#06B6D4", "PY"),
+    "js": ("#FACC15", "JS"),
+    "ts": ("#38BDF8", "TS"),
+    "json": ("#22D3EE", "JSON"),
+    "html": ("#FB923C", "HTML"),
+    "css": ("#60A5FA", "CSS"),
+    "rs": ("#F97316", "RS"),
+    "mp3": ("#A855F7", "MP3"),
+    "wav": ("#A855F7", "WAV"),
+    "flac": ("#A855F7", "FLAC"),
+    "mp4": ("#EC4899", "MP4"),
+    "mkv": ("#EC4899", "MKV"),
+    "mov": ("#EC4899", "MOV"),
+    "txt": ("#94A3B8", "TXT"),
+    "md": ("#94A3B8", "MD"),
+    "ics": ("#0EA5E9", "ICS"),
+}
+
+
+@functools.lru_cache(maxsize=64)
+def draw_file_type_pixmap(ext: str, size: int = 32) -> QPixmap:
+    """Dibuja un icono vectorial pulido estilo Nusa según la extensión del archivo."""
+    clean = ext.lstrip(".").lower()
+    bg_hex, tag = _FILE_TYPE_COLORS.get(clean, ("#6366F1", (clean[:4].upper() or "FILE")))
+    dpr = 2
+    px = QPixmap(size * dpr, size * dpr)
+    px.setDevicePixelRatio(dpr)
+    px.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(px)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    s = float(size)
+    accent = QColor(bg_hex)
+
+    # Hoja con esquina doblada
+    doc = QPainterPath()
+    left, top, right, bot = s * 0.16, s * 0.08, s * 0.84, s * 0.92
+    fold = s * 0.22
+    doc.moveTo(left + 3, top)
+    doc.lineTo(right - fold, top)
+    doc.lineTo(right, top + fold)
+    doc.lineTo(right, bot - 3)
+    doc.quadTo(right, bot, right - 3, bot)
+    doc.lineTo(left + 3, bot)
+    doc.quadTo(left, bot, left, bot - 3)
+    doc.lineTo(left, top + 3)
+    doc.quadTo(left, top, left + 3, top)
+    doc.closeSubpath()
+
+    p.setPen(QPen(QColor(255, 255, 255, 48), 1.0))
+    p.setBrush(QColor(24, 30, 44, 235))
+    p.drawPath(doc)
+
+    # Triángulo esquina doblada
+    fold_p = QPainterPath()
+    fold_p.moveTo(right - fold, top)
+    fold_p.lineTo(right - fold, top + fold)
+    fold_p.lineTo(right, top + fold)
+    fold_p.closeSubpath()
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(255, 255, 255, 55))
+    p.drawPath(fold_p)
+
+    # Pastilla de color con extensión
+    badge_rect = QRectF(s * 0.12, s * 0.52, s * 0.76, s * 0.30)
+    p.setBrush(accent)
+    p.drawRoundedRect(badge_rect, 4.0, 4.0)
+
+    f = QFont("Segoe UI", 8)
+    f.setPixelSize(max(7, int(s * 0.22)))
+    f.setBold(True)
+    p.setFont(f)
+    p.setPen(QColor("#FFFFFF"))
+    p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, tag[:4])
+    p.end()
+    return px
+
+
+def get_icon(name: str, size: int = 18, color: str = "#FFFFFF") -> QIcon:
+    return QIcon(draw_icon_pixmap(name, size=size, color=color))
+
+
+def wmo_to_icon_name(code: int, is_day: bool = True) -> str:
+    """Convierte código WMO de Open-Meteo a nombre de icono."""
+    if code in (0, 1):
+        return "weather_sun" if is_day else "weather_moon"
+    if code == 2:
+        return "weather_partly"
+    if code in (3, 45, 48):
+        return "weather_cloud"
+    if code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86):
+        return "weather_rain"
+    if code in (95, 96, 99):
+        return "weather_storm"
+    return "weather_cloud"
+
+
+def wmo_to_spanish(code: int) -> str:
+    mapping = {
+        0: "Despejado",
+        1: "Mayormente despejado",
+        2: "Parcialmente nublado",
+        3: "Nublado",
+        45: "Niebla",
+        48: "Niebla densa",
+        51: "Llovizna ligera",
+        53: "Llovizna moderada",
+        55: "Llovizna intensa",
+        61: "Lluvia ligera",
+        63: "Lluvia moderada",
+        65: "Lluvia fuerte",
+        71: "Nieve ligera",
+        80: "Chubascos ligeros",
+        81: "Chubascos",
+        82: "Chubascos intensos",
+        95: "Tormenta eléctrica",
+        96: "Tormenta con granizo",
+        99: "Tormenta fuerte",
+    }
+    return mapping.get(code, "Variable")

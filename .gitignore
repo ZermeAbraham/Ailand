@@ -1,0 +1,24 @@
+# Subproyectos / respaldos independientes
+work_fork/
+backups/
+
+# Salidas de compilación e instaladores
+dist/
+release/
+build/
+
+# Configuración local sensible
+*.local.json
+
+# Python / QA / Logs / Datos locales
+__pycache__/
+*.py[cod]
+*$py.class
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.lock
+.pytest_cache/
+.vscode/
+.idea/
