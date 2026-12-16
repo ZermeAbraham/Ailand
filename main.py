@@ -314,7 +314,7 @@ def main() -> int:
     ):
         QTimer.singleShot(350, _open_onboarding)
 
-    log.info("Ailand v3.2 iniciado correctamente.")
+    log.info("Ailand v3.3 iniciado correctamente.")
     exit_code = app.exec()
     _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, disp_ok)
     island.shutdown()

@@ -1097,7 +1097,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert island._eyes_timer.isActive(), "Ojitos deben animar a 24-30 FPS en escritorio en reposo"
         island._eye_phase_until = 0.0
         island._on_eyes_tick()
-        assert island._eye_mood in ("normal", "curious", "alert")
+        assert island._eye_mood in ("normal", "curious", "alert", "sleep")
 
         saw_overlap = False
         orig_maybe_overlap = island._maybe_start_overlap_fade
@@ -1160,12 +1160,14 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         _wait_morph(island)
 
         # Al abrir la isla con control conectado se despliega directo el Hub Gamer (pestaña Rendimiento por defecto)
-        # y al cambiar con R1/RB a Pantallas aparece btn_tv_couch al índice 0.
+        # y al cambiar con R1/RB: Rendimiento -> Juegos -> Pantallas (con btn_tv_couch al índice 0).
         island.expand()
         _wait_morph(island)
         assert island._state == "game_bar"
         assert island._game_bar_widget is not None and island._game_bar_widget.isVisible()
         assert island._game_bar_widget.current_tab() == "perf"
+        island.gamepad_monitor.dpad_action.emit("tab_next")
+        assert island._game_bar_widget.current_tab() == "games"
         island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "display"
         assert island._game_bar_widget._nav_items[0] is island._game_bar_widget.btn_tv_couch
@@ -1232,8 +1234,25 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert "60%" in island._game_bar_widget.audio_pct_lbl.text()
         assert "1 BT" in island._game_bar_widget.bt_count_lbl.text()
 
-        # L1/R1 entre las 4 pestañas: perf -> display -> devices -> media -> perf
+        # L1/R1 entre las 5 pestañas: perf -> games -> display -> devices -> media -> perf
         assert island._game_bar_widget.current_tab() == "perf"
+        island._game_bar_widget.update_metrics(
+            {
+                "gpu_name": "RX 9060 XT",
+                "gpu_usage_percent": 52.0,
+                "gpu_temp_c": 49.0,
+                "gpu_hotspot_temp_c": 54.0,
+                "cpu_usage_percent": 31.0,
+                "cpu_temp_c": 62.0,
+                "vram_percent": 40.0,
+                "ram_percent": 48.0,
+                "gpu_power_w": 95.0,
+            }
+        )
+        assert "49°C" in island._game_bar_widget._temp_badges["gpu"].text()
+        assert "62°C" in island._game_bar_widget._temp_badges["cpu"].text()
+        island.gamepad_monitor.dpad_action.emit("tab_next")
+        assert island._game_bar_widget.current_tab() == "games"
         island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "display"
         assert island._game_bar_widget._focus_idx == 0
@@ -1302,8 +1321,9 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert not island._gaming_mode_active
         assert not island.vram_guard.is_active
         assert island.vram_guard._poll_timer.isActive()
-        assert not island._pixel_shift_timer.isActive()
-        assert island._opacity_anim.endValue() == 1.0 or abs(island.windowOpacity() - 1.0) < 0.02
+        assert island._pixel_shift_timer.isActive() == island._oled_care_active
+        exp_op = 0.72 if (island._oled_care_active and island._eye_mood == "sleep") else 1.0
+        assert abs(float(island._opacity_anim.endValue() or exp_op) - exp_op) < 0.02 or abs(island.windowOpacity() - exp_op) < 0.02
         assert island._eyes_timer.isActive(), "Ojitos deben reanudarse al salir de juego"
 
         # 5b) Desactivar gaming_hub y monitors -> 0% consumo de background timers/workers
@@ -1379,12 +1399,16 @@ def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
         d3d_fs=False,
     )
 
-    # 3) MascotWidget: timer solo activo cuando visible y no pausado
+    # 3) MascotWidget: timer solo activo cuando visible y no pausado, y modo dormido ("sleep")
     mascot = MascotWidget(next(iter(THEMES.values())), size=80)
     assert not mascot._timer.isActive()
     mascot.show()
     QApplication.processEvents()
     assert mascot._timer.isActive()
+    mascot.set_sleeping(True)
+    assert mascot.is_sleeping and mascot._timer.interval() == 120
+    mascot.trigger_cheer()
+    assert not mascot.is_sleeping and mascot._timer.interval() == 42
     mascot.set_paused(True)
     assert not mascot._timer.isActive()
     mascot.set_paused(False)
@@ -1394,20 +1418,62 @@ def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
     assert not mascot._timer.isActive()
     mascot.close()
 
-    # 4) Updater version comparison y selección de Ailand.exe (--onefile)
-    assert parse_version("v3.2.0") == (3, 2, 0)
-    assert is_newer_version("v3.3.0", "3.2.0")
-    assert not is_newer_version("v3.2.0", "3.2.0")
-    asset, sha_url = select_release_asset(
+    # 4) Updater version comparison y selección (.zip para --onedir y .exe para --onefile)
+    assert parse_version("v3.3.0") == (3, 3, 0)
+    assert is_newer_version("v3.4.0", "3.3.0")
+    assert not is_newer_version("v3.3.0", "3.3.0")
+    zip_asset, zip_sha = select_release_asset(
         [
-            {"name": "Ailand-Setup.exe", "browser_download_url": "https://example/setup.exe"},
-            {"name": "Ailand.exe", "browser_download_url": "https://example/Ailand.exe"},
-            {"name": "Ailand.exe.sha256", "browser_download_url": "https://example/Ailand.exe.sha256"},
+            {"name": "Ailand-Windows.zip", "browser_download_url": "https://example/Ailand-Windows.zip"},
+            {"name": "Ailand-Windows.zip.sha256", "browser_download_url": "https://example/Ailand-Windows.zip.sha256"},
         ],
-        prefer_onefile_exe=True,
+        prefer_onefile_exe=False,
     )
-    assert asset is not None and asset["name"] == "Ailand.exe"
-    assert sha_url.endswith("Ailand.exe.sha256")
+    assert zip_asset is not None and zip_asset["name"] == "Ailand-Windows.zip"
+    assert zip_sha.endswith("Ailand-Windows.zip.sha256")
+
+    # 4b) DownloadMonitor (Steam ACF + Chrome archivo terminado a Shelf), Steam Top Games, OLED Care & Alertas solo temperatura
+    from app.services.download_monitor import DownloadMonitorService, parse_steam_acf
+    from modules.display_audio import is_oled_monitor_name
+    from modules.game_library import GameEntry, parse_steam_localconfig_playtimes
+    from modules.vram_guard import VramGuard
+
+    acf_parsed = parse_steam_acf(
+        '"AppState"\n{\n  "appid" "1593500"\n  "name" "God of War"\n  "StateFlags" "1026"\n  "BytesToDownload" "1000"\n  "BytesDownloaded" "400"\n}\n'
+    )
+    assert acf_parsed is not None and acf_parsed["name"] == "God of War" and acf_parsed["state_flags"] == 1026
+
+    dl_dir = tmp_dir / "dl_watch"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    dm = DownloadMonitorService(downloads_dir=dl_dir, steam_dirs=[])
+    dl_events: list[str] = []
+    dm.file_downloaded.connect(lambda p: dl_events.append(p))
+    new_dl_file = dl_dir / "guia_ailand.pdf"
+    new_dl_file.write_bytes(b"%PDF-1.4 demo")
+    dm._check_completed_downloads()
+    assert len(dl_events) == 1 and dl_events[0].endswith("guia_ailand.pdf")
+    dm.stop()
+
+    pt_map = parse_steam_localconfig_playtimes(
+        '"UserLocalConfigStore"\n{\n  "Software"\n  {\n    "Valve"\n    {\n      "Steam"\n      {\n        "apps"\n        {\n          "1593500"\n          {\n            "Playtime" "3420"\n            "LastPlayed" "1797394275"\n          }\n        }\n      }\n    }\n  }\n}\n'
+    )
+    assert pt_map.get("1593500") == (3420, 1797394275)
+
+    assert is_oled_monitor_name("LG ULTRAGEAR+", r"DISPLAY\GSM5CE9")
+    assert not is_oled_monitor_name("Dell P2422H", r"DISPLAY\DEL41A0")
+
+    vg = VramGuard()
+    no_vram_alert = vg._evaluate_and_alert(
+        {"vram_percent": 96.0, "ram_percent": 91.0, "gpu_temp_c": 62.0, "cpu_temp_c": 64.0},
+        now=100.0,
+    )
+    assert no_vram_alert is None, "No debe alertar por desbordamiento de VRAM/RAM"
+    th_alert = vg._evaluate_and_alert(
+        {"vram_percent": 40.0, "ram_percent": 45.0, "gpu_temp_c": 93.0, "cpu_temp_c": 70.0},
+        now=105.0,
+    )
+    assert th_alert is not None and th_alert["type"] == "thermal"
+    vg.stop()
 
     # 5) Two-phase controller toast + borderless game hide/peek over paused game
     db_path = tmp_dir / "v32_test.db"

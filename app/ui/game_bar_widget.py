@@ -72,9 +72,9 @@ def _clear_layout_widgets(lay: QVBoxLayout, keep_trailing_stretch: bool = True) 
 
 
 class GamerHubWidget(QWidget):
-    """Dashboard Modo Gamer (640x320) en 4 pestañas con navegación L1/R1 (LB/RB) y D-Pad."""
+    """Dashboard Modo Gamer (640x320) en 5 pestañas con navegación L1/R1 (LB/RB) y D-Pad."""
 
-    TABS_ORDER: tuple[str, ...] = ("perf", "display", "devices", "media")
+    TABS_ORDER: tuple[str, ...] = ("perf", "games", "display", "devices", "media")
 
     def __init__(
         self,
@@ -87,6 +87,7 @@ class GamerHubWidget(QWidget):
         on_volume_action: Optional[Callable[[str], None]] = None,
         on_focus_media_app: Optional[Callable[[], None]] = None,
         on_open_desktop_hub: Optional[Callable[[], None]] = None,
+        on_launch_game: Optional[Callable[[object], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -99,6 +100,8 @@ class GamerHubWidget(QWidget):
         self._on_volume_action = on_volume_action or (lambda _a: None)
         self._on_focus_media_app = on_focus_media_app
         self._on_open_desktop_hub = on_open_desktop_hub
+        self._on_launch_game = on_launch_game
+        self._games_entries: list = []
 
         self._theme: Optional[ThemeSpec] = None
         self._current_tab = "perf"
@@ -141,6 +144,7 @@ class GamerHubWidget(QWidget):
 
         tabs_meta = (
             ("perf", "Rendimiento"),
+            ("games", "Juegos"),
             ("display", "Pantallas"),
             ("devices", "Dispositivos"),
             ("media", "Reproductor"),
@@ -191,9 +195,10 @@ class GamerHubWidget(QWidget):
 
         root.addLayout(hdr)
 
-        # ── Contenido de 4 pestañas ──────────────────────────────────────────
+        # ── Contenido de 5 pestañas ──────────────────────────────────────────
         self.stack = QStackedWidget(self)
         self._build_perf_page()
+        self._build_games_page()
         self._build_display_page()
         self._build_devices_page()
         self._build_media_page()
@@ -229,6 +234,7 @@ class GamerHubWidget(QWidget):
         grid.setRowStretch(1, 1)
 
         self._metric_rows: dict[str, tuple[QLabel, QProgressBar, QLabel]] = {}
+        self._temp_badges: dict[str, QLabel] = {}
         specs = (
             ("gpu", "GPU", 0, 0),
             ("cpu", "CPU", 0, 1),
@@ -239,16 +245,21 @@ class GamerHubWidget(QWidget):
             card = QFrame(page)
             card.setObjectName("CardAlt")
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setContentsMargins(12, 9, 12, 9)
             cl.setSpacing(6)
 
             top = QHBoxLayout()
             lbl = QLabel(title, card)
             lbl.setObjectName("TitleMd")
+            top.addWidget(lbl)
+            if key in ("gpu", "cpu"):
+                t_badge = QLabel("--°C", card)
+                t_badge.setObjectName("Badge")
+                self._temp_badges[key] = t_badge
+                top.addWidget(t_badge)
+            top.addStretch()
             val = QLabel("0%", card)
             val.setObjectName("Subtitle")
-            top.addWidget(lbl)
-            top.addStretch()
             top.addWidget(val)
             cl.addLayout(top)
 
@@ -274,7 +285,7 @@ class GamerHubWidget(QWidget):
         stat_col.setSpacing(2)
         self.perf_fps_lbl = QLabel("-- FPS • -- Hz", footer_card)
         self.perf_fps_lbl.setObjectName("TitleMd")
-        self.perf_footer_lbl = QLabel("GPU • Monitoreo en vivo", footer_card)
+        self.perf_footer_lbl = QLabel("GPU --°C • Hotspot --°C • CPU --°C", footer_card)
         self.perf_footer_lbl.setObjectName("Muted")
         stat_col.addWidget(self.perf_fps_lbl)
         stat_col.addWidget(self.perf_footer_lbl)
@@ -293,6 +304,116 @@ class GamerHubWidget(QWidget):
         self._tab_nav_entries["perf"] = [
             (self.btn_playnite, self._on_open_playnite),
         ]
+
+    def _build_games_page(self) -> None:
+        page = QWidget(self.stack)
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        t_lbl = QLabel("Tus juegos más jugados (Steam)", page)
+        t_lbl.setObjectName("TitleMd")
+        self.games_sub_lbl = QLabel("Selecciona para abrir al instante", page)
+        self.games_sub_lbl.setObjectName("Muted")
+        hdr.addWidget(t_lbl)
+        hdr.addStretch()
+        hdr.addWidget(self.games_sub_lbl)
+        vl.addLayout(hdr)
+
+        self.games_scroll = QScrollArea(page)
+        self.games_scroll.setWidgetResizable(True)
+        self.games_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.games_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._games_container = QWidget(self.games_scroll)
+        self._games_lay = QHBoxLayout(self._games_container)
+        self._games_lay.setContentsMargins(2, 2, 2, 4)
+        self._games_lay.setSpacing(8)
+        self._games_lay.addStretch()
+        self.games_scroll.setWidget(self._games_container)
+        vl.addWidget(self.games_scroll, 1)
+
+        self._tab_indices["games"] = self.stack.addWidget(page)
+        self._tab_nav_entries["games"] = []
+        self.set_games([])
+
+    def set_games(self, games: list) -> None:
+        self._games_entries = list(games or [])
+        while self._games_lay.count() > 1:
+            it = self._games_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        nav_list: list[tuple[QPushButton, Callable[[], None]]] = []
+        if not self._games_entries:
+            empty_lbl = QLabel(
+                "No se detectaron juegos instalados de Steam.\nPuedes abrir Playnite desde Rendimiento.",
+                self._games_container,
+            )
+            empty_lbl.setObjectName("Muted")
+            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._games_lay.insertWidget(0, empty_lbl, 1)
+            self.games_sub_lbl.setText("0 juegos")
+        else:
+            self.games_sub_lbl.setText(f"Top {len(self._games_entries)} • [A] Jugar")
+            for entry in self._games_entries:
+                title = str(getattr(entry, "title", "Juego"))
+                pt_lbl = str(getattr(entry, "playtime_label", ""))
+                cover_path = str(getattr(entry, "cover_path", "") or "")
+
+                btn = QPushButton(self._games_container)
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setFixedSize(118, 178)
+                btn.setToolTip(f"Jugar {title} ({pt_lbl})")
+
+                card_lay = QVBoxLayout(btn)
+                card_lay.setContentsMargins(5, 5, 5, 6)
+                card_lay.setSpacing(4)
+
+                cover_lbl = QLabel(btn)
+                cover_lbl.setFixedSize(106, 126)
+                cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                cover_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                loaded_pm = QPixmap()
+                if cover_path:
+                    img = QImage(cover_path)
+                    if not img.isNull():
+                        loaded_pm = _round_cover(img, 106, 8)
+                if not loaded_pm.isNull():
+                    cover_lbl.setPixmap(loaded_pm)
+                else:
+                    cover_lbl.setPixmap(get_icon("gamepad", 32, self._theme.accent if self._theme else "#5AC8FA").pixmap(32, 32))
+
+                name_lbl = QLabel(title[:16] + ("…" if len(title) > 16 else ""), btn)
+                name_lbl.setObjectName("TitleMd")
+                name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+                meta_lbl = QLabel(pt_lbl, btn)
+                meta_lbl.setObjectName("Muted")
+                meta_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                meta_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+                card_lay.addWidget(cover_lbl)
+                card_lay.addWidget(name_lbl)
+                card_lay.addWidget(meta_lbl)
+
+                cb = lambda _e=entry: (self._on_launch_game(_e) if self._on_launch_game else None)
+                btn.clicked.connect(lambda _=False, f=cb: f())
+                self._games_lay.insertWidget(max(0, self._games_lay.count() - 1), btn)
+                nav_list.append((btn, cb))
+
+        self._tab_nav_entries["games"] = nav_list
+        if self._current_tab == "games":
+            self._nav_entries = nav_list
+            self._nav_items = [b for b, _ in nav_list]
+            self._focus_idx = 0
+            self._refresh_focus_styles()
 
     def _build_display_page(self) -> None:
         page = QWidget(self.stack)
@@ -735,12 +856,13 @@ class GamerHubWidget(QWidget):
         cpu_t = m.get("cpu_temp_c")
         gpu_p = float(m.get("gpu_usage_percent") or 0.0)
         gpu_t = m.get("gpu_temp_c")
+        gpu_hot = m.get("gpu_hotspot_temp_c")
         vram_p = float(m.get("vram_percent") or 0.0)
         ram_p = float(m.get("ram_percent") or 0.0)
 
         rows_data = {
-            "cpu": (cpu_p, f"{cpu_p:.0f}% · {_fmt_opt(cpu_t, '°')}"),
-            "gpu": (gpu_p, f"{gpu_p:.0f}% · {_fmt_opt(gpu_t, '°')}"),
+            "cpu": (cpu_p, f"{cpu_p:.0f}%"),
+            "gpu": (gpu_p, f"{gpu_p:.0f}%"),
             "vram": (vram_p, f"{vram_p:.0f}%"),
             "ram": (ram_p, f"{ram_p:.0f}%"),
         }
@@ -749,7 +871,7 @@ class GamerHubWidget(QWidget):
             clamped = max(0, min(100, int(round(pct))))
             bar.setValue(clamped)
             val.setText(txt)
-            if (key == "vram" and pct >= 90) or (key == "ram" and pct >= 85) or pct >= 95:
+            if pct >= 95:
                 bar_col = "#EF4444"
             elif pct >= 78:
                 bar_col = "#F59E0B"
@@ -760,6 +882,30 @@ class GamerHubWidget(QWidget):
                 f"QProgressBar::chunk {{ background: {bar_col}; border-radius: 4px; }}"
             )
 
+        def _style_temp_badge(badge: Optional[QLabel], t_val: object, warn_t: float, crit_t: float) -> None:
+            if badge is None:
+                return
+            if t_val is None:
+                badge.setText("N/D °C")
+                badge.setStyleSheet(
+                    "background: rgba(255,255,255,14); color: #9CA3AF; border-radius: 6px; padding: 1px 6px; font-weight: 700; font-size: 11px;"
+                )
+                return
+            tf = float(t_val)
+            badge.setText(f"{tf:.0f}°C")
+            if tf >= crit_t:
+                bg, fg = "rgba(239,68,68,55)", "#FCA5A5"
+            elif tf >= warn_t:
+                bg, fg = "rgba(245,158,11,50)", "#FCD34D"
+            else:
+                bg, fg = "rgba(34,197,94,42)", "#86EFAC"
+            badge.setStyleSheet(
+                f"background: {bg}; color: {fg}; border-radius: 6px; padding: 1px 6px; font-weight: 700; font-size: 11px;"
+            )
+
+        _style_temp_badge(self._temp_badges.get("gpu"), gpu_t, 72.0, 85.0)
+        _style_temp_badge(self._temp_badges.get("cpu"), cpu_t, 75.0, 90.0)
+
         fps = m.get("fps")
         hz = m.get("refresh_rate_hz")
         fps_str = f"{float(fps):.0f} FPS" if fps is not None else "-- FPS"
@@ -768,8 +914,9 @@ class GamerHubWidget(QWidget):
 
         gname = str(m.get("gpu_name") or "GPU")
         pwr = m.get("gpu_power_w")
+        hot_s = f" • Hotspot {_fmt_opt(gpu_hot, '°C')}" if gpu_hot is not None else ""
         pwr_s = f" • {float(pwr):.0f}W" if pwr is not None else ""
-        self.perf_footer_lbl.setText(f"{gname[:32]}{pwr_s}")
+        self.perf_footer_lbl.setText(f"{gname[:22]} • GPU {_fmt_opt(gpu_t, '°C')}{hot_s}{pwr_s}")
 
     def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], theme: ThemeSpec) -> None:
         self._theme = theme
@@ -1123,15 +1270,15 @@ class ResourceAlertWidget(QWidget):
         if isinstance(reasons, list) and reasons:
             badge_txt = " · ".join(str(r) for r in reasons[:2])
         else:
-            atype = str(payload.get("type") or "ram")
-            v_pct = float(payload.get("vram_percent") or 0.0)
-            r_pct = float(payload.get("ram_percent") or 0.0)
-            if atype == "vram_and_ram":
-                badge_txt = f"VRAM {v_pct:.0f}% · RAM {r_pct:.0f}%"
-            elif atype == "vram":
-                badge_txt = f"VRAM {v_pct:.0f}%"
+            atype = str(payload.get("type") or "thermal")
+            if atype == "thermal":
+                g_t = payload.get("gpu_temp_c")
+                c_t = payload.get("cpu_temp_c")
+                badge_txt = f"Temp GPU {_fmt_opt(g_t, '°C')} · CPU {_fmt_opt(c_t, '°C')}"
             else:
-                badge_txt = f"RAM {r_pct:.0f}%"
+                v_pct = float(payload.get("vram_percent") or 0.0)
+                r_pct = float(payload.get("ram_percent") or 0.0)
+                badge_txt = f"VRAM {v_pct:.0f}% · RAM {r_pct:.0f}%"
         self.metric_badge.setText(badge_txt)
 
         cpu_p = payload.get("cpu_usage_percent")
@@ -1160,8 +1307,8 @@ class ResourceAlertWidget(QWidget):
             self.btn_close_proc.setEnabled(True)
             self.btn_close_proc.setVisible(True)
         else:
-            self.proc_lbl.setText("Carga elevada detectada")
-            self.detail_lbl.setText("Sin procesos secundarios elegibles")
+            self.proc_lbl.setText("Temperatura elevada detectada")
+            self.detail_lbl.setText("Revisa ventilación o limita FPS [B]")
             self.btn_close_proc.setEnabled(False)
             self.btn_close_proc.setVisible(False)
 

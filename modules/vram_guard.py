@@ -37,7 +37,7 @@ DEFAULT_RAM_ALERT_PERCENT = 85.0
 DEFAULT_CPU_ALERT_PERCENT = 95.0
 DEFAULT_GPU_TEMP_ALERT_C = 85.0
 DEFAULT_GPU_HOTSPOT_ALERT_C = 98.0
-DEFAULT_CPU_TEMP_ALERT_C = 88.0
+DEFAULT_CPU_TEMP_ALERT_C = 90.0
 DEFAULT_ALERT_COOLDOWN_SEC = 15.0
 
 _BYTES_PER_MB = 1024.0 * 1024.0
@@ -938,6 +938,7 @@ class VramGuard(QObject):
         self._idle_watch = False
         self._live_hud = False
         self._high_cpu_streak = 0
+        self._high_temp_streak = 0
         self._dxgi: Optional[_DxgiVramReader] = None
         self._adlx: Optional[_AdlxReader] = None
         self._prev_cpu_times: Optional[tuple[int, int, int]] = None
@@ -985,6 +986,7 @@ class VramGuard(QObject):
             if self._adlx is not None:
                 self._adlx.set_tracking(False)
             self._high_cpu_streak = 0
+            self._high_temp_streak = 0
             return
 
         self._ensure_backends()
@@ -1008,6 +1010,7 @@ class VramGuard(QObject):
         if not enabled_bool:
             self._last_alert_time = 0.0
             self._high_cpu_streak = 0
+            self._high_temp_streak = 0
         self._sync_polling_state(immediate=enabled_bool)
 
     @Slot(bool)
@@ -1036,6 +1039,7 @@ class VramGuard(QObject):
         self._live_hud = False
         self._last_alert_time = 0.0
         self._high_cpu_streak = 0
+        self._high_temp_streak = 0
         self._poll_timer.stop()
         if self._adlx is not None:
             self._adlx.set_tracking(False)
@@ -1136,11 +1140,9 @@ class VramGuard(QObject):
         metrics: dict[str, object],
         now: Optional[float] = None,
     ) -> Optional[dict[str, object]]:
-        """Evalúa VRAM, RAM, CPU sostenido y temperaturas; emite resource_alert completo."""
+        """Evalúa solo temperaturas altas dentro de juego (sin alertas por VRAM/RAM)."""
         vram_pct = float(metrics.get("vram_percent") or 0.0)
         ram_pct = float(metrics.get("ram_percent") or 0.0)
-        cpu_pct_raw = metrics.get("cpu_usage_percent")
-        cpu_pct = float(cpu_pct_raw) if cpu_pct_raw is not None else None
         gpu_temp_raw = metrics.get("gpu_temp_c")
         gpu_temp = float(gpu_temp_raw) if gpu_temp_raw is not None else None
         gpu_hot_raw = metrics.get("gpu_hotspot_temp_c")
@@ -1148,25 +1150,17 @@ class VramGuard(QObject):
         cpu_temp_raw = metrics.get("cpu_temp_c")
         cpu_temp = float(cpu_temp_raw) if cpu_temp_raw is not None else None
 
-        if cpu_pct is not None and cpu_pct >= self._cpu_threshold:
-            self._high_cpu_streak += 1
-        else:
-            self._high_cpu_streak = 0
-
-        vram_high = vram_pct > self._vram_threshold
-        ram_high = ram_pct > self._ram_threshold
-        cpu_high = self._high_cpu_streak >= 2
         gpu_temp_high = gpu_temp is not None and gpu_temp >= self._gpu_temp_threshold
         gpu_hot_high = gpu_hot is not None and gpu_hot >= self._gpu_hotspot_threshold
         cpu_temp_high = cpu_temp is not None and cpu_temp >= self._cpu_temp_threshold
 
+        critical_temp = bool(
+            (gpu_temp is not None and gpu_temp >= self._gpu_temp_threshold + 6.0)
+            or (gpu_hot is not None and gpu_hot >= self._gpu_hotspot_threshold + 6.0)
+            or (cpu_temp is not None and cpu_temp >= self._cpu_temp_threshold + 5.0)
+        )
+
         reasons: list[str] = []
-        if vram_high:
-            reasons.append(f"VRAM {vram_pct:.0f}%")
-        if ram_high:
-            reasons.append(f"RAM {ram_pct:.0f}%")
-        if cpu_high and cpu_pct is not None:
-            reasons.append(f"CPU {cpu_pct:.0f}%")
         if gpu_hot_high and gpu_hot is not None:
             reasons.append(f"Hotspot GPU {gpu_hot:.0f}°C")
         elif gpu_temp_high and gpu_temp is not None:
@@ -1175,7 +1169,12 @@ class VramGuard(QObject):
             reasons.append(f"Temp CPU {cpu_temp:.0f}°C")
 
         if not reasons:
+            self._high_temp_streak = 0
             self._last_alert_time = 0.0
+            return None
+
+        self._high_temp_streak += 1
+        if self._high_temp_streak < 2 and not critical_temp:
             return None
 
         ts = time.monotonic() if now is None else now
@@ -1183,25 +1182,8 @@ class VramGuard(QObject):
             return None
 
         self._last_alert_time = ts
-        if vram_high and ram_high:
-            alert_type = "vram_and_ram"
-            percent = max(vram_pct, ram_pct)
-        elif vram_high:
-            alert_type = "vram"
-            percent = vram_pct
-        elif ram_high:
-            alert_type = "ram"
-            percent = ram_pct
-        elif gpu_temp_high or gpu_hot_high or cpu_temp_high:
-            alert_type = "thermal"
-            percent = max(
-                gpu_hot or 0.0,
-                gpu_temp or 0.0,
-                cpu_temp or 0.0,
-            )
-        else:
-            alert_type = "cpu"
-            percent = cpu_pct or 0.0
+        alert_type = "thermal"
+        percent = max(gpu_hot or 0.0, gpu_temp or 0.0, cpu_temp or 0.0)
 
         top_proc = find_top_background_ram_process()
         alert_payload: dict[str, object] = {
@@ -1234,7 +1216,8 @@ class VramGuard(QObject):
             return
         metrics = self.read_metrics()
         self.metrics_updated.emit(metrics)
-        self._evaluate_and_alert(metrics)
+        if self._active:
+            self._evaluate_and_alert(metrics)
 
 
 # ---------------------------------------------------------------------------

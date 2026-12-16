@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Especificación PyInstaller (--onefile) para distribuir Ailand v3.2.0 como único binario."""
+"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand v3.3.0."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files
@@ -26,10 +26,12 @@ hidden_imports = sorted(
             "app.ui.mascot",
             "app.services.win32_windows",
             "app.services.updater_service",
+            "app.services.download_monitor",
             "modules.game_tracker",
             "modules.gamepad_monitor",
             "modules.vram_guard",
             "modules.display_audio",
+            "modules.game_library",
         ]
     )
 )
@@ -160,17 +162,13 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="Ailand",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -179,4 +177,14 @@ exe = EXE(
     entitlements_file=None,
     icon=str(ROOT / "assets" / "ailand.ico"),
     version=str(ROOT / "build_scripts" / "version_info.txt"),
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="Ailand",
 )

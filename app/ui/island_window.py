@@ -136,6 +136,7 @@ from app.icons import get_icon
 from app.services.audio_meter_service import AudioMeterService
 from app.services.clipboard_service import ClipboardService
 from app.services.converter_service import SmartConverterService
+from app.services.download_monitor import DownloadMonitorService, DownloadProgress
 from app.services.gemini_service import GeminiService
 from app.services.lyrics_service import LyricLine, LyricsService, make_cache_key
 from app.services.media_service import MediaService, MediaSnapshot
@@ -157,6 +158,7 @@ from app.ui.compact_pill import (
     resolve_compact_lyric_text,
 )
 from app.ui.home_tab import HomeTab
+from app.ui.mascot import IDLE_SLEEP_SEC, get_idle_seconds
 from app.ui.motion import (
     SlidingNavCapsule,
     lerp_rect_clamped,
@@ -176,8 +178,10 @@ from modules.display_audio import (
     PROFILE_SAMSUNG,
     PROFILE_TV,
     DisplayAudioManager,
+    detect_screen_is_oled,
     profile_display_label,
 )
+from modules.game_library import GameLibraryScanner, launch_game
 from modules.game_tracker import GameTracker
 from modules.gamepad_monitor import GamepadMonitor
 from modules.vram_guard import VramGuard
@@ -321,11 +325,14 @@ class IslandWindow(QWidget):
         self._last_listener_status: tuple[str, bool] = ("Escuchando notificaciones...", True)
         self._paused_for_game = False
         self._gaming_mode_active = False
+        self._oled_care_active = False
+        self._oled_monitor_name = ""
         self._gamer_hub_mode = False
         self._manual_desktop_override = False
         self._connected_controller_count = 0
         self._game_bar_over_paused_game = False
         self._active_game_name = ""
+        self._active_download: Optional[DownloadProgress] = None
         self._oled_pixel_shift_idx = 0
         self._oled_pixel_shift: tuple[int, int] = (0, 0)
         self._pre_fs_state: Optional[str] = None
@@ -489,6 +496,8 @@ class IslandWindow(QWidget):
         self.telemetry = ProcessTelemetry()
         self.updater = UpdaterService(self)
         self._updater_silent_check = True
+        self.download_monitor = DownloadMonitorService(parent=self)
+        self.game_library = GameLibraryScanner()
 
         # Módulos gaming integrados (0% CPU en reposo)
         self.game_tracker = GameTracker(parent=self)
@@ -945,11 +954,13 @@ class IslandWindow(QWidget):
             on_volume_action=MediaService.system_volume,
             on_focus_media_app=self.focus_media_app,
             on_open_desktop_hub=self.switch_to_desktop_mode,
+            on_launch_game=self._on_launch_game,
             parent=self._pill_clip_host,
         )
         self._game_bar_widget.hide()
         self._game_bar_widget.apply_theme(self._effective_theme())
         self._game_bar_widget.set_game_context(self._gaming_mode_active, self._active_game_name)
+        self._game_bar_widget.set_games(self.game_library.get_top_games(limit=8))
         self._game_bar_widget.update_media(self.media.snapshot, self.media.artwork, self._media_theme())
         if self._last_batteries:
             self._game_bar_widget.update_batteries(self._last_batteries)
@@ -1278,6 +1289,11 @@ class IslandWindow(QWidget):
         self.updater.download_progress.connect(self._on_updater_progress)
         self.updater.download_ready.connect(self._on_updater_ready)
         self.updater.download_failed.connect(self._on_updater_failed)
+
+        self.download_monitor.download_updated.connect(self._on_download_updated)
+        self.download_monitor.file_downloaded.connect(self._on_file_downloaded)
+
+        self._refresh_oled_monitor_state()
 
         if self._modules.get("gaming_hub", True):
             self.game_tracker.start()
@@ -2320,6 +2336,61 @@ class IslandWindow(QWidget):
                 self._start_morph(ANIM_MICRO_EXIT_MS, QEasingCurve.Type.OutCubic)
                 self.update()
 
+    def _on_download_updated(self, dl: object) -> None:
+        self._active_download = dl if isinstance(dl, DownloadProgress) and dl.active else None
+        if self._state == "compact":
+            self._refresh_compact_geometry()
+            self._update_pulse_rate()
+            self._update_eyes_timer_state()
+            self.update()
+
+    def _on_file_downloaded(self, file_path: str) -> None:
+        if not self._modules.get("shelf", True):
+            return
+        added = self.shelf_ocr.add_files([file_path])
+        if added > 0:
+            name = os.path.basename(file_path)
+            self._clip_pulse = 1.0
+            self._clip_pulse_anim.stop()
+            self._clip_pulse_anim.start()
+            self.notifications.push_notification(
+                "Estante",
+                "Descarga guardada en Estante",
+                name,
+                category="shelf",
+                trigger_toast=False,
+            )
+            self.show_toast(
+                "Guardado en Estante",
+                name,
+                duration_ms=2600,
+                category="shelf",
+                badge_text="SHELF",
+            )
+
+    def _on_launch_game(self, entry: object) -> None:
+        if launch_game(entry):
+            title = str(getattr(entry, "title", "Juego"))
+            self.collapse_game_bar()
+            self.show_toast("Iniciando juego", title, duration_ms=2600, category="gamepad", badge_text="PLAY")
+
+    def _refresh_oled_monitor_state(self) -> None:
+        ref = self._visible_global_rect().center() if self._current_rect.width() > 0 else self.frameGeometry().center()
+        scr = QGuiApplication.screenAt(ref) or QGuiApplication.primaryScreen()
+        sname = scr.name() if scr else ""
+        smodel = scr.model() if scr else ""
+        is_oled, label = detect_screen_is_oled(sname, smodel)
+        self._oled_care_active = bool(is_oled)
+        self._oled_monitor_name = label if is_oled else ""
+        if self._oled_care_active or self._gaming_mode_active:
+            if not self._pixel_shift_timer.isActive():
+                self._pixel_shift_timer.start()
+        elif self._pixel_shift_timer.isActive():
+            self._pixel_shift_timer.stop()
+            self._oled_pixel_shift_idx = 0
+            self._oled_pixel_shift = (0, 0)
+        self._sync_gaming_opacity()
+
     def _on_heavy_game_changed(self, active: bool, exe_name: str) -> None:
         if self._game_mode_action == "off":
             return
@@ -2345,6 +2416,7 @@ class IslandWindow(QWidget):
                     self._state = "compact"
                 self.media.set_game_suspended(True)
                 self.notifications.set_game_suspended(True)
+                self.download_monitor.set_game_suspended(True)
                 if self.home_tab is not None:
                     self.home_tab._clock_timer.stop()
                     self.home_tab.set_mascot_paused(True)
@@ -2359,6 +2431,7 @@ class IslandWindow(QWidget):
                 self._game_bar_over_paused_game = False
                 self.media.set_game_suspended(False)
                 self.notifications.set_game_suspended(False)
+                self.download_monitor.set_game_suspended(False)
                 self._schedule_next_minute_tick()
                 if self.home_tab is not None:
                     self.home_tab.set_mascot_paused(False)
@@ -2510,6 +2583,8 @@ class IslandWindow(QWidget):
     def _compact_pill_width(self) -> int:
         if self._drag_hover_visual:
             return 300
+        if self._active_download is not None and self._active_download.active:
+            return 320
         snap = self.media.snapshot
         if snap.source == "none":
             if self._modules["pomodoro"] and self.pomodoro.is_running:
@@ -2683,6 +2758,8 @@ class IslandWindow(QWidget):
             pw = self._compact_pill_width()
             if self._is_lyric_compact_active():
                 ph = COMPACT_PILL_LYRIC_H
+            elif self._active_download is not None and self._active_download.active:
+                ph = COMPACT_PILL_H
             elif self.media.snapshot.source == "none" and not self.pomodoro.is_running:
                 ph = COMPACT_IDLE_H
             else:
@@ -3193,6 +3270,8 @@ class IslandWindow(QWidget):
             if spinning:
                 desired = 33
         elif self._state == "compact":
+            if self._active_download is not None and self._active_download.active:
+                desired = 40
             snap = self.media.snapshot
             target = 1.0 if snap.is_playing else (0.18 if snap.source != "none" else 0.0)
             if snap.is_playing or abs(self._wave_level - target) > 0.01 or self._audio_peak > 0.01:
@@ -3255,6 +3334,7 @@ class IslandWindow(QWidget):
             and not self._paused_for_game
             and self._eyes_tracking_enabled
             and self._state == "compact"
+            and self._active_download is None
             and self.media.snapshot.source == "none"
             and not (self._modules.get("pomodoro", True) and self.pomodoro.is_running)
             and self.isVisible()
@@ -3287,12 +3367,19 @@ class IslandWindow(QWidget):
 
         if now < self._eye_alert_until:
             new_mood = "alert"
+        elif get_idle_seconds() >= IDLE_SLEEP_SEC:
+            new_mood = "sleep"
         elif self._eye_follow_active:
             new_mood = "curious"
         else:
             new_mood = "normal"
         if new_mood != self._eye_mood:
             self._eye_mood = new_mood
+            if self.home_tab is not None:
+                self.home_tab.mascot.set_sleeping(new_mood == "sleep")
+            if self._minimal_hub is not None:
+                self._minimal_hub.mascot.set_sleeping(new_mood == "sleep")
+            self._sync_gaming_opacity()
             changed = True
 
         # Seguimiento intermitente hacia el cursor o mirada relajada en reposo
@@ -3344,12 +3431,14 @@ class IslandWindow(QWidget):
     def _sync_gaming_opacity(self) -> None:
         if self._gaming_mode_active:
             target = 0.94 if self._state in ("game_bar", "vram_alert") else OLED_GAMING_OPACITY
+        elif self._oled_care_active and self._eye_mood == "sleep" and self._state in ("compact", "orb"):
+            target = 0.72
         else:
             target = 1.0
         self._animate_window_opacity(target)
 
     def _on_oled_pixel_shift_tick(self) -> None:
-        if not self._gaming_mode_active:
+        if not (self._gaming_mode_active or self._oled_care_active):
             self._pixel_shift_timer.stop()
             self._oled_pixel_shift = (0, 0)
             return
@@ -3393,9 +3482,10 @@ class IslandWindow(QWidget):
                 self._pixel_shift_timer.start()
         else:
             self.vram_guard.set_active(False)
-            self._pixel_shift_timer.stop()
-            self._oled_pixel_shift_idx = 0
-            self._oled_pixel_shift = (0, 0)
+            if not self._oled_care_active:
+                self._pixel_shift_timer.stop()
+                self._oled_pixel_shift_idx = 0
+                self._oled_pixel_shift = (0, 0)
             self._glass.clear()
             self._eyes_tracking_enabled = True
             self._sync_gaming_opacity()
@@ -3435,6 +3525,7 @@ class IslandWindow(QWidget):
                 w.setGraphicsEffect(None)
 
         gb = self._ensure_game_bar_widget()
+        gb.set_games(self.game_library.get_top_games(limit=8))
         gb.switch_tab("perf")
         gb.apply_theme(self._effective_theme())
         gb.set_game_context(self._gaming_mode_active, self._active_game_name)
@@ -3678,6 +3769,7 @@ class IslandWindow(QWidget):
         self.display_audio.toggle_desktop_tv()
 
     def _on_display_profile_switched(self, ok: bool, info: str) -> None:
+        QTimer.singleShot(400, self._refresh_oled_monitor_state)
         if self._game_bar_widget is not None:
             self._game_bar_widget.set_display_feedback(ok, info)
             if ok:
@@ -4055,6 +4147,7 @@ class IslandWindow(QWidget):
         if self._drag_active:
             self._drag_active = False
             self.storage.set_setting("x_offset", self._x_offset)
+            self._refresh_oled_monitor_state()
             return
         super().mouseReleaseEvent(event)
 
@@ -4182,6 +4275,7 @@ class IslandWindow(QWidget):
                 toast_category=self._toast_category if toast_t else "info",
                 toast_badge=self._toast_badge if toast_t else "",
                 toast_progress=toast_prog,
+                download_info=self._active_download,
             )
             p.restore()
 
@@ -4466,6 +4560,7 @@ class IslandWindow(QWidget):
         self.vram_guard.stop()
         self.display_audio.stop()
         self.sys_monitor.stop()
+        self.download_monitor.stop()
         self.audio_meter.release()
         self.notifications.shutdown()
         self.media.shutdown()

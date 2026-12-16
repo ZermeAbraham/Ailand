@@ -428,6 +428,12 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
         p.setBrush(col)
         p.drawPath(tri)
 
+    elif name == "download":
+        p.drawLine(QPointF(s * 0.50, s * 0.18), QPointF(s * 0.50, s * 0.64))
+        p.drawLine(QPointF(s * 0.33, s * 0.48), QPointF(s * 0.50, s * 0.65))
+        p.drawLine(QPointF(s * 0.67, s * 0.48), QPointF(s * 0.50, s * 0.65))
+        p.drawLine(QPointF(s * 0.22, s * 0.80), QPointF(s * 0.78, s * 0.80))
+
     p.end()
     return px
 

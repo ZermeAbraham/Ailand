@@ -293,6 +293,7 @@ def paint_compact_pill_content(
     toast_category: str = "info",
     toast_badge: str = "",
     toast_progress: float = 1.0,
+    download_info: Optional[object] = None,
 ) -> None:
     """Dibuja el contenido nítido dentro de la píldora compacta, letras estilo Nusa o Toast Peek."""
     painter.save()
@@ -477,6 +478,61 @@ def paint_compact_pill_content(
         painter.drawText(
             text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_l
         )
+        painter.restore()
+        return
+
+    # ── Modo Descarga Activa (Línea de tiempo para Steam / Chrome) ──
+    if download_info is not None and getattr(download_info, "active", False) and not gaming_mode:
+        cy = inner.center().y() - 1.5
+        dl_src = str(getattr(download_info, "source", "chrome"))
+        dl_col = QColor("#38BDF8" if dl_src == "steam" else "#34D399")
+        dl_px = draw_icon_pixmap("download", size=14, color=dl_col.name())
+        painter.drawPixmap(int(inner.left()), int(cy - 7), dl_px)
+
+        prog = getattr(download_info, "progress", None)
+        dl_mb = float(getattr(download_info, "downloaded_mb", 0.0) or 0.0)
+        spd = float(getattr(download_info, "speed_mbps", 0.0) or 0.0)
+        if prog is not None:
+            right_txt = f"{int(round(max(0.0, min(1.0, float(prog))) * 100))}%"
+        elif spd > 0.05:
+            right_txt = f"{dl_mb:.0f}MB · {spd:.1f}/s"
+        else:
+            right_txt = f"{dl_mb:.1f} MB"
+
+        f_dl = QFont("Segoe UI", 11)
+        f_dl.setPixelSize(_fs(11, font_scale))
+        f_dl.setBold(True)
+        painter.setFont(f_dl)
+        rw = float(painter.fontMetrics().horizontalAdvance(right_txt) + 6)
+
+        painter.setPen(dl_col)
+        painter.drawText(
+            QRectF(inner.right() - rw, inner.top(), rw, inner.height() - 4.0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+            right_txt,
+        )
+
+        name_txt = str(getattr(download_info, "name", "Descargando"))
+        name_rect = QRectF(inner.left() + 19.0, inner.top(), max(40.0, inner.width() - 24.0 - rw), inner.height() - 4.0)
+        painter.setPen(text_primary)
+        elided_n = painter.fontMetrics().elidedText(name_txt, Qt.TextElideMode.ElideRight, int(name_rect.width()))
+        painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_n)
+
+        # Línea de tiempo en el borde inferior de la píldora
+        bar_rect = QRectF(inner.left() + 2.0, pill_rect.bottom() - 5.0, max(20.0, inner.width() - 4.0), 3.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 34))
+        painter.drawRoundedRect(bar_rect, 1.5, 1.5)
+        painter.setBrush(dl_col)
+        if prog is not None:
+            fill_w = max(4.0, bar_rect.width() * max(0.0, min(1.0, float(prog))))
+            painter.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), fill_w, bar_rect.height()), 1.5, 1.5)
+        else:
+            seg_w = max(24.0, bar_rect.width() * 0.28)
+            sweep = (math.sin(anim_phase * 1.4) + 1.0) * 0.5
+            seg_x = bar_rect.left() + sweep * (bar_rect.width() - seg_w)
+            painter.drawRoundedRect(QRectF(seg_x, bar_rect.top(), seg_w, bar_rect.height()), 1.5, 1.5)
+
         painter.restore()
         return
 

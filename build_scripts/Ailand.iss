@@ -1,11 +1,11 @@
-; Script de Inno Setup 6 para instalar Ailand v3.2.0 por usuario (sin UAC administrador)
+; Script de Inno Setup 6 para instalar Ailand v3.3.0 por usuario (sin UAC administrador)
 
 #define MyAppName "Ailand"
-#define MyAppVersion "3.2.0"
+#define MyAppVersion "3.3.0"
 #define MyAppPublisher "Ailand"
 #define MyAppExeName "Ailand.exe"
-#ifndef AppDistFile
-  #define AppDistFile "..\dist\Ailand.exe"
+#ifndef AppDistDir
+  #define AppDistDir "..\dist\Ailand"
 #endif
 
 [Setup]
@@ -37,7 +37,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "startup"; Description: "Iniciar Ailand automáticamente con Windows"; GroupDescription: "Opciones adicionales:"
 
 [Files]
-Source: "{#AppDistFile}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
+Source: "{#AppDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

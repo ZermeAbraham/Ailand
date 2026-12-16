@@ -1,4 +1,4 @@
-name: Release Ailand Executable
+name: Release Ailand Package
 
 on:
   push:
@@ -33,7 +33,7 @@ jobs:
         run: |
           python tests/verify_app.py
 
-      - name: Build single-file executable and run smoke test
+      - name: Build fast onedir package and run smoke test
         shell: pwsh
         run: |
           .\build_scripts\build_release.ps1
@@ -43,7 +43,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release/Ailand.exe
-            release/Ailand.exe.sha256
+            release/Ailand-Windows.zip
+            release/Ailand-Windows.zip.sha256
             release/SHA256SUMS.txt
           generate_release_notes: true

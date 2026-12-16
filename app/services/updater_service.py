@@ -176,7 +176,7 @@ class UpdaterService(QObject):
 
             asset, sha_url = select_release_asset(
                 data.get("assets") or [],
-                prefer_onefile_exe=_is_frozen_onefile() or not getattr(sys, "frozen", False),
+                prefer_onefile_exe=_is_frozen_onefile(),
             )
             if asset is None:
                 raise HttpClientError("El release no contiene Ailand.exe ni paquete compatible.")
@@ -312,6 +312,42 @@ class UpdaterService(QObject):
             creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.Popen(["cmd.exe", "/c", str(bat_path)], creationflags=creation)
             return True, "Aplicando actualización y reiniciando Ailand..."
+
+        if src.suffix.lower() == ".zip":
+            ps_path = UPDATES_DIR / "apply_zip_update.ps1"
+            stage_dir = UPDATES_DIR / "stage_unzip"
+            app_dir = current_exe.parent
+            ps_script = (
+                f"$ErrorActionPreference = 'Stop'\n"
+                f"$pidToWait = {pid}\n"
+                f"for ($i = 0; $i -lt 30; $i++) {{\n"
+                f"  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\n"
+                f"  Start-Sleep -Milliseconds 350\n"
+                f"}}\n"
+                f"Start-Sleep -Milliseconds 400\n"
+                f"$stage = '{str(stage_dir)}'\n"
+                f"if (Test-Path $stage) {{ Remove-Item $stage -Recurse -Force }}\n"
+                f"Expand-Archive -Path '{str(src)}' -DestinationPath $stage -Force\n"
+                f"$srcRoot = $stage\n"
+                f"if (-not (Test-Path (Join-Path $srcRoot 'Ailand.exe'))) {{\n"
+                f"  $sub = Get-ChildItem $stage -Directory | Where-Object {{ Test-Path (Join-Path $_.FullName 'Ailand.exe') }} | Select-Object -First 1\n"
+                f"  if ($sub) {{ $srcRoot = $sub.FullName }}\n"
+                f"}}\n"
+                f"if (Test-Path (Join-Path $srcRoot 'Ailand.exe')) {{\n"
+                f"  Copy-Item (Join-Path $srcRoot '*') '{str(app_dir)}' -Recurse -Force\n"
+                f"}}\n"
+                f"Start-Process -FilePath '{str(current_exe)}'\n"
+                f"Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue\n"
+                f"Remove-Item '{str(src)}' -Force -ErrorAction SilentlyContinue\n"
+                f"Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
+            )
+            ps_path.write_text(ps_script, encoding="utf-8")
+            creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_path)],
+                creationflags=creation,
+            )
+            return True, "Extrayendo actualización y reiniciando Ailand..."
 
         try:
             os.startfile(str(src.parent))
