@@ -1,4 +1,4 @@
-"""Ventana independiente de Configuración estilo app aparte (se destruye al cerrar para consumir 0 MB)."""
+"""Ventana independiente de Configuración estilo macOS System Settings (0 MB al cerrarla)."""
 
 from __future__ import annotations
 
@@ -6,24 +6,196 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from app.icons import get_icon
 from app.services.gemini_service import GeminiService
-from app.services.outlook_service import OutlookCalendarService
-from app.themes import ThemeSpec, build_stylesheet
+from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet
 from app.ui.settings_tab import SettingsTab
 
 
+def _macos_settings_qss(theme: ThemeSpec) -> str:
+    """QSS sobrio tipo macOS / Nusa para la ventana de Configuración."""
+    is_dark = theme.is_dark
+    sidebar_bg = "#161618" if is_dark else "#E9E9EE"
+    content_bg = "#1E1E21" if is_dark else "#F5F5F7"
+    group_bg = "#26262A" if is_dark else "#FFFFFF"
+    seg_bg = "#1A1A1D" if is_dark else "#E2E2E8"
+    seg_active = "#36363B" if is_dark else "#FFFFFF"
+    row_sep = "rgba(255, 255, 255, 18)" if is_dark else "rgba(0, 0, 0, 18)"
+    group_border = "rgba(255, 255, 255, 24)" if is_dark else "rgba(0, 0, 0, 22)"
+    side_hover = "rgba(255, 255, 255, 14)" if is_dark else "rgba(0, 0, 0, 12)"
+    side_active = theme.accent if is_dark else "rgba(0, 0, 0, 16)"
+    side_active_txt = accent_foreground_color(theme) if is_dark else theme.text_primary
+    keycap_bg = "#1A1A1D" if is_dark else "#EFEFF4"
+    divider = "rgba(255, 255, 255, 20)" if is_dark else "rgba(0, 0, 0, 20)"
+
+    return f"""
+    QFrame#MacSidebar {{
+        background-color: {sidebar_bg};
+        border-right: 1px solid {divider};
+        border-top-left-radius: 16px;
+        border-bottom-left-radius: 16px;
+    }}
+    QFrame#MacContentPane {{
+        background-color: {content_bg};
+        border-top-right-radius: 16px;
+        border-bottom-right-radius: 16px;
+    }}
+    QLabel#MacBrandBadge {{
+        background-color: {theme.accent_soft};
+        border-radius: 7px;
+    }}
+    QLabel#MacSidebarTitle {{
+        font-size: 13px;
+        font-weight: 700;
+        color: {theme.text_primary};
+    }}
+    QLabel#MacSidebarSub {{
+        font-size: 11px;
+        color: {theme.text_muted};
+    }}
+    QPushButton#MacSideBtn {{
+        background-color: transparent;
+        border: none;
+        border-radius: 8px;
+        padding: 5px 10px;
+        text-align: left;
+        font-size: 12px;
+        font-weight: 500;
+        color: {theme.text_secondary};
+    }}
+    QPushButton#MacSideBtn:hover {{
+        background-color: {side_hover};
+        color: {theme.text_primary};
+    }}
+    QPushButton#MacSideBtn[active="true"] {{
+        background-color: {side_active};
+        color: {side_active_txt};
+        font-weight: 600;
+    }}
+    QPushButton#MacTrafficClose {{
+        background-color: #FF5F57;
+        border: 1px solid rgba(0, 0, 0, 45);
+        border-radius: 6px;
+        padding: 0px;
+        color: transparent;
+        font-size: 10px;
+        font-weight: 700;
+    }}
+    QPushButton#MacTrafficClose:hover {{
+        color: #4D0000;
+    }}
+    QPushButton#MacTrafficMin {{
+        background-color: #FEBC2E;
+        border: 1px solid rgba(0, 0, 0, 45);
+        border-radius: 6px;
+        padding: 0px;
+        color: transparent;
+        font-size: 10px;
+        font-weight: 700;
+    }}
+    QPushButton#MacTrafficMin:hover {{
+        color: #5C3D00;
+    }}
+    QLabel#MacPageTitle {{
+        font-size: 18px;
+        font-weight: 700;
+        color: {theme.text_primary};
+    }}
+    QLabel#MacSectionHdr {{
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        color: {theme.text_muted};
+    }}
+    QFrame#MacGroup {{
+        background-color: {group_bg};
+        border: 1px solid {group_border};
+        border-radius: 12px;
+    }}
+    QFrame#MacRowSep {{
+        background-color: {row_sep};
+        border: none;
+    }}
+    QLabel#MacRowTitle {{
+        font-size: 12px;
+        font-weight: 600;
+        color: {theme.text_primary};
+    }}
+    QLabel#MacRowSub {{
+        font-size: 11px;
+        color: {theme.text_muted};
+    }}
+    QLabel#MacIconPill {{
+        background-color: {theme.accent_soft};
+        border-radius: 7px;
+    }}
+    QFrame#MacSegBox {{
+        background-color: {seg_bg};
+        border: 1px solid {group_border};
+        border-radius: 8px;
+    }}
+    QPushButton#MacSegBtn {{
+        background-color: transparent;
+        border: none;
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-weight: 500;
+        color: {theme.text_secondary};
+    }}
+    QPushButton#MacSegBtn:hover {{
+        color: {theme.text_primary};
+    }}
+    QPushButton#MacSegBtn[active="true"] {{
+        background-color: {seg_active};
+        border: 1px solid {group_border};
+        color: {theme.text_primary};
+        font-weight: 600;
+    }}
+    QPushButton#MacThemeTile {{
+        background-color: {seg_bg};
+        border: 1.5px solid {group_border};
+        border-radius: 10px;
+        padding: 0px;
+    }}
+    QPushButton#MacThemeTile:hover {{
+        border-color: {theme.accent};
+    }}
+    QPushButton#MacThemeTile[active="true"] {{
+        background-color: {theme.accent_soft};
+        border: 1.5px solid {theme.accent};
+    }}
+    QLabel#MacThemeName {{
+        font-size: 11px;
+        font-weight: 600;
+        color: {theme.text_primary};
+    }}
+    QFrame#MacBanner {{
+        background-color: {theme.accent_soft};
+        border: 1px solid {theme.accent};
+        border-radius: 10px;
+    }}
+    QLabel#MacKeycap {{
+        background-color: {keycap_bg};
+        border: 1px solid {group_border};
+        border-radius: 6px;
+        padding: 3px 8px;
+        font-size: 11px;
+        font-weight: 600;
+        color: {theme.text_secondary};
+    }}
+    """
+
+
 class SettingsWindow(QWidget):
-    """Ventana nativa independiente para la configuración de Ailand (0 MB cuando se cierra)."""
+    """Ventana nativa independiente estilo macOS para la configuración de Ailand (0 MB al cerrarse)."""
 
     closed = Signal()
 
     def __init__(
         self,
         gemini: GeminiService,
-        outlook: OutlookCalendarService,
         current_theme_id: str,
         theme: ThemeSpec,
         font_scale: float,
@@ -53,6 +225,10 @@ class SettingsWindow(QWidget):
         on_game_mode_action: Callable[[str], None],
         on_clipboard_limits: Callable[[int, int], None],
         on_toast: Callable[[str, str], None],
+        modules_state: Optional[dict[str, bool]] = None,
+        on_module_toggled: Optional[Callable[[str, bool], None]] = None,
+        on_check_updates: Optional[Callable[[], None]] = None,
+        on_install_update: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -64,7 +240,7 @@ class SettingsWindow(QWidget):
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self.resize(790, 560)
+        self.resize(820, 560)
 
         scr = QGuiApplication.primaryScreen()
         if scr is not None:
@@ -72,44 +248,11 @@ class SettingsWindow(QWidget):
             self.move(g.center().x() - self.width() // 2, g.center().y() - self.height() // 2)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(14, 12, 14, 14)
-        outer.setSpacing(8)
-
-        # Barra de título arrastrable estilo app compañera
-        self.title_bar = QFrame()
-        self.title_bar.setObjectName("CardAlt")
-        tl = QHBoxLayout(self.title_bar)
-        tl.setContentsMargins(12, 6, 8, 6)
-        tl.setSpacing(8)
-
-        self.ico_lbl = QLabel()
-        self.ico_lbl.setFixedSize(18, 18)
-        title_lbl = QLabel("Configuración de Ailand")
-        title_lbl.setObjectName("TitleMd")
-        sub_lbl = QLabel("v3.1")
-        sub_lbl.setObjectName("Muted")
-
-        self.btn_min = QPushButton("—")
-        self.btn_min.setObjectName("GhostBtn")
-        self.btn_min.setFixedSize(26, 26)
-        self.btn_min.clicked.connect(self.showMinimized)
-
-        self.btn_close = QPushButton("×")
-        self.btn_close.setObjectName("GhostBtn")
-        self.btn_close.setFixedSize(26, 26)
-        self.btn_close.clicked.connect(self.close)
-
-        tl.addWidget(self.ico_lbl)
-        tl.addWidget(title_lbl)
-        tl.addWidget(sub_lbl)
-        tl.addStretch()
-        tl.addWidget(self.btn_min)
-        tl.addWidget(self.btn_close)
-        outer.addWidget(self.title_bar)
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(0)
 
         self.settings_tab = SettingsTab(
             gemini=gemini,
-            outlook=outlook,
             current_theme_id=current_theme_id,
             ui_mode=ui_mode,
             font_scale_key=font_scale_key,
@@ -138,6 +281,12 @@ class SettingsWindow(QWidget):
             on_clipboard_limits=on_clipboard_limits,
             on_dialog_state=lambda _flag: None,
             on_toast=on_toast,
+            modules_state=modules_state,
+            on_module_toggled=on_module_toggled,
+            on_minimize_window=self.showMinimized,
+            on_close_window=self.close,
+            on_check_updates=on_check_updates,
+            on_install_update=on_install_update,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)
@@ -146,8 +295,7 @@ class SettingsWindow(QWidget):
     def apply_theme(self, theme: ThemeSpec, active_theme_id: str, font_scale: float) -> None:
         self._theme = theme
         self._font_scale = font_scale
-        self.setStyleSheet(build_stylesheet(theme, font_scale))
-        self.ico_lbl.setPixmap(get_icon("gear", 16, theme.accent).pixmap(16, 16))
+        self.setStyleSheet(build_stylesheet(theme, font_scale) + "\n" + _macos_settings_qss(theme))
         self.settings_tab.apply_theme(theme, active_theme_id)
         self.update()
 
@@ -156,8 +304,17 @@ class SettingsWindow(QWidget):
     ) -> None:
         self.settings_tab.update_process_metrics(pid, name, ram_mb, cpu_pct, private_mb)
 
+    def set_update_status(
+        self,
+        text: str,
+        has_update: bool = False,
+        downloading: bool = False,
+        progress: int = 0,
+    ) -> None:
+        self.settings_tab.set_update_status(text, has_update=has_update, downloading=downloading, progress=progress)
+
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 46:
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 44:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             return
         super().mousePressEvent(event)
@@ -181,11 +338,11 @@ class SettingsWindow(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         r = QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0)
-        bg = QColor("#0E1320") if self._theme.is_dark else QColor(self._theme.window_bg)
-        bg.setAlpha(246)
+        bg = QColor("#1E1E21") if self._theme.is_dark else QColor("#F5F5F7")
         clip = QPainterPath()
-        clip.addRoundedRect(r, 20.0, 20.0)
+        clip.addRoundedRect(r, 16.0, 16.0)
         p.fillPath(clip, bg)
-        p.setPen(QPen(QColor(self._theme.border_color), 1.2))
-        p.drawRoundedRect(r, 20.0, 20.0)
+        border = QColor(255, 255, 255, 34) if self._theme.is_dark else QColor(0, 0, 0, 30)
+        p.setPen(QPen(border, 1.0))
+        p.drawRoundedRect(r, 16.0, 16.0)
         p.end()

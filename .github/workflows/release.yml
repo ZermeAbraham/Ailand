@@ -1,0 +1,49 @@
+name: Release Ailand Executable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run automated verification suite
+        env:
+          AILAND_NO_AUTO_UPDATE: "1"
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python tests/verify_app.py
+
+      - name: Build single-file executable and run smoke test
+        shell: pwsh
+        run: |
+          .\build_scripts\build_release.ps1
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/Ailand.exe
+            release/Ailand.exe.sha256
+            release/SHA256SUMS.txt
+          generate_release_notes: true

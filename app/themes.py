@@ -180,6 +180,33 @@ def get_theme(theme_id: str, dynamic_accent: str = "") -> ThemeSpec:
     return base
 
 
+def make_oled_gaming_theme(base: ThemeSpec) -> ThemeSpec:
+    """Devuelve variante OLED ámbar/rojo tenue para jugar a oscuras sin quemar píxeles."""
+    return replace(
+        base,
+        id=f"{base.id}_oled_gaming",
+        is_dark=True,
+        is_translucent=False,
+        is_album_aura=False,
+        window_bg="#050404",
+        surface_bg="#0C0807",
+        surface_hover="#1A100C",
+        surface_alt="#080504",
+        border_color="rgba(194, 89, 26, 72)",
+        text_primary="#E6C9A8",
+        text_secondary="#B89472",
+        text_muted="#7D6249",
+        accent="#C2591A",
+        accent_hover="#D97706",
+        accent_soft="rgba(194, 89, 26, 48)",
+        success="#B45309",
+        warning="#D97706",
+        danger="#B91C1C",
+        pill_bg="#050404",
+        pill_border="rgba(194, 89, 26, 95)",
+    )
+
+
 FONT_SCALES: dict[str, float] = {
     "small": 0.90,
     "normal": 1.00,

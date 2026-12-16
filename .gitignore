@@ -1,4 +1,6 @@
-# Subproyectos / respaldos independientes
+# Entornos virtuales y respaldos independientes
+.venv/
+venv/
 work_fork/
 backups/
 

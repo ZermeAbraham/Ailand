@@ -1,0 +1,320 @@
+"""Servicio de auto-actualización desde GitHub Releases para Ailand."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import re
+import subprocess
+import sys
+import threading
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import QObject, Signal
+
+from app.config import APP_VERSION, GITHUB_RELEASES_API, UPDATES_DIR, USER_AGENT
+from app.http_client import HttpClientError, http_get_bytes, http_get_json
+
+log = logging.getLogger("ailand.updater")
+
+
+@dataclass
+class UpdateInfo:
+    version: str
+    tag_name: str
+    release_notes: str
+    asset_name: str
+    download_url: str
+    sha256_url: str = ""
+    html_url: str = ""
+    published_at: str = ""
+
+
+def parse_version(v: str) -> tuple[int, ...]:
+    """Convierte 'v3.2.0' o '3.2.0-beta1' a tupla numérica comparable (3, 2, 0)."""
+    clean = (v or "").strip().lstrip("vV")
+    nums = [int(x) for x in re.findall(r"\d+", clean)[:4]]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer_version(latest: str, current: str = APP_VERSION) -> bool:
+    """Devuelve True si latest es estrictamente mayor que current."""
+    a = list(parse_version(latest))
+    b = list(parse_version(current))
+    max_len = max(len(a), len(b))
+    a.extend([0] * (max_len - len(a)))
+    b.extend([0] * (max_len - len(b)))
+    return tuple(a) > tuple(b)
+
+
+def select_release_asset(
+    assets: list[dict], prefer_onefile_exe: bool = True
+) -> tuple[Optional[dict], str]:
+    """Elige el mejor artefacto (.exe portable preferido para --onefile, o .zip) y su .sha256."""
+    if not isinstance(assets, list):
+        return None, ""
+    valid = [a for a in assets if isinstance(a, dict) and a.get("browser_download_url")]
+    sha_map: dict[str, str] = {}
+    for a in valid:
+        name = str(a.get("name") or "")
+        if name.lower().endswith(".sha256"):
+            base = name[:-7].lower()
+            sha_map[base] = str(a["browser_download_url"])
+            sha_map[name.lower()] = str(a["browser_download_url"])
+
+    exe_candidates: list[dict] = []
+    zip_candidates: list[dict] = []
+    for a in valid:
+        name_l = str(a.get("name") or "").lower()
+        if name_l.endswith(".exe") and "setup" not in name_l and "installer" not in name_l:
+            if name_l == "ailand.exe":
+                exe_candidates.insert(0, a)
+            else:
+                exe_candidates.append(a)
+        elif name_l.endswith(".zip"):
+            zip_candidates.append(a)
+
+    chosen: Optional[dict] = None
+    if prefer_onefile_exe:
+        chosen = exe_candidates[0] if exe_candidates else (zip_candidates[0] if zip_candidates else None)
+    else:
+        chosen = zip_candidates[0] if zip_candidates else (exe_candidates[0] if exe_candidates else None)
+
+    if chosen is None:
+        return None, ""
+    cname_l = str(chosen.get("name") or "").lower()
+    sha_url = sha_map.get(cname_l) or sha_map.get(f"{cname_l}.sha256") or ""
+    if not sha_url and sha_map:
+        sha_url = next(iter(sha_map.values()))
+    return chosen, sha_url
+
+
+def _verify_sha256_text(file_path: Path, sha_text: str) -> bool:
+    tokens = re.findall(r"\b[a-fA-F0-9]{64}\b", sha_text or "")
+    if not tokens:
+        return True
+    expected = tokens[0].lower()
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower() == expected
+
+
+def _is_frozen_onefile() -> bool:
+    if not getattr(sys, "frozen", False):
+        return False
+    # En --onefile sys._MEIPASS apunta a temp (_MEI...), mientras sys.executable vive fuera
+    meipass = getattr(sys, "_MEIPASS", "")
+    exe_dir = str(Path(sys.executable).resolve().parent).lower()
+    if meipass and exe_dir != str(Path(meipass).resolve()).lower():
+        return True
+    return not (Path(sys.executable).resolve().parent / "_internal").exists()
+
+
+class UpdaterService(QObject):
+    """Consulta GitHub Releases, descarga el binario más reciente y aplica el reemplazo atómico."""
+
+    check_started = Signal()
+    update_available = Signal(object)  # UpdateInfo
+    up_to_date = Signal(str)
+    check_failed = Signal(str)
+    download_progress = Signal(int)
+    download_ready = Signal(str)
+    download_failed = Signal(str)
+
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._checking = False
+        self._downloading = False
+        self._latest_info: Optional[UpdateInfo] = None
+        self._downloaded_path: str = ""
+
+    @property
+    def latest_info(self) -> Optional[UpdateInfo]:
+        return self._latest_info
+
+    @property
+    def downloaded_path(self) -> str:
+        return self._downloaded_path
+
+    def check_for_updates(self, silent: bool = False) -> None:
+        if self._checking:
+            return
+        self._checking = True
+        self.check_started.emit()
+        threading.Thread(
+            target=self._check_worker,
+            args=(bool(silent),),
+            name="ailand-updater-check",
+            daemon=True,
+        ).start()
+
+    def _check_worker(self, silent: bool) -> None:
+        try:
+            headers = {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": USER_AGENT,
+            }
+            status, data = http_get_json(GITHUB_RELEASES_API, headers=headers, timeout=8.0)
+            if status != 200 or not isinstance(data, dict):
+                raise HttpClientError(f"GitHub HTTP {status}")
+
+            tag = str(data.get("tag_name") or "").strip()
+            ver = tag.lstrip("vV") or str(data.get("name") or "").strip()
+            if not ver or not is_newer_version(ver, APP_VERSION):
+                self._latest_info = None
+                self.up_to_date.emit(APP_VERSION)
+                return
+
+            asset, sha_url = select_release_asset(
+                data.get("assets") or [],
+                prefer_onefile_exe=_is_frozen_onefile() or not getattr(sys, "frozen", False),
+            )
+            if asset is None:
+                raise HttpClientError("El release no contiene Ailand.exe ni paquete compatible.")
+
+            info = UpdateInfo(
+                version=ver,
+                tag_name=tag or f"v{ver}",
+                release_notes=str(data.get("body") or "").strip(),
+                asset_name=str(asset.get("name") or "Ailand.exe"),
+                download_url=str(asset["browser_download_url"]),
+                sha256_url=sha_url,
+                html_url=str(data.get("html_url") or ""),
+                published_at=str(data.get("published_at") or ""),
+            )
+            self._latest_info = info
+            self.update_available.emit(info)
+        except Exception as exc:
+            msg = str(exc) or "Error consultando GitHub"
+            log.debug("Actualizador check (%s): %s", "silent" if silent else "manual", msg)
+            if not silent:
+                self.check_failed.emit(msg[:120])
+        finally:
+            self._checking = False
+
+    def download_latest(self) -> None:
+        if self._downloading or self._latest_info is None:
+            return
+        self._downloading = True
+        info = self._latest_info
+        threading.Thread(
+            target=self._download_worker,
+            args=(info,),
+            name="ailand-updater-dl",
+            daemon=True,
+        ).start()
+
+    def _download_worker(self, info: UpdateInfo) -> None:
+        try:
+            UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", info.asset_name or "Ailand.exe")
+            dest = UPDATES_DIR / f"update_{info.version}_{safe_name}"
+            tmp_dest = UPDATES_DIR / f".partial_{safe_name}"
+
+            req = urllib.request.Request(
+                info.download_url,
+                headers={"User-Agent": USER_AGENT, "Accept": "application/octet-stream"},
+            )
+            self.download_progress.emit(0)
+            with urllib.request.urlopen(req, timeout=45.0) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                read_bytes = 0
+                last_pct = -1
+                with open(tmp_dest, "wb") as out:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        read_bytes += len(chunk)
+                        if total > 0:
+                            pct = min(99, int((read_bytes * 100) / total))
+                            if pct != last_pct:
+                                last_pct = pct
+                                self.download_progress.emit(pct)
+
+            if info.sha256_url:
+                try:
+                    sc, raw_sha = http_get_bytes(
+                        info.sha256_url, headers={"User-Agent": USER_AGENT}, timeout=10.0
+                    )
+                    if sc == 200:
+                        sha_txt = raw_sha.decode("utf-8", errors="ignore")
+                        if not _verify_sha256_text(tmp_dest, sha_txt):
+                            raise RuntimeError("Error de integridad SHA-256 en la descarga.")
+                except HttpClientError:
+                    pass
+
+            if dest.exists():
+                dest.unlink()
+            tmp_dest.replace(dest)
+            self._downloaded_path = str(dest)
+            self.download_progress.emit(100)
+            self.download_ready.emit(str(dest))
+        except Exception as exc:
+            log.warning("Fallo descargando actualización: %s", exc)
+            self.download_failed.emit(str(exc)[:120])
+        finally:
+            self._downloading = False
+
+    def apply_update_and_restart(self, downloaded_path: str) -> tuple[bool, str]:
+        """Reemplaza el .exe congelado en caliente tras cerrar el proceso actual y lo relanza."""
+        src = Path(downloaded_path)
+        if not src.exists():
+            return False, "No se encontró el archivo descargado."
+
+        if not getattr(sys, "frozen", False):
+            try:
+                os.startfile(str(UPDATES_DIR))
+            except Exception:
+                pass
+            return False, f"Descargado en {src.name} (ejecuta desde Ailand.exe para auto-reemplazo)."
+
+        current_exe = Path(sys.executable).resolve()
+        UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+        bat_path = UPDATES_DIR / "apply_update.bat"
+        pid = os.getpid()
+
+        if src.suffix.lower() == ".exe":
+            bak_exe = current_exe.with_suffix(".exe.bak")
+            script = (
+                "@echo off\n"
+                "setlocal\n"
+                f"set PID={pid}\n"
+                ":waitloop\n"
+                "tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\n"
+                "if %ERRORLEVEL%==0 (\n"
+                "  timeout /t 1 /nobreak >NUL\n"
+                "  goto waitloop\n"
+                ")\n"
+                "timeout /t 1 /nobreak >NUL\n"
+                f"if exist \"{bak_exe}\" del /f /q \"{bak_exe}\"\n"
+                f"move /y \"{current_exe}\" \"{bak_exe}\" >NUL\n"
+                f"move /y \"{src}\" \"{current_exe}\" >NUL\n"
+                "if not %ERRORLEVEL%==0 (\n"
+                f"  if exist \"{bak_exe}\" move /y \"{bak_exe}\" \"{current_exe}\" >NUL\n"
+                "  exit /b 1\n"
+                ")\n"
+                f"start \"\" \"{current_exe}\"\n"
+                f"del /f /q \"{bak_exe}\" 2>NUL\n"
+                "del \"%~f0\"\n"
+            )
+            bat_path.write_text(script, encoding="utf-8")
+            creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(["cmd.exe", "/c", str(bat_path)], creationflags=creation)
+            return True, "Aplicando actualización y reiniciando Ailand..."
+
+        try:
+            os.startfile(str(src.parent))
+        except Exception:
+            pass
+        return False, f"Paquete descargado en {src.name}."

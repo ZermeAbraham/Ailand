@@ -158,7 +158,7 @@ class OnboardingDialog(QDialog):
             (
                 "gemini",
                 "Gemini rápido y captura (Ctrl+Alt+Espacio)",
-                "Abre el chat o conversor rápido al instante, o captura una región/OCR con Alt+Shift+S.",
+                "Abre el chat o conversor rápido al instante, o captura cualquier región con Alt+Shift+S.",
             ),
         ]
 

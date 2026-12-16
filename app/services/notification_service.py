@@ -1,4 +1,4 @@
-"""Servicio de Notificaciones en Tiempo Real (Windows Toast Listener WinRT + Outlook + Música + Batería)."""
+"""Servicio de Notificaciones en Tiempo Real (Windows Toast Listener WinRT + Bluetooth + Música + Batería)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ class NotificationItem:
     title: str
     body: str
     timestamp_str: str
-    category: str = "system"  # "system" | "outlook" | "music" | "power" | "app"
+    category: str = "system"  # "system" | "bluetooth" | "gamepad" | "display" | "alert" | "music" | "power" | "app"
     unread: bool = True
 
 
@@ -56,24 +56,26 @@ class NotificationService(QObject):
         self.items: list[NotificationItem] = []
         self.dnd_enabled = bool(storage.get_setting("notif_dnd", False))
         self.notify_track_change = bool(storage.get_setting("notif_track_change", True))
-        self.notify_outlook = bool(storage.get_setting("notif_outlook", True))
         self.listener_status_text = "Iniciando monitor de notificaciones..."
         self.listener_connected = False
 
-        self._alerted_event_keys: set[str] = set()
         self._last_ac_status: Optional[int] = None
         self._low_battery_alerted = False
         self._stop_flag = False
+        self._game_suspended = False
+        self._listener_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._listener_wake: Optional[asyncio.Event] = None
 
         # Señal interna para cruzar del hilo WinRT al hilo principal Qt de forma segura
         self._raw_system_toast.connect(self._on_system_toast_ui)
         self._raw_listener_status.connect(self._on_listener_status_ui)
 
-        # Monitor de energía / batería cada 20s (ultraligero)
+        # Monitor de energía / batería cada 20s (se auto-desactiva en PC de escritorio sin batería)
         self._power_timer = QTimer(self)
         self._power_timer.setInterval(20000)
         self._power_timer.timeout.connect(self._check_power_status)
-        self._power_timer.start()
+        if self._has_system_battery():
+            self._power_timer.start()
 
         self._listener_thread = threading.Thread(target=self._run_winrt_listener, daemon=True)
         self._listener_thread.start()
@@ -84,6 +86,30 @@ class NotificationService(QObject):
     def shutdown(self) -> None:
         self._stop_flag = True
         self._power_timer.stop()
+        self._wake_listener()
+
+    def set_game_suspended(self, suspended: bool) -> None:
+        self._game_suspended = bool(suspended)
+        self._wake_listener()
+
+    def _wake_listener(self) -> None:
+        loop = self._listener_loop
+        ev = self._listener_wake
+        if loop is not None and ev is not None:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _has_system_battery() -> bool:
+        try:
+            sps = _SYSTEM_POWER_STATUS()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+                return int(sps.BatteryFlag) != 128 and int(sps.BatteryLifePercent) != 255
+        except Exception:
+            pass
+        return True
 
     def set_dnd(self, enabled: bool) -> None:
         self.dnd_enabled = bool(enabled)
@@ -92,10 +118,6 @@ class NotificationService(QObject):
     def set_notify_track_change(self, enabled: bool) -> None:
         self.notify_track_change = bool(enabled)
         self.storage.set_setting("notif_track_change", self.notify_track_change)
-
-    def set_notify_outlook(self, enabled: bool) -> None:
-        self.notify_outlook = bool(enabled)
-        self.storage.set_setting("notif_outlook", self.notify_outlook)
 
     @property
     def unread_count(self) -> int:
@@ -144,7 +166,7 @@ class NotificationService(QObject):
         return self.push_notification(
             source_app="Ailand Live",
             title="Notificación en tiempo real activa",
-            body="Las alertas de Windows, Outlook, música y batería aparecerán aquí.",
+            body="Las alertas de Windows, Bluetooth, música y sistema aparecerán aquí.",
             category="app",
             trigger_toast=True,
         )
@@ -160,45 +182,13 @@ class NotificationService(QObject):
             trigger_toast=True,
         )
 
-    def check_upcoming_events(self, events: list[dict]) -> None:
-        """Dispara recordatorios en vivo 15 min y 2 min antes de eventos Outlook/locales."""
-        if not self.notify_outlook or not events:
-            return
-        now = datetime.now()
-        for ev in events:
-            if ev.get("all_day"):
-                continue
-            try:
-                start_dt = datetime.fromisoformat(ev["start_iso"])
-            except Exception:
-                continue
-            mins = (start_dt - now).total_seconds() / 60.0
-            uid = str(ev.get("uid") or ev.get("id") or ev.get("title"))
-            if 0.0 <= mins <= 2.2:
-                key = f"{uid}::2m"
-                if key not in self._alerted_event_keys:
-                    self._alerted_event_keys.add(key)
-                    self.push_notification(
-                        "Outlook",
-                        f"¡Empieza ya! {ev.get('title', 'Reunión')}",
-                        ev.get("location") or f"Hora: {ev['start_iso'][11:16]}",
-                        category="outlook",
-                    )
-            elif 2.2 < mins <= 15.0:
-                key = f"{uid}::15m"
-                if key not in self._alerted_event_keys:
-                    self._alerted_event_keys.add(key)
-                    self.push_notification(
-                        "Outlook",
-                        f"En {int(round(mins))} min: {ev.get('title', 'Reunión')}",
-                        ev.get("location") or f"Inicio: {ev['start_iso'][11:16]}",
-                        category="outlook",
-                    )
-
     def _check_power_status(self) -> None:
         try:
             sps = _SYSTEM_POWER_STATUS()
             if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+                return
+            if int(sps.BatteryFlag) == 128 or int(sps.BatteryLifePercent) == 255:
+                self._power_timer.stop()
                 return
             ac = int(sps.ACLineStatus)
             pct = int(sps.BatteryLifePercent)
@@ -243,20 +233,32 @@ class NotificationService(QObject):
 
     # ── Hilo secundario WinRT UserNotificationListener ───────────────────────
     def _run_winrt_listener(self) -> None:
+        loop = asyncio.new_event_loop()
         try:
-            loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            self._listener_loop = loop
+            self._listener_wake = asyncio.Event()
             loop.run_until_complete(self._winrt_listener_worker())
-            loop.close()
         except Exception as exc:
             log.info("Monitor WinRT de notificaciones no disponible: %s", exc)
             self._raw_listener_status.emit(
-                "Alertas internas activas (Outlook, Música, Energía y App)", False
+                "Alertas internas activas (Bluetooth, Música y Sistema)", False
             )
+        finally:
+            self._listener_loop = None
+            self._listener_wake = None
+            try:
+                loop.close()
+            except Exception:
+                pass
 
     async def _winrt_listener_worker(self) -> None:
         try:
-            from winrt.windows.ui.notifications import KnownNotificationBindings, NotificationKinds
+            from winrt.windows.ui.notifications import (
+                KnownNotificationBindings,
+                NotificationKinds,
+                UserNotificationChangedKind,
+            )
             from winrt.windows.ui.notifications.management import (
                 UserNotificationListener,
                 UserNotificationListenerAccessStatus,
@@ -264,7 +266,7 @@ class NotificationService(QObject):
         except Exception as exc:
             log.info("WinRT Notification Management no cargado: %s", exc)
             self._raw_listener_status.emit(
-                "Alertas internas activas (Outlook, Música, Energía y App)", False
+                "Alertas internas activas (Bluetooth, Música y Sistema)", False
             )
             return
 
@@ -282,54 +284,114 @@ class NotificationService(QObject):
             return
 
         self._raw_listener_status.emit("Conectado al centro de notificaciones de Windows 11", True)
+        loop = asyncio.get_running_loop()
+        wake_ev = self._listener_wake or asyncio.Event()
+        self._listener_wake = wake_ev
+        pending_ids: asyncio.Queue[int] = asyncio.Queue()
         seen_ids: set[int] = set()
-        initialized = False
 
-        while not self._stop_flag:
+        def _extract_and_emit(n) -> None:
+            app_name = "Windows"
             try:
-                notifs = await listener.get_notifications_async(NotificationKinds.TOAST)
-                current_ids: set[int] = set()
-                for n in notifs:
-                    nid = int(n.id)
-                    current_ids.add(nid)
-                    if not initialized:
+                if n.app_info and n.app_info.display_info:
+                    app_name = n.app_info.display_info.display_name or "Windows"
+            except Exception:
+                pass
+
+            title = "Nueva notificación"
+            body = ""
+            try:
+                binding = n.notification.visual.get_binding(
+                    KnownNotificationBindings.toast_generic
+                )
+                if binding:
+                    elems = list(binding.get_text_elements())
+                    texts = [e.text.strip() for e in elems if e.text and e.text.strip()]
+                    if texts:
+                        title = texts[0]
+                    if len(texts) > 1:
+                        body = " — ".join(texts[1:3])
+            except Exception:
+                pass
+
+            if app_name.lower() != "ailand":
+                self._raw_system_toast.emit(app_name, title, body)
+
+        # Sembrar notificaciones previas una sola vez
+        try:
+            initial = await listener.get_notifications_async(NotificationKinds.TOAST)
+            for n in initial:
+                seen_ids.add(int(n.id))
+        except Exception:
+            pass
+
+        # Intentar modo nativo por eventos (MSIX / Windows con identidad)
+        notif_token = None
+        try:
+            def _on_notif_changed(_sender, args) -> None:
+                try:
+                    if args.change_kind == UserNotificationChangedKind.ADDED:
+                        nid = int(args.user_notification_id)
+                        loop.call_soon_threadsafe(pending_ids.put_nowait, nid)
+                        loop.call_soon_threadsafe(wake_ev.set)
+                except Exception:
+                    pass
+
+            notif_token = listener.add_notification_changed(_on_notif_changed)
+        except Exception:
+            notif_token = None
+
+        try:
+            if notif_token is not None:
+                # 100% orientado a eventos (0 polling)
+                while not self._stop_flag:
+                    wake_ev.clear()
+                    while not pending_ids.empty():
+                        nid = pending_ids.get_nowait()
+                        if nid in seen_ids:
+                            continue
                         seen_ids.add(nid)
-                        continue
-                    if nid in seen_ids:
-                        continue
-                    seen_ids.add(nid)
-
-                    app_name = "Windows"
+                        if len(seen_ids) > 400:
+                            seen_ids = set(list(seen_ids)[-200:])
+                        try:
+                            n = listener.get_notification(nid)
+                            if n is not None:
+                                _extract_and_emit(n)
+                        except Exception:
+                            pass
+                    if self._stop_flag:
+                        break
+                    await wake_ev.wait()
+            else:
+                # Fallback para proceso Win32 sin identidad MSIX: sondeo ligero adaptable
+                while not self._stop_flag:
+                    wake_ev.clear()
+                    if not self._game_suspended:
+                        try:
+                            notifs = await listener.get_notifications_async(NotificationKinds.TOAST)
+                            current_ids: set[int] = set()
+                            for n in notifs:
+                                nid = int(n.id)
+                                current_ids.add(nid)
+                                if nid in seen_ids:
+                                    continue
+                                seen_ids.add(nid)
+                                _extract_and_emit(n)
+                            if len(seen_ids) > 400:
+                                seen_ids = current_ids
+                            del notifs
+                        except Exception as exc:
+                            log.debug("Iteración UserNotificationListener: %s", exc)
+                    if self._stop_flag:
+                        break
+                    interval = 8.0 if self._game_suspended else 2.5
                     try:
-                        if n.app_info and n.app_info.display_info:
-                            app_name = n.app_info.display_info.display_name or "Windows"
-                    except Exception:
+                        await asyncio.wait_for(wake_ev.wait(), timeout=interval)
+                    except asyncio.TimeoutError:
                         pass
-
-                    title = "Nueva notificación"
-                    body = ""
-                    try:
-                        binding = n.notification.visual.get_binding(
-                            KnownNotificationBindings.toast_generic
-                        )
-                        if binding:
-                            elems = list(binding.get_text_elements())
-                            texts = [e.text.strip() for e in elems if e.text and e.text.strip()]
-                            if texts:
-                                title = texts[0]
-                            if len(texts) > 1:
-                                body = " — ".join(texts[1:3])
-                    except Exception:
-                        pass
-
-                    if app_name.lower() != "ailand":
-                        self._raw_system_toast.emit(app_name, title, body)
-
-                if not initialized:
-                    initialized = True
-                if len(seen_ids) > 400:
-                    seen_ids = current_ids
-            except Exception as exc:
-                log.debug("Iteración UserNotificationListener: %s", exc)
-
-            await asyncio.sleep(1.8)
+        finally:
+            if notif_token is not None:
+                try:
+                    listener.remove_notification_changed(notif_token)
+                except Exception:
+                    pass

@@ -76,7 +76,7 @@ class GeminiTab(QWidget):
 
         prompts = [
             ("Resumir portapapeles", "Resume o explica el último texto que copié al portapapeles."),
-            ("Organizar mi día", "Con base en mis tareas pendientes y citas de Outlook, sugiere un plan de enfoque para hoy."),
+            ("Organizar mis tareas", "Con base en mis tareas pendientes, sugiere un plan de enfoque para hoy."),
             ("Analizar captura", "Analiza la imagen adjunta y explícame los puntos clave o resuelve lo que muestra."),
         ]
         for label, prompt_txt in prompts:
@@ -92,11 +92,11 @@ class GeminiTab(QWidget):
 
         top_row.addStretch()
 
-        self.btn_key_warn = QPushButton("Configurar API Key")
+        self.btn_key_warn = QPushButton("Configurar API Key", self)
         self.btn_key_warn.setObjectName("ChipBtn")
         self.btn_key_warn.clicked.connect(self._on_open_settings)
-        self.btn_key_warn.setVisible(not bool(self.gemini.get_api_key()))
         top_row.addWidget(self.btn_key_warn)
+        self.btn_key_warn.setVisible(not bool(self.gemini.get_api_key()))
 
         btn_clear = QPushButton("Limpiar")
         btn_clear.setObjectName("ChipBtn")
@@ -280,8 +280,6 @@ class GeminiTab(QWidget):
             sys_parts.append(f"Último texto en portapapeles:\n{ctx['latest_clip_text'][:800]}")
         if ctx.get("todos_summary"):
             sys_parts.append(f"Tareas pendientes:\n{ctx['todos_summary']}")
-        if ctx.get("calendar_summary"):
-            sys_parts.append(f"Próximos eventos Outlook:\n{ctx['calendar_summary']}")
 
         self.prompt_in.clear()
         self._append_bubble("user", text)

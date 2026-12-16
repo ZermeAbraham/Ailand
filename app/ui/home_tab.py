@@ -6,11 +6,10 @@ import os
 from datetime import datetime
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QRectF, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QEvent, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -24,8 +23,8 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon, wmo_to_icon_name
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.media_service import MediaSnapshot
-from app.services.outlook_service import extract_meeting_url
-from app.themes import ThemeSpec, accent_foreground_color
+from app.themes import THEMES, ThemeSpec, accent_foreground_color
+from app.ui.mascot import MascotWidget
 from app.ui.motion import fade_widget
 from app.ui.thumbs import load_thumb
 
@@ -100,31 +99,45 @@ class HomeTab(QWidget):
         on_next: Callable[[], None],
         on_toggle_pomo: Callable[[], None],
         on_snip_region: Callable[[], None],
-        on_ocr_snip: Callable[[], None],
         on_quick_ask_submit: Callable[[str], None],
         on_toast: Callable[[str, str], None],
         on_copy_recent_clip: Optional[Callable[[], None]] = None,
         on_dismiss_recent_clip: Optional[Callable[[], None]] = None,
         on_clip_to_shelf: Optional[Callable[[], None]] = None,
+        on_focus_media_app: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.converter = converter
         self._on_quick_ask_submit = on_quick_ask_submit
+        self._on_switch_tab = on_switch_tab
         self._on_toast = on_toast
         self._on_copy_recent_clip = on_copy_recent_clip
         self._on_dismiss_recent_clip = on_dismiss_recent_clip
         self._on_clip_to_shelf = on_clip_to_shelf
+        self._on_focus_media_app = on_focus_media_app
         self._theme: Optional[ThemeSpec] = None
         self._last_conv: Optional[ConversionResult] = None
-        self._next_join_url: str = ""
         self._recent_clip: Optional[dict] = None
         self._clip_anim: Optional[QVariantAnimation] = None
         self._hero_fade_anim: Optional[QVariantAnimation] = None
+        self._gemini_enabled = True
+        self._pomodoro_enabled = True
+        self._shelf_enabled = True
+        self._weather_enabled = True
 
-        grid = QGridLayout(self)
-        grid.setContentsMargins(2, 2, 2, 2)
-        grid.setSpacing(10)
+        root_lay = QVBoxLayout(self)
+        root_lay.setContentsMargins(2, 2, 2, 2)
+        root_lay.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(10)
+        bot_row = QHBoxLayout()
+        bot_row.setContentsMargins(0, 0, 0, 0)
+        bot_row.setSpacing(10)
+        root_lay.addLayout(top_row, 1)
+        root_lay.addLayout(bot_row, 1)
 
         # ── 1) Stack adaptativo (Row 0, Col 0..1): Música activa vs Panel útil en reposo ──
         self.hero_stack = QStackedWidget()
@@ -139,16 +152,27 @@ class HomeTab(QWidget):
         self.art_label = QLabel()
         self.art_label.setFixedSize(58, 58)
         self.art_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if self._on_focus_media_app is not None:
+            self.art_label.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.art_label.setToolTip("Clic para enfocar app de música")
+            self.art_label.installEventFilter(self)
         ml.addWidget(self.art_label)
 
         info_col = QVBoxLayout()
         info_col.setSpacing(3)
         self.song_title = QLabel("Sin reproducción")
         self.song_title.setObjectName("TitleMd")
+        self.song_title.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.song_title.setToolTip("Abrir reproductor completo")
+        self.song_title.installEventFilter(self)
         self.song_artist = QLabel("Abre Spotify, YouTube o tu navegador")
         self.song_artist.setObjectName("Subtitle")
+        self.song_artist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.song_artist.installEventFilter(self)
         self.lyric_preview = QLabel("♪ Letras sincronizadas listas")
         self.lyric_preview.setObjectName("Badge")
+        self.lyric_preview.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lyric_preview.installEventFilter(self)
         info_col.addWidget(self.song_title)
         info_col.addWidget(self.song_artist)
         info_col.addWidget(self.lyric_preview)
@@ -205,18 +229,16 @@ class HomeTab(QWidget):
         date_col.addWidget(self.idle_greet_lbl)
         date_col.addWidget(self.idle_date_lbl)
 
-        self.btn_idle_join = QPushButton("Unirse a junta")
-        self.btn_idle_join.setObjectName("AccentBtn")
-        self.btn_idle_join.setVisible(False)
-        self.btn_idle_join.clicked.connect(self._open_join_url)
-
         self.btn_idle_music = QPushButton("Música")
         self.btn_idle_music.setObjectName("ChipBtn")
         self.btn_idle_music.clicked.connect(lambda: on_switch_tab("music"))
 
+        self.mascot = MascotWidget(next(iter(THEMES.values())), size=74, parent=self.idle_hero_card)
+        self.mascot.clicked.connect(lambda: self._on_toast("Ailand", "¡Listo para ayudarte!"))
+
         top_idle.addWidget(self.idle_clock_lbl)
         top_idle.addLayout(date_col, 1)
-        top_idle.addWidget(self.btn_idle_join)
+        top_idle.addWidget(self.mascot)
         top_idle.addWidget(self.btn_idle_music)
         il.addLayout(top_idle)
 
@@ -244,7 +266,7 @@ class HomeTab(QWidget):
 
         self.hero_stack.addWidget(self.idle_hero_card)
         self.hero_stack.setCurrentIndex(1)  # Inicia en vista útil sin música
-        grid.addWidget(self.hero_stack, 0, 0, 1, 2)
+        top_row.addWidget(self.hero_stack, 2)
 
         # ── 2) Tarjeta Clima (Row 0, Col 2) ──────────────────────────────────
         self.weather_card = QFrame()
@@ -274,7 +296,7 @@ class HomeTab(QWidget):
         wl.addWidget(self.weather_city_lbl)
         wl.addWidget(self.weather_desc_lbl)
         wl.addStretch()
-        grid.addWidget(self.weather_card, 0, 2, 1, 1)
+        top_row.addWidget(self.weather_card, 1)
 
         # ── 3) Tarjeta Pomodoro Express (Row 1, Col 0) ───────────────────────
         self.pomo_card = QFrame()
@@ -321,9 +343,9 @@ class HomeTab(QWidget):
         p_btns.addWidget(self.btn_pomo_toggle, 1)
         p_btns.addWidget(btn_pomo_open)
         pl.addLayout(p_btns)
-        grid.addWidget(self.pomo_card, 1, 0, 1, 1)
+        bot_row.addWidget(self.pomo_card, 1)
 
-        # ── 4) Tarjeta Hoy: Tareas + Outlook (Row 1, Col 1) ──────────────────
+        # ── 4) Tarjeta Hoy: Tareas (Row 1, Col 1) ────────────────────────────
         self.agenda_card = QFrame()
         self.agenda_card.setObjectName("Card")
         al = QVBoxLayout(self.agenda_card)
@@ -331,20 +353,15 @@ class HomeTab(QWidget):
         al.setSpacing(6)
 
         a_hdr = QHBoxLayout()
-        a_t = QLabel("Agenda de Hoy")
+        a_t = QLabel("Tareas de Hoy")
         a_t.setObjectName("TitleMd")
         a_hdr.addWidget(a_t)
         a_hdr.addStretch()
-        btn_cal = QPushButton("Outlook")
-        btn_cal.setObjectName("ChipBtn")
-        btn_cal.clicked.connect(lambda: on_switch_tab("calendar"))
-        a_hdr.addWidget(btn_cal)
+        btn_todos_hdr = QPushButton("Abrir")
+        btn_todos_hdr.setObjectName("ChipBtn")
+        btn_todos_hdr.clicked.connect(lambda: on_switch_tab("todos"))
+        a_hdr.addWidget(btn_todos_hdr)
         al.addLayout(a_hdr)
-
-        self.next_event_lbl = QLabel("Sin eventos próximos de Outlook")
-        self.next_event_lbl.setObjectName("Badge")
-        self.next_event_lbl.setWordWrap(True)
-        al.addWidget(self.next_event_lbl)
 
         self.top_tasks_lbl = QLabel("• Sin tareas pendientes")
         self.top_tasks_lbl.setObjectName("Subtitle")
@@ -360,9 +377,9 @@ class HomeTab(QWidget):
         btn_todos.setObjectName("ChipBtn")
         btn_todos.clicked.connect(lambda: on_switch_tab("todos"))
         al.addWidget(btn_todos)
-        grid.addWidget(self.agenda_card, 1, 1, 1, 1)
+        bot_row.addWidget(self.agenda_card, 1)
 
-        # ── 5) Tarjeta Centro Rápido: Gemini, Captura/OCR & Salud (Row 1, Col 2)
+        # ── 5) Tarjeta Centro Rápido: Gemini, Captura & Salud (Row 1, Col 2)
         self.tools_card = QFrame()
         self.tools_card.setObjectName("Card")
         tl = QVBoxLayout(self.tools_card)
@@ -370,9 +387,9 @@ class HomeTab(QWidget):
         tl.setSpacing(6)
 
         t_hdr = QHBoxLayout()
-        t_t = QLabel("IA, Captura & Estante")
-        t_t.setObjectName("TitleMd")
-        t_hdr.addWidget(t_t)
+        self.tools_title_lbl = QLabel("IA, Captura y Clip")
+        self.tools_title_lbl.setObjectName("TitleMd")
+        t_hdr.addWidget(self.tools_title_lbl)
         t_hdr.addStretch()
         btn_clip_open = QPushButton("Clip")
         btn_clip_open.setObjectName("ChipBtn")
@@ -386,12 +403,9 @@ class HomeTab(QWidget):
 
         cap_row = QHBoxLayout()
         cap_row.setSpacing(6)
-        self.btn_snip_region = QPushButton("Recorte")
+        self.btn_snip_region = QPushButton("Capturar Región")
         self.btn_snip_region.clicked.connect(on_snip_region)
-        self.btn_ocr_quick = QPushButton("OCR Texto")
-        self.btn_ocr_quick.clicked.connect(on_ocr_snip)
         cap_row.addWidget(self.btn_snip_region, 1)
-        cap_row.addWidget(self.btn_ocr_quick, 1)
 
         self.clip_count_lbl = QLabel("0 elementos en clip • Alt+Shift+S")
         self.clip_count_lbl.setObjectName("Muted")
@@ -447,17 +461,60 @@ class HomeTab(QWidget):
         tl.addStretch()
         tl.addWidget(self.clip_count_lbl)
         tl.addWidget(self.proc_metrics_lbl)
-        grid.addWidget(self.tools_card, 1, 2, 1, 1)
-
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(2, 1)
+        bot_row.addWidget(self.tools_card, 1)
 
         self._clock_timer = QTimer(self)
         self._clock_timer.setInterval(20000)
         self._clock_timer.timeout.connect(self.update_clock)
-        self._clock_timer.start()
         self.update_clock()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.update_clock()
+        if not self._clock_timer.isActive():
+            self._clock_timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._clock_timer.stop()
+        super().hideEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            self._on_focus_media_app is not None
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+            and obj is getattr(self, "art_label", None)
+        ):
+            self._on_focus_media_app()
+            return True
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+            and obj in (getattr(self, "song_title", None), getattr(self, "song_artist", None), getattr(self, "lyric_preview", None))
+        ):
+            self._on_switch_tab("music")
+            return True
+        return super().eventFilter(obj, event)
+
+    def set_modules_state(self, gemini: bool, pomodoro: bool, shelf: bool, weather: bool) -> None:
+        self._gemini_enabled = bool(gemini)
+        self._pomodoro_enabled = bool(pomodoro)
+        self._shelf_enabled = bool(shelf)
+        self._weather_enabled = bool(weather)
+
+        self.weather_card.setVisible(self._weather_enabled)
+        self.pomo_card.setVisible(self._pomodoro_enabled)
+        self.btn_gemini_quick.setVisible(self._gemini_enabled)
+        self.btn_rc_shelf.setVisible(self._shelf_enabled)
+        self.tools_title_lbl.setText(
+            "IA, Captura y Clip" if self._gemini_enabled else "Captura y Portapapeles"
+        )
+        self.idle_cmd_in.setPlaceholderText(
+            "Conversor rápido (1usd to mxn=, 15% of 840=) o pregunta a Gemini..."
+            if self._gemini_enabled
+            else "Conversor y calculadora rápida (1usd to mxn=, 15% of 840=)..."
+        )
+        self.btn_idle_go.setVisible(self._gemini_enabled)
 
     def update_clock(self) -> None:
         now = datetime.now()
@@ -493,15 +550,11 @@ class HomeTab(QWidget):
         if self._last_conv is not None and (txt.endswith("=") or self._last_conv.kind in ("currency", "unit", "percent", "timezone")):
             self._copy_idle_conv()
             return
+        if not self._gemini_enabled:
+            self._on_toast("Gemini desactivado", "Actívalo en Configuración → Módulos")
+            return
         self.idle_cmd_in.clear()
         self._on_quick_ask_submit(txt)
-
-    def _open_join_url(self) -> None:
-        if self._next_join_url:
-            try:
-                os.startfile(self._next_join_url)
-            except Exception:
-                pass
 
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
@@ -511,17 +564,20 @@ class HomeTab(QWidget):
         self.btn_play.setIcon(get_icon("play", 16, btn_on_accent))
         self.btn_gemini_quick.setIcon(get_icon("gemini", 15, btn_on_accent))
         self.btn_snip_region.setIcon(get_icon("screenshot", 14, theme.text_primary))
-        self.btn_ocr_quick.setIcon(get_icon("ocr", 14, theme.text_primary))
-        self.btn_idle_join.setIcon(get_icon("video", 14, btn_on_accent))
         self.art_label.setStyleSheet(
             f"background-color: {theme.surface_alt}; border-radius: 12px; border: 1px solid {theme.border_color};"
         )
         self.mini_arc.set_data(self.mini_arc._prog, theme.accent, theme.border_color)
+        self.mascot.set_theme(theme)
+
+    def set_mascot_paused(self, paused: bool) -> None:
+        self.mascot.set_paused(paused)
 
     def update_media(
         self, snap: MediaSnapshot, artwork: Optional[QImage], active_lyric: str, theme: ThemeSpec
     ) -> None:
         has_media = snap.source != "none"
+        self.mascot.set_playing(bool(has_media and snap.is_playing), theme.accent)
         target_idx = 0 if has_media else 1
         changed = self.hero_stack.currentIndex() != target_idx
         self.hero_stack.setCurrentIndex(target_idx)
@@ -586,22 +642,11 @@ class HomeTab(QWidget):
         track = self._theme.border_color if self._theme else "#2A3040"
         self.mini_arc.set_data(prog, accent, track)
 
-    def update_agenda(
-        self, next_event: Optional[dict], pending_todos: int, done_todos: int, top_titles: list[str]
+    def update_todos_summary(
+        self, pending_todos: int, done_todos: int, top_titles: list[str]
     ) -> None:
-        if next_event:
-            start = next_event.get("start_iso", "")[11:16]
-            day = next_event.get("start_iso", "")[5:10]
-            self.next_event_lbl.setText(f"Outlook ({day} {start}): {next_event.get('title', '')}")
-            self._next_join_url = extract_meeting_url(next_event)
-            self.btn_idle_join.setVisible(bool(self._next_join_url))
-        else:
-            self.next_event_lbl.setText("Sin eventos próximos en tu calendario")
-            self._next_join_url = ""
-            self.btn_idle_join.setVisible(False)
-
         if top_titles:
-            lines = [f"• {t[:34]}{'…' if len(t) > 34 else ''}" for t in top_titles[:2]]
+            lines = [f"• {t[:34]}{'…' if len(t) > 34 else ''}" for t in top_titles[:3]]
             self.top_tasks_lbl.setText("\n".join(lines))
         else:
             self.top_tasks_lbl.setText("• Todas tus actividades completadas")

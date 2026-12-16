@@ -1,0 +1,1191 @@
+"""Modo Gamer en 4 pestañas (Rendimiento, Pantallas y Audio, Dispositivos, Reproductor) y Alerta de Recursos."""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime
+from typing import Callable, Optional
+
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.icons import get_icon
+from app.services.media_service import MediaSnapshot
+from app.themes import ThemeSpec, accent_foreground_color
+
+
+def _round_cover(img: QImage, size: int, radius: int = 10) -> QPixmap:
+    src = QPixmap.fromImage(img).scaled(
+        size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
+    )
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(0, 0, size, size, radius, radius)
+    p.setClipPath(clip)
+    p.drawPixmap((size - src.width()) // 2, (size - src.height()) // 2, src)
+    p.end()
+    return out
+
+
+def _fmt_opt(val: object, suffix: str = "") -> str:
+    if val is None:
+        return "--"
+    if isinstance(val, float):
+        return f"{val:.0f}{suffix}"
+    return f"{val}{suffix}"
+
+
+def _fmt_ms(ms: int) -> str:
+    sec = max(0, int(ms) // 1000)
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def _clear_layout_widgets(lay: QVBoxLayout, keep_trailing_stretch: bool = True) -> None:
+    limit = 1 if keep_trailing_stretch else 0
+    while lay.count() > limit:
+        it = lay.takeAt(0)
+        w = it.widget()
+        if w is not None:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+
+
+class GamerHubWidget(QWidget):
+    """Dashboard Modo Gamer (640x320) en 4 pestañas con navegación L1/R1 (LB/RB) y D-Pad."""
+
+    TABS_ORDER: tuple[str, ...] = ("perf", "display", "devices", "media")
+
+    def __init__(
+        self,
+        on_select_profile: Callable[[str], None],
+        on_open_playnite: Callable[[], None],
+        on_close: Callable[[], None],
+        on_play_pause: Optional[Callable[[], None]] = None,
+        on_prev: Optional[Callable[[], None]] = None,
+        on_next: Optional[Callable[[], None]] = None,
+        on_volume_action: Optional[Callable[[str], None]] = None,
+        on_focus_media_app: Optional[Callable[[], None]] = None,
+        on_open_desktop_hub: Optional[Callable[[], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_select_profile = on_select_profile
+        self._on_open_playnite = on_open_playnite
+        self._on_close = on_close
+        self._on_play_pause = on_play_pause or (lambda: None)
+        self._on_prev = on_prev or (lambda: None)
+        self._on_next = on_next or (lambda: None)
+        self._on_volume_action = on_volume_action or (lambda _a: None)
+        self._on_focus_media_app = on_focus_media_app
+        self._on_open_desktop_hub = on_open_desktop_hub
+
+        self._theme: Optional[ThemeSpec] = None
+        self._current_tab = "perf"
+        self._focus_idx = 0
+        self._game_name = ""
+        self._active_profile = ""
+        self._is_switching_display = False
+        self._last_art_key: Optional[int] = None
+        self._current_art: Optional[QImage] = None
+        self._last_wheel_mono = 0.0
+        self._last_batteries: dict = {}
+
+        self._tab_buttons: dict[str, QPushButton] = {}
+        self._tab_indices: dict[str, int] = {}
+        self._tab_nav_entries: dict[str, list[tuple[QPushButton, Callable[[], None]]]] = {}
+        self._nav_entries: list[tuple[QPushButton, Callable[[], None]]] = []
+        self._nav_items: list[QPushButton] = []
+
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(8)
+
+        # ── Cabecera superior con pestañas [LB] ... [RB] ─────────────────────
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+
+        self.lb_cap = QLabel("LB", self)
+        self.lb_cap.setObjectName("MacKeycap")
+        self.lb_cap.setToolTip("Pestaña anterior (L1 / LB / Q)")
+        hdr.addWidget(self.lb_cap)
+
+        self.tab_capsule = QFrame(self)
+        self.tab_capsule.setObjectName("NavCapsule")
+        self.tab_capsule.installEventFilter(self)
+        tc_lay = QHBoxLayout(self.tab_capsule)
+        tc_lay.setContentsMargins(3, 3, 3, 3)
+        tc_lay.setSpacing(3)
+
+        tabs_meta = (
+            ("perf", "Rendimiento"),
+            ("display", "Pantallas"),
+            ("devices", "Dispositivos"),
+            ("media", "Reproductor"),
+        )
+        for tid, label in tabs_meta:
+            btn = QPushButton(label, self.tab_capsule)
+            btn.setObjectName("NavBtn")
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setProperty("active", tid == self._current_tab)
+            btn.clicked.connect(lambda _=False, t=tid: self.switch_tab(t))
+            self._tab_buttons[tid] = btn
+            tc_lay.addWidget(btn)
+        hdr.addWidget(self.tab_capsule)
+
+        self.rb_cap = QLabel("RB", self)
+        self.rb_cap.setObjectName("MacKeycap")
+        self.rb_cap.setToolTip("Siguiente pestaña (R1 / RB / E)")
+        hdr.addWidget(self.rb_cap)
+
+        self.game_badge = QLabel("Modo Gamer", self)
+        self.game_badge.setObjectName("Badge")
+        hdr.addWidget(self.game_badge)
+
+        hdr.addStretch(1)
+
+        self.clock_lbl = QLabel(datetime.now().strftime("%H:%M"), self)
+        self.clock_lbl.setObjectName("TitleMd")
+        hdr.addWidget(self.clock_lbl)
+
+        self.btn_desktop = QPushButton("Escritorio", self)
+        self.btn_desktop.setObjectName("ChipBtn")
+        self.btn_desktop.setFixedHeight(24)
+        self.btn_desktop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_desktop.setToolTip("Salir a Modo Escritorio")
+        if self._on_open_desktop_hub is not None:
+            self.btn_desktop.clicked.connect(self._on_open_desktop_hub)
+        else:
+            self.btn_desktop.setVisible(False)
+        hdr.addWidget(self.btn_desktop)
+
+        self.btn_close = QPushButton("×", self)
+        self.btn_close.setObjectName("GhostBtn")
+        self.btn_close.setFixedSize(24, 24)
+        self.btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_close.setToolTip("Cerrar Game Bar (B / Esc)")
+        self.btn_close.clicked.connect(self._on_close)
+        hdr.addWidget(self.btn_close)
+
+        root.addLayout(hdr)
+
+        # ── Contenido de 4 pestañas ──────────────────────────────────────────
+        self.stack = QStackedWidget(self)
+        self._build_perf_page()
+        self._build_display_page()
+        self._build_devices_page()
+        self._build_media_page()
+        root.addWidget(self.stack, 1)
+
+        # ── Barra inferior discreta de ayuda ─────────────────────────────────
+        foot = QHBoxLayout()
+        foot.setContentsMargins(2, 0, 2, 0)
+        foot.setSpacing(8)
+        self.hint_lbl = QLabel("LB/RB Pestañas  •  D-Pad Navegar  •  A Confirmar  •  B Cerrar", self)
+        self.hint_lbl.setObjectName("Muted")
+        self.gamer_badge = QLabel("LISTO", self)
+        self.gamer_badge.setObjectName("Muted")
+        foot.addWidget(self.hint_lbl, 1)
+        foot.addWidget(self.gamer_badge)
+        root.addLayout(foot)
+
+        self.switch_tab("perf")
+
+    # ── Construcción de pestañas ─────────────────────────────────────────────
+    def _build_perf_page(self) -> None:
+        page = QWidget(self.stack)
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(8)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(8)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setRowStretch(0, 1)
+        grid.setRowStretch(1, 1)
+
+        self._metric_rows: dict[str, tuple[QLabel, QProgressBar, QLabel]] = {}
+        specs = (
+            ("gpu", "GPU", 0, 0),
+            ("cpu", "CPU", 0, 1),
+            ("vram", "VRAM", 1, 0),
+            ("ram", "RAM", 1, 1),
+        )
+        for key, title, row, col in specs:
+            card = QFrame(page)
+            card.setObjectName("CardAlt")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(6)
+
+            top = QHBoxLayout()
+            lbl = QLabel(title, card)
+            lbl.setObjectName("TitleMd")
+            val = QLabel("0%", card)
+            val.setObjectName("Subtitle")
+            top.addWidget(lbl)
+            top.addStretch()
+            top.addWidget(val)
+            cl.addLayout(top)
+
+            bar = QProgressBar(card)
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(8)
+            cl.addWidget(bar)
+
+            self._metric_rows[key] = (lbl, bar, val)
+            grid.addWidget(card, row, col)
+
+        vl.addLayout(grid, 1)
+
+        footer_card = QFrame(page)
+        footer_card.setObjectName("Card")
+        fl = QHBoxLayout(footer_card)
+        fl.setContentsMargins(12, 8, 12, 8)
+        fl.setSpacing(10)
+
+        stat_col = QVBoxLayout()
+        stat_col.setSpacing(2)
+        self.perf_fps_lbl = QLabel("-- FPS • -- Hz", footer_card)
+        self.perf_fps_lbl.setObjectName("TitleMd")
+        self.perf_footer_lbl = QLabel("GPU • Monitoreo en vivo", footer_card)
+        self.perf_footer_lbl.setObjectName("Muted")
+        stat_col.addWidget(self.perf_fps_lbl)
+        stat_col.addWidget(self.perf_footer_lbl)
+
+        self.btn_playnite = QPushButton("Abrir Playnite", footer_card)
+        self.btn_playnite.setObjectName("ChipBtn")
+        self.btn_playnite.setFixedHeight(30)
+        self.btn_playnite.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_playnite.clicked.connect(self._on_open_playnite)
+
+        fl.addLayout(stat_col, 1)
+        fl.addWidget(self.btn_playnite)
+        vl.addWidget(footer_card)
+
+        self._tab_indices["perf"] = self.stack.addWidget(page)
+        self._tab_nav_entries["perf"] = [
+            (self.btn_playnite, self._on_open_playnite),
+        ]
+
+    def _build_display_page(self) -> None:
+        page = QWidget(self.stack)
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(8)
+
+        prof_card = QFrame(page)
+        prof_card.setObjectName("Card")
+        pl = QVBoxLayout(prof_card)
+        pl.setContentsMargins(12, 10, 12, 10)
+        pl.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        t_lbl = QLabel("Perfiles de Pantalla y Salida de Audio", prof_card)
+        t_lbl.setObjectName("TitleMd")
+        self.display_status_lbl = QLabel("Listo", prof_card)
+        self.display_status_lbl.setObjectName("Badge")
+        hdr.addWidget(t_lbl)
+        hdr.addStretch()
+        hdr.addWidget(self.display_status_lbl)
+        pl.addLayout(hdr)
+
+        pgrid = QGridLayout()
+        pgrid.setContentsMargins(0, 0, 0, 0)
+        pgrid.setSpacing(8)
+
+        self.btn_tv_couch = QPushButton("Modo Sillón (TV 4K)", prof_card)
+        self.btn_lg = QPushButton("Monitor LG 240Hz", prof_card)
+        self.btn_sam = QPushButton("Monitor Samsung 200Hz", prof_card)
+        self.btn_dual = QPushButton("Modo Dual", prof_card)
+        self.btn_3mon = QPushButton("3 Monitores (Escritorio)", prof_card)
+
+        for b in (self.btn_tv_couch, self.btn_lg, self.btn_sam, self.btn_dual, self.btn_3mon):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setMinimumHeight(34)
+
+        self.btn_tv_couch.clicked.connect(lambda: self._on_select_profile("tv_couch"))
+        self.btn_lg.clicked.connect(lambda: self._on_select_profile("lg"))
+        self.btn_sam.clicked.connect(lambda: self._on_select_profile("samsung"))
+        self.btn_dual.clicked.connect(lambda: self._on_select_profile("dual"))
+        self.btn_3mon.clicked.connect(lambda: self._on_select_profile("desktop_3mon"))
+
+        pgrid.addWidget(self.btn_tv_couch, 0, 0, 1, 2)
+        pgrid.addWidget(self.btn_lg, 1, 0)
+        pgrid.addWidget(self.btn_sam, 1, 1)
+        pgrid.addWidget(self.btn_dual, 2, 0)
+        pgrid.addWidget(self.btn_3mon, 2, 1)
+        pl.addLayout(pgrid)
+        vl.addWidget(prof_card, 1)
+
+        audio_card = QFrame(page)
+        audio_card.setObjectName("CardAlt")
+        al = QHBoxLayout(audio_card)
+        al.setContentsMargins(12, 8, 12, 8)
+        al.setSpacing(8)
+
+        a_lbl = QLabel("Audio rápido del sistema", audio_card)
+        a_lbl.setObjectName("Subtitle")
+        self.btn_disp_vol_down = QPushButton("Vol -", audio_card)
+        self.btn_disp_mute = QPushButton("Silenciar", audio_card)
+        self.btn_disp_vol_up = QPushButton("Vol +", audio_card)
+        for b in (self.btn_disp_vol_down, self.btn_disp_mute, self.btn_disp_vol_up):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setFixedHeight(28)
+        self.btn_disp_vol_down.clicked.connect(lambda: self._on_volume_action("down"))
+        self.btn_disp_mute.clicked.connect(lambda: self._on_volume_action("mute"))
+        self.btn_disp_vol_up.clicked.connect(lambda: self._on_volume_action("up"))
+
+        al.addWidget(a_lbl, 1)
+        al.addWidget(self.btn_disp_vol_down)
+        al.addWidget(self.btn_disp_mute)
+        al.addWidget(self.btn_disp_vol_up)
+        vl.addWidget(audio_card)
+
+        self._tab_indices["display"] = self.stack.addWidget(page)
+        self._tab_nav_entries["display"] = [
+            (self.btn_tv_couch, lambda: self._on_select_profile("tv_couch")),
+            (self.btn_lg, lambda: self._on_select_profile("lg")),
+            (self.btn_sam, lambda: self._on_select_profile("samsung")),
+            (self.btn_dual, lambda: self._on_select_profile("dual")),
+            (self.btn_3mon, lambda: self._on_select_profile("desktop_3mon")),
+            (self.btn_disp_vol_down, lambda: self._on_volume_action("down")),
+            (self.btn_disp_mute, lambda: self._on_volume_action("mute")),
+            (self.btn_disp_vol_up, lambda: self._on_volume_action("up")),
+        ]
+
+    def _build_devices_page(self) -> None:
+        page = QWidget(self.stack)
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(8)
+
+        # Resumen superior (mantiene compatibilidad de labels + vista rápida)
+        sum_card = QFrame(page)
+        sum_card.setObjectName("CardAlt")
+        sl = QHBoxLayout(sum_card)
+        sl.setContentsMargins(12, 6, 12, 6)
+        sl.setSpacing(10)
+        self.ctrl_name_lbl = QLabel("Control: Sin detectar", sum_card)
+        self.ctrl_name_lbl.setObjectName("Subtitle")
+        self.ctrl_pct_lbl = QLabel("--%", sum_card)
+        self.ctrl_pct_lbl.setObjectName("Badge")
+        self.bt_count_lbl = QLabel("0 BT", sum_card)
+        self.bt_count_lbl.setObjectName("Badge")
+        self.audio_name_lbl = QLabel("Bluetooth: Ninguno", sum_card)
+        self.audio_name_lbl.setObjectName("Muted")
+        self.audio_pct_lbl = QLabel("--%", sum_card)
+        self.audio_pct_lbl.setObjectName("Muted")
+        sl.addWidget(self.ctrl_name_lbl, 1)
+        sl.addWidget(self.ctrl_pct_lbl)
+        sl.addWidget(self.bt_count_lbl)
+        sl.addWidget(self.audio_name_lbl, 1)
+        sl.addWidget(self.audio_pct_lbl)
+        vl.addWidget(sum_card)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(8)
+
+        # Columna izquierda: todos los controles detectados simultáneamente
+        ctrl_card = QFrame(page)
+        ctrl_card.setObjectName("Card")
+        ccl = QVBoxLayout(ctrl_card)
+        ccl.setContentsMargins(10, 8, 10, 8)
+        ccl.setSpacing(6)
+        c_hdr = QLabel("Controles conectados", ctrl_card)
+        c_hdr.setObjectName("TitleMd")
+        ccl.addWidget(c_hdr)
+
+        ctrl_scroll = QScrollArea(ctrl_card)
+        ctrl_scroll.setWidgetResizable(True)
+        ctrl_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._ctrl_list_container = QWidget(ctrl_scroll)
+        self._ctrl_list_lay = QVBoxLayout(self._ctrl_list_container)
+        self._ctrl_list_lay.setContentsMargins(0, 0, 2, 0)
+        self._ctrl_list_lay.setSpacing(5)
+        self._ctrl_list_lay.addStretch()
+        ctrl_scroll.setWidget(self._ctrl_list_container)
+        ccl.addWidget(ctrl_scroll, 1)
+        cols.addWidget(ctrl_card, 1)
+
+        # Columna derecha: dispositivos Bluetooth activos
+        bt_card = QFrame(page)
+        bt_card.setObjectName("Card")
+        bcl = QVBoxLayout(bt_card)
+        bcl.setContentsMargins(10, 8, 10, 8)
+        bcl.setSpacing(6)
+        b_hdr = QLabel("Dispositivos Bluetooth", bt_card)
+        b_hdr.setObjectName("TitleMd")
+        bcl.addWidget(b_hdr)
+
+        bt_scroll = QScrollArea(bt_card)
+        bt_scroll.setWidgetResizable(True)
+        bt_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._bt_list_container = QWidget(bt_scroll)
+        self._bt_list_lay = QVBoxLayout(self._bt_list_container)
+        self._bt_list_lay.setContentsMargins(0, 0, 2, 0)
+        self._bt_list_lay.setSpacing(5)
+        self._bt_list_lay.addStretch()
+        bt_scroll.setWidget(self._bt_list_container)
+        bcl.addWidget(bt_scroll, 1)
+        cols.addWidget(bt_card, 1)
+
+        vl.addLayout(cols, 1)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self.btn_dev_desktop = QPushButton("Pasar a Modo Escritorio", page)
+        self.btn_dev_desktop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_dev_desktop.setFixedHeight(28)
+        self.btn_dev_desktop.clicked.connect(
+            self._on_open_desktop_hub if self._on_open_desktop_hub is not None else self._on_close
+        )
+        self.btn_dev_close = QPushButton("Cerrar HUD", page)
+        self.btn_dev_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_dev_close.setFixedHeight(28)
+        self.btn_dev_close.clicked.connect(self._on_close)
+        act_row.addWidget(self.btn_dev_desktop, 1)
+        act_row.addWidget(self.btn_dev_close)
+        vl.addLayout(act_row)
+
+        self._tab_indices["devices"] = self.stack.addWidget(page)
+        self._tab_nav_entries["devices"] = [
+            (
+                self.btn_dev_desktop,
+                self._on_open_desktop_hub if self._on_open_desktop_hub is not None else self._on_close,
+            ),
+            (self.btn_dev_close, self._on_close),
+        ]
+        self._render_devices_lists({})
+
+    def _build_media_page(self) -> None:
+        page = QWidget(self.stack)
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(8)
+
+        hero = QFrame(page)
+        hero.setObjectName("Card")
+        hl = QHBoxLayout(hero)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(14)
+
+        self.m_cover = QLabel(hero)
+        self.m_cover.setFixedSize(92, 92)
+        self.m_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if self._on_focus_media_app is not None:
+            self.m_cover.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.m_cover.setToolTip("Clic para abrir reproductor externo")
+            self.m_cover.installEventFilter(self)
+        hl.addWidget(self.m_cover)
+
+        info = QVBoxLayout()
+        info.setSpacing(4)
+        self.m_title = QLabel("Sin reproducción", hero)
+        self.m_title.setStyleSheet("font-size: 15px; font-weight: 700;")
+        self.m_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.m_artist = QLabel("Abre Spotify, YouTube o navegador", hero)
+        self.m_artist.setObjectName("Subtitle")
+        self.m_artist.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.m_source_lbl = QLabel("Fuente: Sistema", hero)
+        self.m_source_lbl.setObjectName("Muted")
+
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(6)
+        self.m_pos_lbl = QLabel("0:00", hero)
+        self.m_pos_lbl.setObjectName("Muted")
+        self.m_progress = QProgressBar(hero)
+        self.m_progress.setRange(0, 1000)
+        self.m_progress.setValue(0)
+        self.m_progress.setTextVisible(False)
+        self.m_progress.setFixedHeight(6)
+        self.m_dur_lbl = QLabel("0:00", hero)
+        self.m_dur_lbl.setObjectName("Muted")
+        prog_row.addWidget(self.m_pos_lbl)
+        prog_row.addWidget(self.m_progress, 1)
+        prog_row.addWidget(self.m_dur_lbl)
+
+        info.addStretch()
+        info.addWidget(self.m_title)
+        info.addWidget(self.m_artist)
+        info.addWidget(self.m_source_lbl)
+        info.addLayout(prog_row)
+        info.addStretch()
+        hl.addLayout(info, 1)
+        vl.addWidget(hero, 1)
+
+        ctrl_card = QFrame(page)
+        ctrl_card.setObjectName("CardAlt")
+        cl = QHBoxLayout(ctrl_card)
+        cl.setContentsMargins(12, 8, 12, 8)
+        cl.setSpacing(6)
+
+        self.btn_m_prev = QPushButton("⏮", ctrl_card)
+        self.btn_m_play = QPushButton("", ctrl_card)
+        self.btn_m_next = QPushButton("⏭", ctrl_card)
+        self.btn_m_vol_down = QPushButton("Vol -", ctrl_card)
+        self.btn_m_mute = QPushButton("Mute", ctrl_card)
+        self.btn_m_vol_up = QPushButton("Vol +", ctrl_card)
+        self.btn_m_open_app = QPushButton("Abrir App", ctrl_card)
+
+        for b in (
+            self.btn_m_prev,
+            self.btn_m_play,
+            self.btn_m_next,
+            self.btn_m_vol_down,
+            self.btn_m_mute,
+            self.btn_m_vol_up,
+            self.btn_m_open_app,
+        ):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setFixedHeight(34)
+
+        self.btn_m_prev.setFixedWidth(44)
+        self.btn_m_play.setFixedWidth(54)
+        self.btn_m_next.setFixedWidth(44)
+
+        self.btn_m_prev.clicked.connect(self._on_prev)
+        self.btn_m_play.clicked.connect(self._on_play_pause)
+        self.btn_m_next.clicked.connect(self._on_next)
+        self.btn_m_vol_down.clicked.connect(lambda: self._on_volume_action("down"))
+        self.btn_m_mute.clicked.connect(lambda: self._on_volume_action("mute"))
+        self.btn_m_vol_up.clicked.connect(lambda: self._on_volume_action("up"))
+        self.btn_m_open_app.clicked.connect(self._focus_media_target)
+
+        cl.addWidget(self.btn_m_prev)
+        cl.addWidget(self.btn_m_play)
+        cl.addWidget(self.btn_m_next)
+        cl.addStretch()
+        cl.addWidget(self.btn_m_vol_down)
+        cl.addWidget(self.btn_m_mute)
+        cl.addWidget(self.btn_m_vol_up)
+        cl.addWidget(self.btn_m_open_app)
+        vl.addWidget(ctrl_card)
+
+        self._tab_indices["media"] = self.stack.addWidget(page)
+        self._tab_nav_entries["media"] = [
+            (self.btn_m_prev, self._on_prev),
+            (self.btn_m_play, self._on_play_pause),
+            (self.btn_m_next, self._on_next),
+            (self.btn_m_vol_down, lambda: self._on_volume_action("down")),
+            (self.btn_m_mute, lambda: self._on_volume_action("mute")),
+            (self.btn_m_vol_up, lambda: self._on_volume_action("up")),
+            (self.btn_m_open_app, self._focus_media_target),
+        ]
+
+    # ── Gestión de pestañas y eventos ────────────────────────────────────────
+    def current_tab(self) -> str:
+        return self._current_tab
+
+    def switch_tab(self, tab_id: str) -> None:
+        if tab_id not in self._tab_indices:
+            return
+        self._current_tab = tab_id
+        self.stack.setCurrentIndex(self._tab_indices[tab_id])
+        for tid, btn in self._tab_buttons.items():
+            btn.setProperty("active", tid == tab_id)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self._nav_entries = self._tab_nav_entries.get(tab_id, [])
+        self._nav_items = [b for b, _ in self._nav_entries]
+        self._focus_idx = 0
+        self._refresh_focus_styles()
+
+    def step_tab(self, delta: int) -> None:
+        idx = self.TABS_ORDER.index(self._current_tab) if self._current_tab in self.TABS_ORDER else 0
+        nxt = self.TABS_ORDER[(idx + delta) % len(self.TABS_ORDER)]
+        self.switch_tab(nxt)
+
+    def _focus_media_target(self) -> None:
+        if self._on_focus_media_app is not None:
+            self._on_focus_media_app()
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            self._on_focus_media_app is not None
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+            and obj is getattr(self, "m_cover", None)
+        ):
+            self._on_focus_media_app()
+            return True
+        if obj is getattr(self, "tab_capsule", None) and event.type() == QEvent.Type.Wheel:
+            dy = event.angleDelta().y() or event.angleDelta().x()
+            if dy != 0:
+                now = time.monotonic()
+                if (now - self._last_wheel_mono) >= 0.10:
+                    self._last_wheel_mono = now
+                    self.step_tab(-1 if dy > 0 else 1)
+                return True
+        return super().eventFilter(obj, event)
+
+    def event(self, ev) -> bool:
+        if ev.type() == QEvent.Type.KeyPress:
+            key = ev.key()
+            if key == Qt.Key.Key_Tab:
+                self.step_tab(1)
+                ev.accept()
+                return True
+            if key == Qt.Key.Key_Backtab:
+                self.step_tab(-1)
+                ev.accept()
+                return True
+        return super().event(ev)
+
+    def keyPressEvent(self, event) -> None:
+        k = event.key()
+        if k in (Qt.Key.Key_Q, Qt.Key.Key_BracketLeft, Qt.Key.Key_PageUp):
+            self.step_tab(-1)
+            event.accept()
+            return
+        if k in (Qt.Key.Key_E, Qt.Key.Key_BracketRight, Qt.Key.Key_PageDown):
+            self.step_tab(1)
+            event.accept()
+            return
+        if k in (Qt.Key.Key_Up, Qt.Key.Key_Left):
+            self.navigate("left")
+            event.accept()
+            return
+        if k in (Qt.Key.Key_Down, Qt.Key.Key_Right):
+            self.navigate("right")
+            event.accept()
+            return
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.navigate("confirm")
+            event.accept()
+            return
+        if k in (Qt.Key.Key_Escape, Qt.Key.Key_Backspace):
+            self.navigate("back")
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # ── Actualización de datos y tema ────────────────────────────────────────
+    def set_game_context(self, active: bool, game_name: str = "") -> None:
+        self._game_name = (game_name or "").strip() if active else ""
+        self.clock_lbl.setText(datetime.now().strftime("%H:%M"))
+        if self._game_name:
+            self.game_badge.setText(f"Juego: {self._game_name[:18]}")
+        else:
+            self.game_badge.setText("Modo Gamer")
+
+    def set_active_display_profile(self, profile_key: str) -> None:
+        self._active_profile = profile_key or ""
+        self._refresh_focus_styles()
+
+    def set_display_switching(self, switching: bool) -> None:
+        self._is_switching_display = bool(switching)
+        for btn in (self.btn_tv_couch, self.btn_3mon, self.btn_dual, self.btn_lg, self.btn_sam):
+            btn.setEnabled(not self._is_switching_display)
+        if self._is_switching_display:
+            self.display_status_lbl.setText("Aplicando EDID...")
+
+    def set_display_feedback(self, ok: bool, info: str) -> None:
+        self._is_switching_display = False
+        for btn in (self.btn_tv_couch, self.btn_3mon, self.btn_dual, self.btn_lg, self.btn_sam):
+            btn.setEnabled(True)
+        if ok:
+            self._active_profile = info
+            labels = {
+                "tv_couch": "Modo Sillón TV",
+                "desktop_3mon": "3 Monitores",
+                "dual": "Dual",
+                "lg": "LG 240Hz",
+                "samsung": "Samsung 200Hz",
+            }
+            self.display_status_lbl.setText(labels.get(info, info))
+            self._refresh_focus_styles()
+        else:
+            self.display_status_lbl.setText(info[:26] if info else "Error")
+
+    def set_status_text(self, text: str) -> None:
+        self.display_status_lbl.setText(text[:28])
+
+    def update_metrics(self, m: dict) -> None:
+        if not isinstance(m, dict):
+            return
+        self.clock_lbl.setText(datetime.now().strftime("%H:%M"))
+        cpu_p = float(m.get("cpu_usage_percent") or 0.0)
+        cpu_t = m.get("cpu_temp_c")
+        gpu_p = float(m.get("gpu_usage_percent") or 0.0)
+        gpu_t = m.get("gpu_temp_c")
+        vram_p = float(m.get("vram_percent") or 0.0)
+        ram_p = float(m.get("ram_percent") or 0.0)
+
+        rows_data = {
+            "cpu": (cpu_p, f"{cpu_p:.0f}% · {_fmt_opt(cpu_t, '°')}"),
+            "gpu": (gpu_p, f"{gpu_p:.0f}% · {_fmt_opt(gpu_t, '°')}"),
+            "vram": (vram_p, f"{vram_p:.0f}%"),
+            "ram": (ram_p, f"{ram_p:.0f}%"),
+        }
+        for key, (pct, txt) in rows_data.items():
+            _lbl, bar, val = self._metric_rows[key]
+            clamped = max(0, min(100, int(round(pct))))
+            bar.setValue(clamped)
+            val.setText(txt)
+            if (key == "vram" and pct >= 90) or (key == "ram" and pct >= 85) or pct >= 95:
+                bar_col = "#EF4444"
+            elif pct >= 78:
+                bar_col = "#F59E0B"
+            else:
+                bar_col = self._theme.accent if self._theme else "#22C55E"
+            bar.setStyleSheet(
+                f"QProgressBar {{ background: rgba(255,255,255,22); border: none; border-radius: 4px; }}"
+                f"QProgressBar::chunk {{ background: {bar_col}; border-radius: 4px; }}"
+            )
+
+        fps = m.get("fps")
+        hz = m.get("refresh_rate_hz")
+        fps_str = f"{float(fps):.0f} FPS" if fps is not None else "-- FPS"
+        hz_str = f"{float(hz):.0f} Hz" if hz is not None else "-- Hz"
+        self.perf_fps_lbl.setText(f"{fps_str} • {hz_str}")
+
+        gname = str(m.get("gpu_name") or "GPU")
+        pwr = m.get("gpu_power_w")
+        pwr_s = f" • {float(pwr):.0f}W" if pwr is not None else ""
+        self.perf_footer_lbl.setText(f"{gname[:32]}{pwr_s}")
+
+    def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], theme: ThemeSpec) -> None:
+        self._theme = theme
+        if snap.source == "none":
+            self.m_title.setText("Sin reproducción")
+            self.m_artist.setText("Abre Spotify, YouTube o navegador")
+            self.m_source_lbl.setText("Fuente: Sin señal activa")
+            self.update_position(0, 0)
+        else:
+            self.m_title.setText(snap.title[:38] + ("…" if len(snap.title) > 38 else ""))
+            self.m_artist.setText((snap.artist or snap.app_name or "Sistema")[:40])
+            self.m_source_lbl.setText(f"Fuente: {snap.app_name or snap.source}")
+
+        on_acc = accent_foreground_color(theme)
+        self.btn_m_play.setIcon(get_icon("pause" if snap.is_playing else "play", 15, on_acc))
+        art_key = artwork.cacheKey() if (artwork is not None and not artwork.isNull()) else None
+        if art_key != self._last_art_key or (art_key is None and self._current_art is not None):
+            self._last_art_key = art_key
+            self._current_art = artwork
+            if artwork is not None and not artwork.isNull():
+                self.m_cover.setPixmap(_round_cover(artwork, 90, 10))
+            else:
+                self.m_cover.setPixmap(get_icon("music", 34, theme.accent).pixmap(34, 34))
+
+    def update_position(self, pos_ms: int, dur_ms: int) -> None:
+        pos = max(0, int(pos_ms))
+        dur = max(0, int(dur_ms))
+        self.m_pos_lbl.setText(_fmt_ms(pos))
+        self.m_dur_lbl.setText(_fmt_ms(dur))
+        if dur > 0:
+            val = max(0, min(1000, int(round((pos / dur) * 1000))))
+            self.m_progress.setValue(val)
+        else:
+            self.m_progress.setValue(0)
+
+    def _make_device_row(
+        self,
+        parent: QWidget,
+        title: str,
+        subtitle: str,
+        badge_text: str,
+    ) -> QFrame:
+        row = QFrame(parent)
+        row.setObjectName("CardAlt")
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(10, 6, 10, 6)
+        rl.setSpacing(8)
+
+        txt_col = QVBoxLayout()
+        txt_col.setSpacing(1)
+        t_lbl = QLabel(title, row)
+        t_lbl.setObjectName("TitleMd")
+        s_lbl = QLabel(subtitle, row)
+        s_lbl.setObjectName("Muted")
+        txt_col.addWidget(t_lbl)
+        txt_col.addWidget(s_lbl)
+
+        b_lbl = QLabel(badge_text, row)
+        b_lbl.setObjectName("Badge")
+
+        rl.addLayout(txt_col, 1)
+        rl.addWidget(b_lbl)
+        return row
+
+    def _render_devices_lists(self, payload: dict) -> None:
+        _clear_layout_widgets(self._ctrl_list_lay, keep_trailing_stretch=True)
+        _clear_layout_widgets(self._bt_list_lay, keep_trailing_stretch=True)
+
+        ctrls = payload.get("controllers") if isinstance(payload, dict) else None
+        if not isinstance(ctrls, list) or not ctrls:
+            ctrl_single = payload.get("controller") if isinstance(payload, dict) else None
+            ctrls = [ctrl_single] if isinstance(ctrl_single, dict) else []
+
+        if not ctrls:
+            empty_c = QLabel("Ningún control conectado", self._ctrl_list_container)
+            empty_c.setObjectName("Muted")
+            empty_c.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._ctrl_list_lay.insertWidget(0, empty_c)
+        else:
+            for c in ctrls:
+                if not isinstance(c, dict):
+                    continue
+                name = str(c.get("name") or "Control")
+                transport = str(c.get("transport") or c.get("connection") or "").upper()
+                pct = c.get("percent")
+                chg = bool(c.get("charging"))
+                if pct is not None:
+                    badge = f"{int(pct)}%{' ⚡' if chg else ''}"
+                elif transport == "USB":
+                    badge = "USB ⚡"
+                elif transport == "XINPUT":
+                    badge = "XInput"
+                else:
+                    badge = "Conectado"
+                sub = transport or "Activo"
+                row = self._make_device_row(self._ctrl_list_container, name[:28], sub, badge)
+                self._ctrl_list_lay.insertWidget(max(0, self._ctrl_list_lay.count() - 1), row)
+
+        bt_list = payload.get("bluetooth_devices") if isinstance(payload, dict) else None
+        if not isinstance(bt_list, list):
+            audio = payload.get("audio") if isinstance(payload, dict) else None
+            bt_list = [audio] if isinstance(audio, dict) else []
+
+        if not bt_list:
+            empty_b = QLabel("Sin dispositivos Bluetooth activos", self._bt_list_container)
+            empty_b.setObjectName("Muted")
+            empty_b.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._bt_list_lay.insertWidget(0, empty_b)
+        else:
+            for b in bt_list:
+                if not isinstance(b, dict):
+                    continue
+                name = str(b.get("name") or "Dispositivo BT")
+                kind = str(b.get("kind") or b.get("category") or "Bluetooth")
+                pct = b.get("percent")
+                badge = f"{int(pct)}%" if pct is not None else "BT"
+                row = self._make_device_row(self._bt_list_container, name[:26], kind, badge)
+                self._bt_list_lay.insertWidget(max(0, self._bt_list_lay.count() - 1), row)
+
+    def update_batteries(self, payload: dict) -> None:
+        self._last_batteries = dict(payload or {}) if isinstance(payload, dict) else {}
+        ctrls = self._last_batteries.get("controllers")
+        ctrl = self._last_batteries.get("controller")
+        if not isinstance(ctrl, dict) and isinstance(ctrls, list) and ctrls:
+            ctrl = ctrls[0]
+
+        if isinstance(ctrl, dict):
+            name = str(ctrl.get("name") or "Control")
+            pct = ctrl.get("percent")
+            chg = bool(ctrl.get("charging"))
+            count = len(ctrls) if isinstance(ctrls, list) and ctrls else 1
+            prefix = f"({count}) " if count > 1 else ""
+            self.ctrl_name_lbl.setText(f"{prefix}{name[:20]}")
+            if pct is not None:
+                self.ctrl_pct_lbl.setText(f"{int(pct)}%{' ⚡' if chg else ''}")
+            else:
+                self.ctrl_pct_lbl.setText("USB" if chg else "OK")
+        else:
+            self.ctrl_name_lbl.setText("Control: Sin detectar")
+            self.ctrl_pct_lbl.setText("--%")
+
+        audio = self._last_batteries.get("audio")
+        bt_list = self._last_batteries.get("bluetooth_devices")
+        bt_count = len(bt_list) if isinstance(bt_list, list) else (1 if isinstance(audio, dict) else 0)
+        self.bt_count_lbl.setText(f"{bt_count} BT")
+
+        if isinstance(audio, dict):
+            aname = str(audio.get("name") or "Audífonos BT")
+            apct = audio.get("percent")
+            self.audio_name_lbl.setText(aname[:18])
+            self.audio_pct_lbl.setText(f"{int(apct)}%" if apct is not None else "OK")
+        elif isinstance(bt_list, list) and bt_list:
+            first = bt_list[0]
+            aname = str(first.get("name") or "Bluetooth")
+            apct = first.get("percent")
+            self.audio_name_lbl.setText(aname[:18])
+            self.audio_pct_lbl.setText(f"{int(apct)}%" if apct is not None else "BT")
+        else:
+            self.audio_name_lbl.setText("Bluetooth: Ninguno")
+            self.audio_pct_lbl.setText("--%")
+
+        self._render_devices_lists(self._last_batteries)
+
+    def navigate(self, action: str) -> None:
+        act = (action or "").strip().lower()
+        if act == "tab_prev":
+            self.step_tab(-1)
+            return
+        if act == "tab_next":
+            self.step_tab(1)
+            return
+        if not self._nav_entries:
+            if act == "back":
+                self._on_close()
+            return
+        if act in ("up", "left"):
+            self._focus_idx = (self._focus_idx - 1) % len(self._nav_entries)
+            self._refresh_focus_styles()
+        elif act in ("down", "right"):
+            self._focus_idx = (self._focus_idx + 1) % len(self._nav_entries)
+            self._refresh_focus_styles()
+        elif act == "confirm":
+            _btn, cb = self._nav_entries[self._focus_idx]
+            cb()
+        elif act == "back":
+            self._on_close()
+
+    def apply_theme(self, theme: ThemeSpec) -> None:
+        self._theme = theme
+        on_acc = accent_foreground_color(theme)
+        self.btn_m_play.setIcon(get_icon("play", 15, on_acc))
+        self.btn_m_play.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.accent}; color: {on_acc}; "
+            f"border: none; border-radius: 10px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {theme.accent_hover}; }}"
+        )
+        self.m_cover.setStyleSheet(
+            f"background-color: {theme.surface_alt}; border-radius: 10px; border: 1px solid {theme.border_color};"
+        )
+        self.m_progress.setStyleSheet(
+            f"QProgressBar {{ background-color: {theme.surface_alt}; border: none; border-radius: 3px; }}"
+            f"QProgressBar::chunk {{ background-color: {theme.accent}; border-radius: 3px; }}"
+        )
+        self.tab_capsule.setStyleSheet(
+            f"QFrame#NavCapsule {{ background-color: {theme.surface_alt}; "
+            f"border: 1px solid {theme.border_color}; border-radius: 11px; }}"
+        )
+        self._refresh_focus_styles()
+
+    def _refresh_focus_styles(self) -> None:
+        t = self._theme
+        accent = t.accent if t else "#5AC8FA"
+        accent_soft = t.accent_soft if t else "rgba(90, 200, 250, 40)"
+        surf = t.surface_alt if t else "rgba(255, 255, 255, 16)"
+        surf_hover = t.surface_hover if t else "rgba(255, 255, 255, 28)"
+        border = t.border_color if t else "rgba(255, 255, 255, 28)"
+        text_p = t.text_primary if t else "#F5F7FB"
+        text_s = t.text_secondary if t else "#C2C7D6"
+        on_acc = accent_foreground_color(t) if t else "#06101B"
+
+        for tid, tbtn in self._tab_buttons.items():
+            is_act = tid == self._current_tab
+            if is_act:
+                tbtn.setStyleSheet(
+                    f"QPushButton {{ background-color: {accent}; color: {on_acc}; "
+                    f"border: none; border-radius: 8px; padding: 3px 9px; font-weight: 700; font-size: 11px; }}"
+                )
+            else:
+                tbtn.setStyleSheet(
+                    f"QPushButton {{ background-color: transparent; color: {text_s}; "
+                    f"border: none; border-radius: 8px; padding: 3px 9px; font-weight: 600; font-size: 11px; }}"
+                    f"QPushButton:hover {{ background-color: {surf_hover}; color: {text_p}; }}"
+                )
+
+        prof_map = {
+            self.btn_tv_couch: "tv_couch",
+            self.btn_3mon: "desktop_3mon",
+            self.btn_dual: "dual",
+            self.btn_lg: "lg",
+            self.btn_sam: "samsung",
+        }
+
+        for idx, (btn, _) in enumerate(self._nav_entries):
+            focused = idx == self._focus_idx
+            is_active_prof = bool(self._active_profile and prof_map.get(btn) == self._active_profile)
+            is_tv = btn is self.btn_tv_couch
+            if btn is self.btn_m_play:
+                bdr = f"2px solid #FFFFFF" if focused else "none"
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {accent}; color: {on_acc}; "
+                    f"border: {bdr}; border-radius: 10px; font-weight: 700; }}"
+                    f"QPushButton:hover {{ background-color: {t.accent_hover if t else accent}; }}"
+                )
+                continue
+            pad = "6px 12px" if (is_tv or btn is self.btn_playnite) else "4px 8px"
+            if focused:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {accent_soft}; color: {text_p}; "
+                    f"border: 1.5px solid {accent}; border-radius: 9px; "
+                    f"font-weight: 700; padding: {pad}; }}"
+                    f"QPushButton:hover {{ background-color: {surf_hover}; }}"
+                )
+            elif is_active_prof or is_tv:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {surf}; color: {text_p}; "
+                    f"border: 1px solid {accent}; border-radius: 9px; "
+                    f"font-weight: 700; padding: {pad}; }}"
+                    f"QPushButton:hover {{ background-color: {surf_hover}; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {surf}; color: {text_s}; "
+                    f"border: 1px solid {border}; border-radius: 9px; "
+                    f"font-weight: 600; padding: {pad}; }}"
+                    f"QPushButton:hover {{ background-color: {surf_hover}; }}"
+                )
+
+
+MiniGameBarWidget = GamerHubWidget
+
+
+class ResourceAlertWidget(QWidget):
+    """Píldora discreta (504x110) para avisos de cuello de botella con layout completo de recursos."""
+
+    def __init__(
+        self,
+        on_kill_process: Callable[[], None],
+        on_dismiss: Callable[[], None],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_kill_process = on_kill_process
+        self._on_dismiss = on_dismiss
+        self._theme: Optional[ThemeSpec] = None
+        self._payload: dict = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 8, 12, 8)
+        root.setSpacing(6)
+
+        # Fila superior: motivo + proceso más pesado + acciones
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+
+        self.metric_badge = QLabel("ALERTA", self)
+        self.metric_badge.setObjectName("Badge")
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(1)
+        self.proc_lbl = QLabel("Proceso en segundo plano", self)
+        self.proc_lbl.setObjectName("TitleMd")
+        self.detail_lbl = QLabel("Toca Cerrar o [A] para liberar memoria", self)
+        self.detail_lbl.setObjectName("Muted")
+        text_col.addWidget(self.proc_lbl)
+        text_col.addWidget(self.detail_lbl)
+
+        self.btn_close_proc = QPushButton("Cerrar [A]", self)
+        self.btn_close_proc.setFixedHeight(26)
+        self.btn_close_proc.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close_proc.clicked.connect(self._on_kill_process)
+
+        self.btn_dismiss = QPushButton("×", self)
+        self.btn_dismiss.setObjectName("GhostBtn")
+        self.btn_dismiss.setFixedSize(24, 24)
+        self.btn_dismiss.setToolTip("Descartar alerta [B]")
+        self.btn_dismiss.clicked.connect(self._on_dismiss)
+
+        top_row.addWidget(self.metric_badge)
+        top_row.addLayout(text_col, 1)
+        top_row.addWidget(self.btn_close_proc)
+        top_row.addWidget(self.btn_dismiss)
+        root.addLayout(top_row)
+
+        # Fila inferior: Layout completo de recursos usados en ese momento
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(6)
+        self.chip_cpu = QLabel("CPU --%", self)
+        self.chip_gpu = QLabel("GPU --%", self)
+        self.chip_vram = QLabel("VRAM --%", self)
+        self.chip_ram = QLabel("RAM --%", self)
+        self.chip_fps = QLabel("-- FPS", self)
+        for ch in (self.chip_cpu, self.chip_gpu, self.chip_vram, self.chip_ram, self.chip_fps):
+            ch.setObjectName("Badge")
+            ch.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            chips_row.addWidget(ch, 1)
+        root.addLayout(chips_row)
+
+    def set_alert(self, payload: dict) -> None:
+        self._payload = dict(payload or {})
+        reasons = payload.get("reasons")
+        if isinstance(reasons, list) and reasons:
+            badge_txt = " · ".join(str(r) for r in reasons[:2])
+        else:
+            atype = str(payload.get("type") or "ram")
+            v_pct = float(payload.get("vram_percent") or 0.0)
+            r_pct = float(payload.get("ram_percent") or 0.0)
+            if atype == "vram_and_ram":
+                badge_txt = f"VRAM {v_pct:.0f}% · RAM {r_pct:.0f}%"
+            elif atype == "vram":
+                badge_txt = f"VRAM {v_pct:.0f}%"
+            else:
+                badge_txt = f"RAM {r_pct:.0f}%"
+        self.metric_badge.setText(badge_txt)
+
+        cpu_p = payload.get("cpu_usage_percent")
+        cpu_t = payload.get("cpu_temp_c")
+        gpu_p = payload.get("gpu_usage_percent")
+        gpu_t = payload.get("gpu_temp_c")
+        vram_p = float(payload.get("vram_percent") or 0.0)
+        ram_p = float(payload.get("ram_percent") or 0.0)
+        fps = payload.get("fps")
+        hz = payload.get("refresh_rate_hz")
+
+        self.chip_cpu.setText(f"CPU {_fmt_opt(cpu_p, '%')} · {_fmt_opt(cpu_t, '°')}")
+        self.chip_gpu.setText(f"GPU {_fmt_opt(gpu_p, '%')} · {_fmt_opt(gpu_t, '°')}")
+        self.chip_vram.setText(f"VRAM {vram_p:.0f}%")
+        self.chip_ram.setText(f"RAM {ram_p:.0f}%")
+        self.chip_fps.setText(
+            f"{float(fps):.0f} FPS" if fps is not None else (f"{float(hz):.0f} Hz" if hz is not None else "-- FPS")
+        )
+
+        top = payload.get("top_process")
+        if isinstance(top, dict) and top.get("name"):
+            name = str(top.get("name"))
+            ram_mb = float(top.get("ram_mb") or 0.0)
+            self.proc_lbl.setText(f"{name} ({ram_mb:,.0f} MB)")
+            self.detail_lbl.setText("Mayor consumo en segundo plano · Cerrar [A]")
+            self.btn_close_proc.setEnabled(True)
+            self.btn_close_proc.setVisible(True)
+        else:
+            self.proc_lbl.setText("Carga elevada detectada")
+            self.detail_lbl.setText("Sin procesos secundarios elegibles")
+            self.btn_close_proc.setEnabled(False)
+            self.btn_close_proc.setVisible(False)
+
+    def set_status(self, message: str) -> None:
+        self.detail_lbl.setText(message)
+        self.btn_close_proc.setEnabled(False)
+
+    def apply_theme(self, theme: ThemeSpec) -> None:
+        self._theme = theme
+        danger = theme.danger
+        warn = theme.warning
+        text_p = theme.text_primary
+        self.metric_badge.setStyleSheet(
+            f"background-color: rgba(185, 28, 28, 70); color: {text_p}; "
+            f"border: 1px solid {danger}; border-radius: 8px; padding: 3px 8px; font-weight: 700;"
+        )
+        self.btn_close_proc.setStyleSheet(
+            f"QPushButton {{ background-color: rgba(185, 28, 28, 85); color: {text_p}; "
+            f"border: 1px solid {warn}; border-radius: 8px; padding: 3px 10px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: rgba(185, 28, 28, 130); }}"
+        )
+        chip_css = (
+            f"background-color: {theme.surface_alt}; color: {theme.text_secondary}; "
+            f"border: 1px solid {theme.border_color}; border-radius: 7px; padding: 3px 4px; font-size: 11px; font-weight: 600;"
+        )
+        for ch in (self.chip_cpu, self.chip_gpu, self.chip_vram, self.chip_ram, self.chip_fps):
+            ch.setStyleSheet(chip_css)

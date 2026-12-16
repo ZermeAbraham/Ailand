@@ -49,25 +49,8 @@ class NotificationsTab(QWidget):
         self.chk_track.setChecked(self.notifs.notify_track_change)
         self.chk_track.toggled.connect(self.notifs.set_notify_track_change)
 
-        self.chk_outlook = QCheckBox("Alertas Outlook")
-        self.chk_outlook.setChecked(self.notifs.notify_outlook)
-        self.chk_outlook.toggled.connect(self.notifs.set_notify_outlook)
-
-        self.btn_test = QPushButton("Probar en vivo")
-        self.btn_test.setObjectName("AccentBtn")
-        self.btn_test.clicked.connect(self.notifs.send_test_notification)
-
-        btn_perms = QPushButton("Permisos Windows")
-        btn_perms.setObjectName("ChipBtn")
-        btn_perms.clicked.connect(self._open_win_notif_settings)
-
-        btn_clear = QPushButton("Limpiar")
-        btn_clear.setObjectName("ChipBtn")
-        btn_clear.clicked.connect(self.notifs.clear_all)
-
         cl.addWidget(self.chk_dnd)
         cl.addWidget(self.chk_track)
-        cl.addWidget(self.chk_outlook)
         cl.addStretch()
         cl.addWidget(self.btn_test)
         cl.addWidget(btn_perms)
@@ -118,8 +101,8 @@ class NotificationsTab(QWidget):
 
         if not self.notifs.items:
             empty = QLabel(
-                "Sin notificaciones recientes. Las alertas en tiempo real de Windows, Outlook, "
-                "canciones y batería aparecerán aquí."
+                "Sin notificaciones recientes. Las alertas en tiempo real de Windows, Bluetooth, "
+                "canciones y sistema aparecerán aquí."
             )
             empty.setObjectName("Muted")
             empty.setWordWrap(True)

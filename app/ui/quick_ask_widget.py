@@ -46,6 +46,7 @@ class QuickAskWidget(QWidget):
         on_open_full_chat: Callable[[], None],
         on_close: Callable[[], None],
         on_toast: Callable[[str, str], None],
+        gemini_enabled: bool = True,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -60,6 +61,7 @@ class QuickAskWidget(QWidget):
         self._last_conv: Optional[ConversionResult] = None
         self._last_reply: str = ""
         self._is_loading: bool = False
+        self._gemini_enabled: bool = bool(gemini_enabled)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 8, 14, 8)
@@ -177,6 +179,20 @@ class QuickAskWidget(QWidget):
         self.gemini.quick_stream_chunk.connect(self.on_quick_stream_chunk)
         self.gemini.quick_error_occurred.connect(self.on_quick_error)
         self.gemini.model_changed.connect(self._on_model_synced)
+        self.set_gemini_enabled(self._gemini_enabled)
+
+    def set_gemini_enabled(self, enabled: bool) -> None:
+        self._gemini_enabled = bool(enabled)
+        self.btn_model.setVisible(self._gemini_enabled)
+        self.btn_full.setVisible(self._gemini_enabled)
+        self.btn_expand_chat.setVisible(self._gemini_enabled)
+        if self._gemini_enabled:
+            self.prompt_in.setPlaceholderText("Consulta rápida a Gemini o escribe 1usd to mxn= / 250*1.16=...")
+        else:
+            self.prompt_in.setPlaceholderText("Conversor y calculadora rápida (1usd to mxn=, 250*1.16=)...")
+            if self.reply_card.isVisible() and not self._is_loading:
+                self.reply_card.setVisible(False)
+                self.height_changed.emit()
 
     def apply_theme(self, theme: ThemeSpec, font_scale: float = 1.0) -> None:
         self._theme = theme
@@ -254,19 +270,24 @@ class QuickAskWidget(QWidget):
         if self._last_conv is not None and (txt.endswith("=") or self._last_conv.kind in ("currency", "unit", "percent", "timezone")):
             self._copy_conversion()
             return
+        if not self._gemini_enabled:
+            self.reply_meta_lbl.setText("Módulo Gemini desactivado")
+            self.reply_lbl.setText("El módulo Gemini está desactivado. Puedes activarlo en <b>Configuración → Módulos</b>.")
+            was_reply = self.reply_card.isVisible()
+            self.reply_card.setVisible(True)
+            if not was_reply:
+                self.height_changed.emit()
+            return
 
         sys_parts = []
         low_txt = txt.lower()
         need_clip = any(w in low_txt for w in ("portapapeles", "clip", "copi", "texto"))
-        need_agenda = any(w in low_txt for w in ("tarea", "pendiente", "agenda", "junta", "reunion", "reunión", "dia", "día", "hoy"))
-        ctx = self._get_context() if (need_clip or need_agenda) else {}
+        need_todos = any(w in low_txt for w in ("tarea", "pendiente", "dia", "día", "hoy"))
+        ctx = self._get_context() if (need_clip or need_todos) else {}
         if need_clip and ctx.get("latest_clip_text"):
             sys_parts.append(f"Portapapeles:\n{ctx['latest_clip_text'][:200]}")
-        if need_agenda:
-            if ctx.get("todos_summary"):
-                sys_parts.append(f"Tareas:\n{ctx['todos_summary']}")
-            if ctx.get("calendar_summary"):
-                sys_parts.append(f"Agenda:\n{ctx['calendar_summary']}")
+        if need_todos and ctx.get("todos_summary"):
+            sys_parts.append(f"Tareas:\n{ctx['todos_summary']}")
 
         self._last_reply = ""
         self._is_loading = True

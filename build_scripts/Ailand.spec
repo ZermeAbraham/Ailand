@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Especificación PyInstaller (--onedir) para distribuir Ailand v3.1.0 en Windows."""
+"""Especificación PyInstaller (--onefile) para distribuir Ailand v3.2.0 como único binario."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files
@@ -13,17 +13,8 @@ hidden_imports = sorted(
     set(
         winrt_imports
         + [
-            "icalendar",
-            "recurring_ical_events",
-            "x_wr_timezone",
-            "dateutil",
-            "pythoncom",
-            "win32com",
-            "win32com.client",
-            "pywintypes",
             "zoneinfo",
             "app.ui.minimal_hub",
-            "app.ui.calendar_tab",
             "app.ui.weather_tab",
             "app.ui.clipboard_tab",
             "app.ui.gemini_tab",
@@ -31,6 +22,14 @@ hidden_imports = sorted(
             "app.ui.settings_window",
             "app.ui.notifications_tab",
             "app.ui.onboarding_dialog",
+            "app.ui.game_bar_widget",
+            "app.ui.mascot",
+            "app.services.win32_windows",
+            "app.services.updater_service",
+            "modules.game_tracker",
+            "modules.gamepad_monitor",
+            "modules.vram_guard",
+            "modules.display_audio",
         ]
     )
 )
@@ -90,6 +89,10 @@ excludes = [
     "openpyxl",
     "et_xmlfile",
     "mutagen",
+    "PIL",
+    "win32com",
+    "pythoncom",
+    "pywintypes",
     "tkinter",
     "_tkinter",
     "unittest",
@@ -157,13 +160,17 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
     [],
-    exclude_binaries=True,
     name="Ailand",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -172,14 +179,4 @@ exe = EXE(
     entitlements_file=None,
     icon=str(ROOT / "assets" / "ailand.ico"),
     version=str(ROOT / "build_scripts" / "version_info.txt"),
-)
-
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    name="Ailand",
 )

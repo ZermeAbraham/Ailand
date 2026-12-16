@@ -1,11 +1,8 @@
-"""Servicio sorpresa: Estante Flotante (Drop Shelf) + OCR Mágico 100% Offline con Windows WinRT."""
+"""Servicio de Estante Flotante (Drop Shelf) para archivos temporales, imágenes y notas."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import shutil
-import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +13,7 @@ from PySide6.QtGui import QImage
 
 from app.config import SHELF_DIR, ensure_directories
 
-log = logging.getLogger("ailand.shelf_ocr")
+log = logging.getLogger("ailand.shelf")
 
 
 @dataclass
@@ -28,61 +25,10 @@ class ShelfItem:
     preview_text: str = ""
 
 
-async def _run_winrt_ocr_async(image_path: str) -> str:
-    from winrt.windows.globalization import Language
-    from winrt.windows.graphics.imaging import BitmapDecoder
-    from winrt.windows.media.ocr import OcrEngine
-    from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
-
-    raw_bytes = Path(image_path).read_bytes()
-    stream = InMemoryRandomAccessStream()
-    writer = DataWriter(stream)
-    writer.write_bytes(raw_bytes)
-    await writer.store_async()
-    writer.detach_stream()
-    stream.seek(0)
-
-    decoder = await BitmapDecoder.create_async(stream)
-    bitmap = await decoder.get_software_bitmap_async()
-
-    engine = None
-    for lang_tag in ("es-MX", "es-ES", "en-US"):
-        try:
-            lang = Language(lang_tag)
-            if OcrEngine.is_language_supported(lang):
-                engine = OcrEngine.try_create_from_language(lang)
-                if engine is not None:
-                    break
-        except Exception:
-            continue
-    if engine is None:
-        engine = OcrEngine.try_create_from_user_profile_languages()
-    if engine is None:
-        raise RuntimeError("No hay idioma OCR disponible en Windows.")
-
-    result = await engine.recognize_async(bitmap)
-    lines = [line.text for line in result.lines] if result and result.lines else []
-    if lines:
-        return "\n".join(lines).strip()
-    return (result.text or "").strip() if result else ""
-
-
-def recognize_text_offline(image_path: str) -> str:
-    """Ejecuta OCR nativo de Windows 11 de forma síncrona sobre su propio loop asyncio."""
-    loop = asyncio.new_event_loop()
-    try:
-        asyncio.set_event_loop(loop)
-        return loop.run_until_complete(_run_winrt_ocr_async(image_path))
-    finally:
-        loop.close()
-
-
 class ShelfOcrService(QObject):
-    """Gestiona archivos temporales arrastrados a la isla y extracción OCR instantánea offline."""
+    """Gestiona archivos temporales arrastrados a la isla (sin dependencia WinRT OCR)."""
 
     shelf_changed = Signal()
-    ocr_finished = Signal(str, str)  # extracted_text, source_label
-    ocr_error = Signal(str)
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -170,35 +116,3 @@ class ShelfOcrService(QObject):
                     pass
         self.items.clear()
         self.shelf_changed.emit()
-
-    def run_ocr_on_file(self, image_path: str, label: str = "") -> None:
-        threading.Thread(
-            target=self._ocr_worker, args=(image_path, label or Path(image_path).name), daemon=True
-        ).start()
-
-    def run_ocr_on_image(self, image: QImage, label: str = "Captura OCR") -> None:
-        if image.isNull():
-            self.ocr_error.emit("Imagen inválida para OCR.")
-            return
-        ensure_directories()
-        tmp = SHELF_DIR / f"ocr_tmp_{uuid.uuid4().hex[:8]}.png"
-        image.save(str(tmp), "PNG")
-        self.run_ocr_on_file(str(tmp), label)
-
-    def _ocr_worker(self, image_path: str, label: str) -> None:
-        try:
-            text = recognize_text_offline(image_path)
-            if text:
-                self.ocr_finished.emit(text, label)
-            else:
-                self.ocr_error.emit("No se detectó texto legible en la imagen.")
-        except Exception as exc:
-            log.info("OCR WinRT falló: %s", exc)
-            self.ocr_error.emit(f"Error ejecutando OCR de Windows: {exc}")
-        finally:
-            p = Path(image_path)
-            if p.parent == SHELF_DIR and p.name.startswith("ocr_tmp_"):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass

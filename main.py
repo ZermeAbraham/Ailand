@@ -16,6 +16,11 @@ from PySide6.QtGui import QIcon, QPixmapCache
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from app.config import (
+    HOTKEY_ID_DISP_1,
+    HOTKEY_ID_DISP_2,
+    HOTKEY_ID_DISP_3,
+    HOTKEY_ID_DISP_4,
+    HOTKEY_ID_DISP_5,
     HOTKEY_ID_GEMINI_QUICK,
     HOTKEY_ID_ORB_MODE,
     HOTKEY_ID_SCREENSHOT,
@@ -54,11 +59,12 @@ def _qt_message_handler(mode, _ctx, message: str) -> None:
         log.error("Qt: %s", message)
 
 
-def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool]:
+def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, dict[int, bool]]:
     ok_shot = False
     ok_quick = False
     ok_ui = False
     ok_orb = False
+    disp_ok: dict[int, bool] = {}
     try:
         # Alt + Shift + S (0x4005 = MOD_ALT|MOD_SHIFT|MOD_NOREPEAT, 0x53 = 'S')
         ok_shot = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_SCREENSHOT, 0x4005, 0x53))
@@ -79,10 +85,27 @@ def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool]:
         ok_orb = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE, 0x4003, 0x42))
     except Exception:
         pass
-    return ok_shot, ok_quick, ok_ui, ok_orb
+    # Ctrl + Alt + Shift + 1..5 (0x4007 = MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT, '1'..'5' = 0x31..0x35)
+    for offset, hk_id in enumerate(
+        (HOTKEY_ID_DISP_1, HOTKEY_ID_DISP_2, HOTKEY_ID_DISP_3, HOTKEY_ID_DISP_4, HOTKEY_ID_DISP_5)
+    ):
+        try:
+            disp_ok[hk_id] = bool(
+                ctypes.windll.user32.RegisterHotKey(int(hwnd), hk_id, 0x4007, 0x31 + offset)
+            )
+        except Exception:
+            disp_ok[hk_id] = False
+    return ok_shot, ok_quick, ok_ui, ok_orb, disp_ok
 
 
-def _unregister_hotkeys(hwnd: int, ok_shot: bool, ok_quick: bool, ok_ui: bool, ok_orb: bool) -> None:
+def _unregister_hotkeys(
+    hwnd: int,
+    ok_shot: bool,
+    ok_quick: bool,
+    ok_ui: bool,
+    ok_orb: bool,
+    disp_ok: Optional[dict[int, bool]] = None,
+) -> None:
     try:
         if ok_shot:
             ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_SCREENSHOT)
@@ -92,6 +115,10 @@ def _unregister_hotkeys(hwnd: int, ok_shot: bool, ok_quick: bool, ok_ui: bool, o
             ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_UI_MODE)
         if ok_orb:
             ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE)
+        if disp_ok:
+            for hk_id, registered in disp_ok.items():
+                if registered:
+                    ctypes.windll.user32.UnregisterHotKey(int(hwnd), hk_id)
     except Exception:
         pass
 
@@ -114,14 +141,8 @@ def _run_smoke_test(app: QApplication) -> int:
     try:
         for mod_name in (
             "winrt.windows.media.control",
-            "winrt.windows.media.ocr",
             "winrt.windows.ui.notifications.management",
-            "icalendar",
-            "recurring_ical_events",
-            "pythoncom",
-            "win32com.client",
             "app.ui.minimal_hub",
-            "app.ui.calendar_tab",
             "app.ui.weather_tab",
             "app.ui.clipboard_tab",
             "app.ui.gemini_tab",
@@ -129,6 +150,12 @@ def _run_smoke_test(app: QApplication) -> int:
             "app.ui.settings_window",
             "app.ui.notifications_tab",
             "app.ui.onboarding_dialog",
+            "app.ui.game_bar_widget",
+            "app.services.win32_windows",
+            "modules.game_tracker",
+            "modules.gamepad_monitor",
+            "modules.vram_guard",
+            "modules.display_audio",
         ):
             importlib.import_module(mod_name)
 
@@ -205,14 +232,17 @@ def main() -> int:
         island.open_gemini_quick,
         island.toggle_ui_mode,
         island.toggle_orb_mode,
+        on_switch_display_profile=island.switch_display_profile,
     )
     app.installNativeEventFilter(hotkey_filter)
     hwnd = int(island.winId())
-    ok_shot, ok_quick, ok_ui, ok_orb = _register_hotkeys(hwnd)
+    ok_shot, ok_quick, ok_ui, ok_orb, disp_ok = _register_hotkeys(hwnd)
     if not ok_shot:
         log.info("Atajo global Alt+Shift+S ocupado; captura disponible desde UI/Bandeja.")
     if not ok_quick:
         log.info("Atajo global Ctrl+Alt+Espacio ocupado; consulta rápida disponible desde UI/Bandeja.")
+    if not all(disp_ok.values()):
+        log.info("Algunos atajos de monitores Ctrl+Alt+Shift+1..5 están ocupados: %s", disp_ok)
 
     tray = QSystemTrayIcon(app_icon, app)
     tray.setToolTip("Ailand Dynamic Island")
@@ -223,6 +253,18 @@ def main() -> int:
     act_ui_mode.triggered.connect(island.toggle_ui_mode)
     act_orb = menu.addAction("Modo Bolita (Ctrl+Alt+B)")
     act_orb.triggered.connect(island.toggle_orb_mode)
+    act_game_bar = menu.addAction("Modo Gamer / Game Bar")
+    act_game_bar.triggered.connect(island.toggle_game_bar)
+    disp_menu = menu.addMenu("Perfiles de Pantalla")
+    for p_label, p_key in (
+        ("Modo Sillón TV (Ctrl+Alt+Shift+3)", "tv_couch"),
+        ("Escritorio 3 Monitores (Ctrl+Alt+Shift+5)", "desktop_3mon"),
+        ("Escritorio Dual (Ctrl+Alt+Shift+4)", "dual"),
+        ("Solo LG 240Hz (Ctrl+Alt+Shift+1)", "lg"),
+        ("Solo Samsung 200Hz (Ctrl+Alt+Shift+2)", "samsung"),
+    ):
+        act_p = disp_menu.addAction(p_label)
+        act_p.triggered.connect(lambda _=False, k=p_key: island.switch_display_profile(k))
     def _open_onboarding() -> None:
         from app.ui.onboarding_dialog import OnboardingDialog
 
@@ -233,14 +275,14 @@ def main() -> int:
     act_guide.triggered.connect(_open_onboarding)
     act_settings = menu.addAction("Configuración")
     act_settings.triggered.connect(lambda: island.open_settings_window(False))
+    act_updates = menu.addAction("Buscar actualizaciones")
+    act_updates.triggered.connect(lambda: island.check_for_updates(silent=False))
     act_notifs = menu.addAction("Notificaciones en tiempo real")
     act_notifs.triggered.connect(lambda: island.expand("notifications"))
     act_gemini_quick = menu.addAction("Consulta rápida / Conversor (Ctrl+Alt+Espacio)")
     act_gemini_quick.triggered.connect(island.open_gemini_quick)
     act_snip = menu.addAction("Capturar Región (Alt+Shift+S)")
     act_snip.triggered.connect(island.screenshot.capture_region)
-    act_ocr = menu.addAction("Capturar Región a Texto (OCR)")
-    act_ocr.triggered.connect(island.trigger_ocr_snip)
     act_full = menu.addAction("Capturar Pantalla Completa")
     act_full.triggered.connect(island.screenshot.capture_fullscreen)
     menu.addSeparator()
@@ -251,7 +293,7 @@ def main() -> int:
     menu.addSeparator()
 
     def _quit_app() -> None:
-        _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb)
+        _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, disp_ok)
         island.shutdown()
         tray.hide()
         lock.unlock()
@@ -272,9 +314,9 @@ def main() -> int:
     ):
         QTimer.singleShot(350, _open_onboarding)
 
-    log.info("Ailand v3.1 iniciado correctamente.")
+    log.info("Ailand v3.2 iniciado correctamente.")
     exit_code = app.exec()
-    _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb)
+    _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, disp_ok)
     island.shutdown()
     lock.unlock()
     return exit_code

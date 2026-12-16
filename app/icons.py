@@ -365,6 +365,69 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
         p.drawLine(QPointF(s * 0.66, s * 0.48), QPointF(s * 0.50, s * 0.64))
         p.drawLine(QPointF(s * 0.22, s * 0.78), QPointF(s * 0.78, s * 0.78))
 
+    elif name == "bluetooth":
+        p.drawLine(QPointF(s * 0.50, s * 0.16), QPointF(s * 0.50, s * 0.84))
+        p.drawLine(QPointF(s * 0.50, s * 0.16), QPointF(s * 0.74, s * 0.34))
+        p.drawLine(QPointF(s * 0.74, s * 0.34), QPointF(s * 0.30, s * 0.66))
+        p.drawLine(QPointF(s * 0.50, s * 0.84), QPointF(s * 0.74, s * 0.66))
+        p.drawLine(QPointF(s * 0.74, s * 0.66), QPointF(s * 0.30, s * 0.34))
+
+    elif name == "gamepad":
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.30, s * 0.72, s * 0.42), s * 0.18, s * 0.18)
+        p.drawLine(QPointF(s * 0.28, s * 0.51), QPointF(s * 0.40, s * 0.51))
+        p.drawLine(QPointF(s * 0.34, s * 0.45), QPointF(s * 0.34, s * 0.57))
+        p.setBrush(col)
+        p.drawEllipse(QPointF(s * 0.63, s * 0.47), s * 0.04, s * 0.04)
+        p.drawEllipse(QPointF(s * 0.71, s * 0.54), s * 0.04, s * 0.04)
+
+    elif name == "monitor":
+        p.drawRoundedRect(QRectF(s * 0.14, s * 0.20, s * 0.72, s * 0.48), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.50, s * 0.68), QPointF(s * 0.50, s * 0.80))
+        p.drawLine(QPointF(s * 0.32, s * 0.80), QPointF(s * 0.68, s * 0.80))
+
+    elif name == "tv":
+        p.drawRoundedRect(QRectF(s * 0.12, s * 0.22, s * 0.76, s * 0.48), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.34, s * 0.78), QPointF(s * 0.66, s * 0.78))
+        p.drawLine(QPointF(s * 0.42, s * 0.70), QPointF(s * 0.38, s * 0.78))
+        p.drawLine(QPointF(s * 0.58, s * 0.70), QPointF(s * 0.62, s * 0.78))
+
+    elif name == "cpu":
+        p.drawRoundedRect(QRectF(s * 0.28, s * 0.28, s * 0.44, s * 0.44), 2.5, 2.5)
+        for pos in (0.38, 0.50, 0.62):
+            p.drawLine(QPointF(s * pos, s * 0.16), QPointF(s * pos, s * 0.28))
+            p.drawLine(QPointF(s * pos, s * 0.72), QPointF(s * pos, s * 0.84))
+            p.drawLine(QPointF(s * 0.16, s * pos), QPointF(s * 0.28, s * pos))
+            p.drawLine(QPointF(s * 0.72, s * pos), QPointF(s * 0.84, s * pos))
+
+    elif name == "alert":
+        tri = QPainterPath()
+        tri.moveTo(s * 0.50, s * 0.16)
+        tri.lineTo(s * 0.86, s * 0.82)
+        tri.lineTo(s * 0.14, s * 0.82)
+        tri.closeSubpath()
+        p.drawPath(tri)
+        p.drawLine(QPointF(s * 0.50, s * 0.40), QPointF(s * 0.50, s * 0.58))
+        p.setBrush(col)
+        p.drawEllipse(QPointF(s * 0.50, s * 0.70), s * 0.035, s * 0.035)
+
+    elif name == "headphones":
+        arc = QPainterPath()
+        arc.moveTo(s * 0.22, s * 0.56)
+        arc.cubicTo(s * 0.22, s * 0.20, s * 0.78, s * 0.20, s * 0.78, s * 0.56)
+        p.drawPath(arc)
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.54, s * 0.14, s * 0.24), 3.0, 3.0)
+        p.drawRoundedRect(QRectF(s * 0.70, s * 0.54, s * 0.14, s * 0.24), 3.0, 3.0)
+
+    elif name == "playnite":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.18, s * 0.68, s * 0.64), 4.0, 4.0)
+        tri = QPainterPath()
+        tri.moveTo(s * 0.40, s * 0.34)
+        tri.lineTo(s * 0.68, s * 0.50)
+        tri.lineTo(s * 0.40, s * 0.66)
+        tri.closeSubpath()
+        p.setBrush(col)
+        p.drawPath(tri)
+
     p.end()
     return px
 

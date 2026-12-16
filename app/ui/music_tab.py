@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -311,6 +311,7 @@ class MusicTab(QWidget):
         on_dialog_state: Callable[[bool], None],
         on_toggle_lyrics: Callable[[bool], None],
         show_lyrics: bool = True,
+        on_focus_media_app: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -318,6 +319,7 @@ class MusicTab(QWidget):
         self._on_import_lrc = on_import_lrc
         self._on_dialog_state = on_dialog_state
         self._on_toggle_lyrics = on_toggle_lyrics
+        self._on_focus_media_app = on_focus_media_app
         self._duration_ms = 0
         self._seeking = False
         self._show_lyrics = bool(show_lyrics)
@@ -343,6 +345,10 @@ class MusicTab(QWidget):
         top_row.setSpacing(6)
         self.source_badge = QLabel("En espera")
         self.source_badge.setObjectName("Badge")
+        if self._on_focus_media_app is not None:
+            self.source_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.source_badge.setToolTip("Clic para enfocar app de música")
+            self.source_badge.installEventFilter(self)
         self.btn_lyrics_toggle = QPushButton("Letras")
         self.btn_lyrics_toggle.setObjectName("ChipBtn")
         self.btn_lyrics_toggle.setCheckable(True)
@@ -365,6 +371,10 @@ class MusicTab(QWidget):
         self.cover_lbl = QLabel()
         self.cover_lbl.setFixedSize(self._cover_size, self._cover_size)
         self.cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if self._on_focus_media_app is not None:
+            self.cover_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.cover_lbl.setToolTip("Clic para enfocar app de música")
+            self.cover_lbl.installEventFilter(self)
         self.hero.cover_lbl = self.cover_lbl
         cl.addWidget(self.cover_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -553,6 +563,17 @@ class MusicTab(QWidget):
         if self._duration_ms > 0:
             target = int((self.seek_slider.value() / 1000.0) * self._duration_ms)
             self._on_seek(target)
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            self._on_focus_media_app is not None
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+            and obj in (getattr(self, "cover_lbl", None), getattr(self, "source_badge", None))
+        ):
+            self._on_focus_media_app()
+            return True
+        return super().eventFilter(obj, event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

@@ -18,11 +18,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from PySide6.QtCore import QMimeData, QPointF, QRectF, Qt, QUrl, QVariantAnimation, qInstallMessageHandler
+from PySide6.QtCore import QEasingCurve, QMimeData, QPointF, QPropertyAnimation, QRectF, Qt, QUrl, QVariantAnimation, qInstallMessageHandler
 from PySide6.QtGui import QColor, QCursor, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QEnterEvent, QFont, QGuiApplication, QImage, QLinearGradient, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
-from app.config import LOG_FILE, MAX_CLIPBOARD_TEXT_CHARS, QA_SNAPSHOTS_DIR, ensure_directories
+from app.config import LOG_FILE, MAX_CLIPBOARD_TEXT_CHARS, QA_SNAPSHOTS_DIR, VRAM_ALERT_DURATION_MS, ensure_directories
 from app.glass import extract_album_palette_and_wash, make_blurred_backdrop
 from app.http_client import _build_url
 from app.services.audio_meter_service import AudioMeterService
@@ -32,11 +32,11 @@ from app.services.gemini_service import GeminiService, build_gemini_payload
 from app.services.lyrics_service import LyricsService, parse_lrc
 from app.services.media_service import MediaSnapshot, _generate_demo_artwork, normalize_media_app_name
 from app.services.notification_service import NotificationService
-from app.services.outlook_service import OutlookCalendarService, extract_meeting_url, parse_ics_bytes
 from app.services.pomodoro_service import PomodoroService
-from app.services.shelf_ocr_service import ShelfOcrService, recognize_text_offline
+from app.services.shelf_ocr_service import ShelfOcrService
 from app.services.system_monitor import is_heavy_game_exe, is_startup_enabled
 from app.services.telemetry_service import ProcessTelemetry
+from app.services.win32_windows import close_process_cleanly
 from app.storage import StorageManager
 from app.ui.compact_pill import resolve_compact_lyric_text
 from app.ui.island_window import IslandWindow
@@ -185,15 +185,11 @@ def test_media_norm_converter_and_services(tmp_dir: Path) -> None:
     assert isinstance(peak, float) and 0.0 <= peak <= 1.0
     meter.release()
 
-    # 4) SystemMonitor helpers & Meeting URL extractor
+    # 4) SystemMonitor helpers
     assert isinstance(is_startup_enabled(), bool)
     assert is_heavy_game_exe("VALORANT-Win64-Shipping.exe")
     assert is_heavy_game_exe("cs2.exe")
     assert not is_heavy_game_exe("chrome.exe")
-
-    ev = {"location": "Teams", "description": "Únete: https://teams.microsoft.com/l/meetup-join/abc123"}
-    assert extract_meeting_url(ev).startswith("https://teams.microsoft.com/")
-    assert extract_meeting_url({"location": "Sala 2", "description": "Presencial"}) == ""
 
     # 5) Gemini API-only (sin ventana web), migración, thinkingConfig baja latencia y catálogo Free Tier
     import app.services.gemini_service as gmod
@@ -279,31 +275,8 @@ def test_album_aura_and_lyrics() -> None:
     print("[PASS] Album Aura paleta/wash/backdrop + LyricsService")
 
 
-def test_outlook_and_clipboard_pomo(tmp_dir: Path) -> None:
-    today = datetime.now().strftime("%Y%m%d")
-    ics_sample = f"""BEGIN:VCALENDAR
-VERSION:2.0
-PRODID:-//Test//Ailand//ES
-BEGIN:VEVENT
-UID:evt-rec-1@ailand
-DTSTART:{today}T100000
-DTEND:{today}T110000
-SUMMARY:Daily Standup Outlook
-LOCATION:https://teams.microsoft.com/l/meetup-join/daily
-RRULE:FREQ=DAILY;COUNT=3
-END:VEVENT
-END:VCALENDAR
-""".encode("utf-8")
-    events = parse_ics_bytes(ics_sample, days_back=1, days_ahead=10)
-    assert len(events) >= 2
-
+def test_clipboard_and_pomo(tmp_dir: Path) -> None:
     st = StorageManager(db_path=tmp_dir / "cp.db")
-    outlook = OutlookCalendarService(st)
-    ics_path = tmp_dir / "sample.ics"
-    ics_path.write_bytes(ics_sample)
-    assert outlook.import_ics_file(str(ics_path)) >= 2
-    month_evs = outlook.get_events_for_month(datetime.now().year, datetime.now().month)
-    assert len(month_evs) >= 1
 
     clip = ClipboardService(st)
     id1 = clip.record_text("Texto de prueba Ailand v3")
@@ -340,11 +313,11 @@ END:VCALENDAR
     pomo.set_mode("focus")
     assert pomo.formatted_time() == "25:00"
     st.close()
-    print("[PASS] Outlook Mensual + Clipboard + Pomodoro")
+    print("[PASS] Clipboard + Pomodoro")
 
 
 def test_shelf_ocr_gemini_telemetry(tmp_dir: Path) -> None:
-    ocr_img_path = tmp_dir / "ocr_sample.png"
+    ocr_img_path = tmp_dir / "shelf_sample.png"
     qimg = QImage(460, 120, QImage.Format.Format_RGBA8888)
     qimg.fill(QColor("#FFFFFF"))
     p = QPainter(qimg)
@@ -353,15 +326,9 @@ def test_shelf_ocr_gemini_telemetry(tmp_dir: Path) -> None:
     f.setBold(True)
     p.setFont(f)
     p.setPen(QColor("#111827"))
-    p.drawText(qimg.rect(), Qt.AlignmentFlag.AlignCenter, "AILAND OCR 2026")
+    p.drawText(qimg.rect(), Qt.AlignmentFlag.AlignCenter, "AILAND GAMING 2026")
     p.end()
     assert qimg.save(str(ocr_img_path), "PNG")
-
-    if os.environ.get("AILAND_SKIP_WINRT_OCR") == "1":
-        extracted = "SKIPPED_IN_SANDBOX"
-    else:
-        extracted = recognize_text_offline(str(ocr_img_path))
-        assert "AILAND" in extracted.upper() or "2026" in extracted, f"OCR inesperado: {extracted!r}"
 
     shelf = ShelfOcrService()
     assert shelf.add_files([str(ocr_img_path)]) == 1
@@ -382,9 +349,18 @@ def test_shelf_ocr_gemini_telemetry(tmp_dir: Path) -> None:
     m = tel.sample()
     assert m.pid > 0 and m.ram_mb > 5.0 and m.private_mb > 5.0
 
-    assert "requests" not in sys.modules, "requests no debería estar cargado al inicio"
-    assert "PySide6.QtMultimedia" not in sys.modules, "QtMultimedia no debe cargarse"
-    assert "mutagen" not in sys.modules, "mutagen no debe cargarse"
+    for forbidden in (
+        "PIL",
+        "pythoncom",
+        "win32com",
+        "app.services.outlook_service",
+        "app.ui.calendar_tab",
+        "requests",
+        "PySide6.QtMultimedia",
+        "PySide6.QtWebEngineCore",
+        "mutagen",
+    ):
+        assert forbidden not in sys.modules, f"{forbidden} no debería estar cargado"
     assert _build_url("https://api.test/v1", {"q": "hola"}) == "https://api.test/v1?q=hola"
 
     st_n = StorageManager(db_path=tmp_dir / "notif.db")
@@ -395,7 +371,7 @@ def test_shelf_ocr_gemini_telemetry(tmp_dir: Path) -> None:
     assert len(arrived) == 1 and ns.unread_count == 1
     ns.shutdown()
     st_n.close()
-    print(f"[PASS] Shelf+OCR ({extracted!r}), Gemini payload, Notif y Telemetría ({m.private_mb} MB priv)")
+    print(f"[PASS] Shelf, cero dependencias pesadas, Gemini payload, Notif y Telemetría ({m.private_mb} MB priv)")
 
 
 def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
@@ -408,26 +384,10 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
             pass
 
     st = StorageManager(db_path=tmp_dir / "ui.db")
-    st.add_todo("Revisar correos de Outlook", "alta")
+    st.add_todo("Revisar pendientes de proyecto", "alta")
     st.add_todo("Probar Estante Flotante y OCR", "media")
     st.add_todo("Completar 2 ciclos Pomodoro", "baja")
 
-    now = datetime.now()
-    st.add_local_event(
-        "Junta de Diseño Ailand",
-        (now + timedelta(hours=1)).isoformat(timespec="minutes"),
-        (now + timedelta(hours=2)).isoformat(timespec="minutes"),
-        location="Microsoft Teams",
-        description="Enlace: https://teams.microsoft.com/l/meetup-join/design",
-        source="outlook_ics",
-    )
-    st.add_local_event(
-        "Revisión semanal",
-        (now + timedelta(days=2)).replace(hour=11, minute=0).isoformat(timespec="minutes"),
-        (now + timedelta(days=2)).replace(hour=12, minute=0).isoformat(timespec="minutes"),
-        location="Sala Principal",
-        source="local",
-    )
     st.set_weather_cache(
         "current",
         {
@@ -484,7 +444,8 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         time.sleep(0.015)
     full_stage_geom = island.geometry()
     assert island.visible_pill_rect().width() <= 160, (
-        f"Píldora en reposo debe ser compacta, obtuvo {island.visible_pill_rect().width()}"
+        f"Píldora en reposo debe ser compacta, obtuvo {island.visible_pill_rect().width()} "
+        f"(state={island._state}, toast={island._toast_title!r}, cat={island._toast_category!r})"
     )
     assert "app.ui.win32_layered" not in sys.modules, "No debe secuestrar el HWND WS_EX_LAYERED de Qt6"
     saved_weather = dict(island.weather.current_weather or {})
@@ -737,7 +698,6 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
 
         for tid, fname in (
             ("gemini", "05_gemini_redesigned.png"),
-            ("calendar", "06_calendar_monthly.png"),
             ("shelf", "09_shelf_file_icons.png"),
         ):
             island.switch_tab(tid, animate=False)
@@ -746,18 +706,46 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
                 time.sleep(0.015)
             _save_composited_snapshot(island, snaps_dir / fname, dark_backdrop=True)
 
-        # 4b) Ventana independiente de Configuración (app aparte) en tema oscuro y claro
+        # 4b) Ventana independiente de Configuración estilo macOS (oscuro, módulos y claro)
         assert "settings" not in island._tabs
         sw = island.open_settings_window(open_integrations=False)
         assert sw.isVisible()
-        assert not sw.settings_tab.themes_drawer.isVisible(), "Cajón de temas debe iniciar cerrado"
-        sw.settings_tab._toggle_themes_drawer()
-        sw.settings_tab._toggle_integrations_drawer()
+        sw.settings_tab.select_section("appearance")
         for _ in range(5):
             QApplication.processEvents()
             time.sleep(0.015)
         _save_composited_snapshot(sw, snaps_dir / "07_settings_window_dark.png", dark_backdrop=True)
 
+        sw.settings_tab.select_section("modules")
+        for _ in range(5):
+            QApplication.processEvents()
+            time.sleep(0.015)
+        _save_composited_snapshot(sw, snaps_dir / "07b_settings_modules_dark.png", dark_backdrop=True)
+
+        # Validar activación/desactivación de módulos (gemini, pomodoro, shelf, weather)
+        for mod_id in ("gemini", "pomodoro", "shelf", "weather"):
+            sw.settings_tab._module_switches[mod_id].setChecked(False)
+            QApplication.processEvents()
+            assert not island._modules[mod_id]
+            assert not island._nav_buttons[mod_id].isVisible()
+        assert not island.home_tab.weather_card.isVisible()
+        assert not island.home_tab.pomo_card.isVisible()
+        assert not island.home_tab.btn_gemini_quick.isVisible()
+
+        for mod_id in ("gemini", "pomodoro", "shelf", "weather"):
+            sw.settings_tab._module_switches[mod_id].setChecked(True)
+            QApplication.processEvents()
+            assert island._modules[mod_id]
+            assert island._nav_buttons[mod_id].isVisible()
+        assert island.home_tab.weather_card.isVisible()
+        assert island.home_tab.pomo_card.isVisible()
+        assert island.home_tab.btn_gemini_quick.isVisible()
+
+        sw.settings_tab.select_section("integrations")
+        QApplication.processEvents()
+        sw.settings_tab.select_section("system")
+        QApplication.processEvents()
+        sw.settings_tab.select_section("general")
         island.set_theme("minimal_snow")
         for _ in range(5):
             QApplication.processEvents()
@@ -793,7 +781,6 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
             ("home", "10b_minimal_home_music.png"),
             ("music", "11_minimal_music.png"),
             ("todos", "12_minimal_todos.png"),
-            ("calendar", "13_minimal_calendar.png"),
         ):
             island._minimal_hub.switch_subtab(sub)
             for _ in range(4):
@@ -1038,6 +1025,25 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         island.collapse()
         _wait_morph(island)
         island._trim_if_compact()
+        island.media.inject_preview(MediaSnapshot(), None)
+        for _ in range(10):
+            QApplication.processEvents()
+            time.sleep(0.02)
+        island._wave_level = 0.0
+        island._audio_peak = 0.0
+        island._update_pulse_rate()
+        assert not island._compact_pulse_timer.isActive(), "En reposo compacto el timer de pulso debe detenerse"
+        assert not island.media._ui_tick.isActive(), "Sin música _ui_tick debe detenerse"
+
+        # Validar Modo Juego real (suspensión total de timers secundarios)
+        island._on_heavy_game_changed(True, "cs2.exe")
+        assert island._paused_for_game
+        assert not island._compact_pulse_timer.isActive()
+        assert not island._minute_timer.isActive()
+        assert not island.media._ui_tick.isActive()
+        island._on_heavy_game_changed(False, "")
+        assert not island._paused_for_game
+
         m_full = island.telemetry.sample()
         assert m_min.private_mb < 120.0, f"RAM privada Minimalista excede 120 MB: {m_min.private_mb:.1f}"
         assert m_full.private_mb < 120.0, f"RAM privada Completa excede 120 MB: {m_full.private_mb:.1f}"
@@ -1060,7 +1066,388 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
     print(f"[PASS] Snapshots v3.1 generados en {snaps_dir}")
 
 
+def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
+    # 1) Reglas estrictas de dependencias, eliminación de Agenda/Outlook y cero QGraphicsDropShadowEffect
+    assert not (ROOT_DIR / "app" / "ui" / "calendar_tab.py").exists()
+    assert not (ROOT_DIR / "app" / "services" / "outlook_service.py").exists()
+    for forbidden in ("psutil", "PIL", "Pillow", "win32api", "win32gui", "win32con", "win32process"):
+        assert forbidden not in sys.modules, f"Librería prohibida importada: {forbidden}"
+    for folder in (ROOT_DIR / "app", ROOT_DIR / "modules"):
+        for pyf in folder.rglob("*.py"):
+            txt = pyf.read_text(encoding="utf-8", errors="ignore")
+            assert "QGraphicsDropShadowEffect" not in txt, f"QGraphicsDropShadowEffect prohibido en {pyf}"
+
+    st = StorageManager(db_path=tmp_dir / "gaming.db")
+    island = IslandWindow(st)
+    try:
+        assert "calendar" not in island._tabs and not hasattr(island, "outlook")
+        island.media.inject_preview(MediaSnapshot(), None)
+        island.show()
+        for _ in range(6):
+            QApplication.processEvents()
+            time.sleep(0.015)
+
+        stage_geom = island.geometry()
+
+        # 2) Fluidez hover, QPropertyAnimation OutCubic ~200ms, fade-in al 35% y ojitos intermitentes
+        assert island._hover_timer.interval() <= 20, f"Hover delay excesivo: {island._hover_timer.interval()}"
+        assert isinstance(island._morph_anim, QPropertyAnimation)
+        assert island._morph_anim.easingCurve().type() == QEasingCurve.Type.OutCubic
+        assert 33 <= island._eyes_timer.interval() <= 42
+        assert island._eyes_timer.isActive(), "Ojitos deben animar a 24-30 FPS en escritorio en reposo"
+        island._eye_phase_until = 0.0
+        island._on_eyes_tick()
+        assert island._eye_mood in ("normal", "curious", "alert")
+
+        saw_overlap = False
+        orig_maybe_overlap = island._maybe_start_overlap_fade
+
+        def _spy_overlap() -> None:
+            nonlocal saw_overlap
+            orig_maybe_overlap()
+            if island._overlap_fade_started:
+                saw_overlap = True
+
+        island._maybe_start_overlap_fade = _spy_overlap
+        island.expand("home")
+        assert island._morph_anim.duration() <= 210
+        assert island.geometry() == stage_geom
+        for _ in range(25):
+            QApplication.processEvents()
+            if island._overlap_fade_started:
+                saw_overlap = True
+            if island._morph_anim.state() != QPropertyAnimation.State.Running:
+                break
+            time.sleep(0.016)
+        island._maybe_start_overlap_fade = orig_maybe_overlap
+        if not saw_overlap:
+            # Simula un frame al 40% por si el monitor principal completó el primer vsync >200 ms
+            island.collapse()
+            _wait_morph(island)
+            island.expand("home")
+            island._on_morph_tick(0.40)
+            saw_overlap = bool(island._overlap_fade_started)
+            _wait_morph(island)
+        assert saw_overlap, "El fade-in interno debe solaparse al 35% de la expansión"
+        assert island.geometry() == stage_geom
+        island.collapse()
+        _wait_morph(island)
+        assert not island._pill_clip_host.isVisible()
+
+        # 2b) Perfiles de 3 monitores y audio + notificación Bluetooth estilizada + Modo Gamer automático por control
+        saved_profiles = set(island.display_audio.load_profiles().keys())
+        for req_prof in ("tv_couch", "desktop_3mon", "dual", "lg", "samsung"):
+            assert req_prof in saved_profiles, f"Falta perfil de pantalla guardado: {req_prof}"
+        assert isinstance(island.display_audio.detect_active_profile(), str)
+
+        island.gamepad_monitor.bluetooth_device_changed.emit(
+            True,
+            {"name": "Sony WH-1000XM5", "percent": 65, "address": "AA:BB:CC:DD:EE:FF"},
+        )
+        _wait_morph(island)
+        assert island._state == "toast"
+        assert island._toast_category == "bluetooth"
+        assert island._toast_badge == "65%"
+        island.collapse()
+        _wait_morph(island)
+
+        island.gamepad_monitor.controller_event.emit("connected", "DualSense Wireless", 1)
+        _wait_morph(island)
+        assert island._gamer_hub_mode
+        assert island._hub_container is None and island._minimal_hub is None
+        assert island._state == "toast" and island._toast_category == "gamepad"
+        island.collapse()
+        _wait_morph(island)
+
+        # Al abrir la isla con control conectado se despliega directo el Hub Gamer (pestaña Rendimiento por defecto)
+        # y al cambiar con R1/RB a Pantallas aparece btn_tv_couch al índice 0.
+        island.expand()
+        _wait_morph(island)
+        assert island._state == "game_bar"
+        assert island._game_bar_widget is not None and island._game_bar_widget.isVisible()
+        assert island._game_bar_widget.current_tab() == "perf"
+        island.gamepad_monitor.dpad_action.emit("tab_next")
+        assert island._game_bar_widget.current_tab() == "display"
+        assert island._game_bar_widget._nav_items[0] is island._game_bar_widget.btn_tv_couch
+        assert island._game_bar_widget._focus_idx == 0
+
+        # Probar pasar a modo escritorio manualmente con el control aún conectado y volver a Música
+        island.switch_to_desktop_mode()
+        _wait_morph(island)
+        assert island._state == "expanded"
+        assert not island._gamer_hub_mode
+        assert island._manual_desktop_override
+        island.switch_tab("music", animate=False)
+        assert island._current_tab_id == "music"
+        assert island.home_tab is not None and hasattr(island.home_tab, "mascot")
+        island.collapse()
+        _wait_morph(island)
+
+        # Al desconectar todos los controles emite "Saliendo de modo gamer"
+        island.gamepad_monitor.controller_event.emit("disconnected", "DualSense Wireless", 0)
+        _wait_morph(island)
+        assert not island._gamer_hub_mode
+        assert island._state == "toast" and "Saliendo de modo gamer" in island._toast_title
+        island.collapse()
+        _wait_morph(island)
+
+        # 3) Gaming Mode + OLED (detiene ojitos, activa vram_guard, opacidad 0.30, pixel shift, acento ámbar)
+        island.game_tracker.gaming_mode_changed.emit(True, "PCSX2")
+        _wait_morph(island)
+        assert island._gaming_mode_active
+        assert not island._eyes_timer.isActive(), "Ojitos deben detenerse completamente en gaming mode"
+        assert not island._eyes_tracking_enabled
+        assert island.vram_guard.is_active
+        assert island._pixel_shift_timer.isActive()
+        assert "oled_gaming" in island._effective_theme().id
+        assert island._opacity_anim.endValue() == 0.30 or abs(island.windowOpacity() - 0.30) < 0.02
+
+        before_pill = QRectF(island.visible_pill_rect())
+        island._on_oled_pixel_shift_tick()
+        QApplication.processEvents()
+        after_pill = QRectF(island.visible_pill_rect())
+        assert island.geometry() == stage_geom, "Pixel shift no debe redimensionar el HWND"
+        assert (after_pill.x() != before_pill.x()) or (after_pill.y() != before_pill.y())
+
+        # 4) Gamer Hub 4 pestañas + D-Pad + L1/R1 + multi-control + Baterías + DisplayAudio
+        island.gamepad_monitor.batteries_updated.emit(
+            {
+                "controller": {"name": "DualSense", "percent": 75, "charging": True},
+                "controllers": [
+                    {"name": "DualSense Wireless Controller", "percent": 75, "charging": True, "transport": "bt"},
+                    {"name": "DUALSHOCK 4 Wireless Controller", "percent": 50, "charging": False, "transport": "bt"},
+                    {"name": "GameSir Cyclone 2", "percent": None, "charging": False, "transport": "dongle"},
+                ],
+                "audio": {"name": "Sony WH-1000XM5", "percent": 60},
+                "bluetooth_devices": [{"name": "Sony WH-1000XM5", "percent": 60}],
+            }
+        )
+        island.gamepad_monitor.combo_triggered.emit()
+        _wait_morph(island)
+        assert island._state == "game_bar"
+        assert island.geometry() == stage_geom
+        assert island.gamepad_monitor.navigation_mode
+        assert island._game_bar_widget is not None and island._game_bar_widget.isVisible()
+        assert "75%" in island._game_bar_widget.ctrl_pct_lbl.text()
+        assert "60%" in island._game_bar_widget.audio_pct_lbl.text()
+        assert "1 BT" in island._game_bar_widget.bt_count_lbl.text()
+
+        # L1/R1 entre las 4 pestañas: perf -> display -> devices -> media -> perf
+        assert island._game_bar_widget.current_tab() == "perf"
+        island.gamepad_monitor.dpad_action.emit("tab_next")
+        assert island._game_bar_widget.current_tab() == "display"
+        assert island._game_bar_widget._focus_idx == 0
+        island.gamepad_monitor.dpad_action.emit("down")
+        assert island._game_bar_widget._focus_idx == 1
+        island.gamepad_monitor.dpad_action.emit("up")
+        assert island._game_bar_widget._focus_idx == 0
+        island.gamepad_monitor.dpad_action.emit("tab_next")
+        assert island._game_bar_widget.current_tab() == "devices"
+        # Verifica 3 controles cargados en Dispositivos + limpieza al desconectar
+        assert island._game_bar_widget._ctrl_list_lay.count() >= 4  # 3 rows + trailing stretch
+        island.gamepad_monitor.batteries_updated.emit({"controllers": [], "bluetooth_devices": []})
+        assert "Sin detectar" in island._game_bar_widget.ctrl_name_lbl.text()
+        assert "0 BT" in island._game_bar_widget.bt_count_lbl.text()
+
+        island.gamepad_monitor.dpad_action.emit("tab_next")
+        assert island._game_bar_widget.current_tab() == "media"
+        island._game_bar_widget.update_position(30_000, 120_000)
+        assert island._game_bar_widget.m_progress.value() == 250
+        island.gamepad_monitor.dpad_action.emit("tab_next")
+        assert island._game_bar_widget.current_tab() == "perf"
+        island.gamepad_monitor.dpad_action.emit("tab_prev")
+        assert island._game_bar_widget.current_tab() == "media"
+
+        island.gamepad_monitor.dpad_action.emit("back")
+        _wait_morph(island)
+        assert island._state == "compact"
+        assert not island.gamepad_monitor.navigation_mode
+
+        # 5) Alerta de cuello de botella + térmicos + layout completo de recursos
+        island.vram_guard.resource_alert.emit(
+            {
+                "type": "vram",
+                "reasons": ["VRAM 93%", "GPU 87°C"],
+                "percent": 93.4,
+                "cpu_usage_percent": 74.0,
+                "cpu_temp_c": 79.0,
+                "gpu_usage_percent": 98.0,
+                "gpu_temp_c": 87.0,
+                "vram_percent": 93.4,
+                "ram_percent": 68.0,
+                "fps": 58.0,
+                "top_process": {"name": "chrome.exe", "pid": 99999999, "ram_mb": 1420.0},
+            }
+        )
+        _wait_morph(island)
+        assert island._state == "vram_alert"
+        assert island.geometry() == stage_geom
+        assert island._vram_alert_timer.isActive()
+        assert island._vram_alert_timer.interval() == VRAM_ALERT_DURATION_MS
+        assert "VRAM 93%" in island._vram_alert_widget.metric_badge.text()
+        assert "GPU 87°C" in island._vram_alert_widget.metric_badge.text()
+        assert "74%" in island._vram_alert_widget.chip_cpu.text()
+        assert "98%" in island._vram_alert_widget.chip_gpu.text()
+        assert "58 FPS" in island._vram_alert_widget.chip_fps.text()
+        assert "chrome.exe" in island._vram_alert_widget.proc_lbl.text()
+        ok_self, _ = close_process_cleanly(os.getpid())
+        assert not ok_self, "Nunca debe cerrar el propio proceso"
+        island._dismiss_vram_alert()
+        _wait_morph(island)
+        assert island._state == "compact"
+
+        # Salida de gaming mode (vuelve a escritorio con ojitos activos y vram_guard en vigilancia pasiva)
+        island.game_tracker.gaming_mode_changed.emit(False, "")
+        QApplication.processEvents()
+        assert not island._gaming_mode_active
+        assert not island.vram_guard.is_active
+        assert island.vram_guard._poll_timer.isActive()
+        assert not island._pixel_shift_timer.isActive()
+        assert island._opacity_anim.endValue() == 1.0 or abs(island.windowOpacity() - 1.0) < 0.02
+        assert island._eyes_timer.isActive(), "Ojitos deben reanudarse al salir de juego"
+
+        # 5b) Desactivar gaming_hub y monitors -> 0% consumo de background timers/workers
+        island.set_module_enabled("gaming_hub", False)
+        island.set_module_enabled("monitors", False)
+        assert not island.vram_guard._poll_timer.isActive()
+        assert island.game_tracker._hook_handle is None
+        assert not island.game_tracker._fallback_alive_timer.isActive()
+        assert not island.game_tracker._packaged_window_timer.isActive()
+        assert not island.gamepad_monitor._poll_timer.isActive()
+        assert not island.gamepad_monitor._bt_audio_timer.isActive()
+        island.set_module_enabled("gaming_hub", True)
+        island.set_module_enabled("monitors", True)
+        assert island.vram_guard._poll_timer.isActive()
+
+        # 6) Caché AUMID sin WinRT al hacer clic + pulso táctil 120 ms
+        island.media.inject_preview(
+            MediaSnapshot(
+                source="smtc",
+                app_name="Spotify",
+                source_aumid="SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+                title="Test Track",
+                artist="Test Artist",
+                is_playing=True,
+                has_art=True,
+            ),
+            _generate_demo_artwork(),
+        )
+        QApplication.processEvents()
+        assert island.media.cached_source_aumid == "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+        assert not island._eyes_timer.isActive()
+        island._trigger_click_pulse()
+        assert island._click_pulse_anim.duration() == 120
+        assert island._click_pulse_anim.state() == QPropertyAnimation.State.Running
+        island._click_pulse_anim.stop()
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+    print("[PASS] Integración Gamer Hub, OLED, BT, 3 Monitores, Ojitos y Fluidez DWM")
+
+
+def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
+    """Valida toasts en 2 fases, MascotWidget, juego sin bordes, idle dongle y Updater GitHub."""
+    from app.services.system_monitor import is_borderless_game
+    from app.services.updater_service import is_newer_version, parse_version, select_release_asset
+    from app.themes import THEMES
+    from app.ui.mascot import MascotWidget
+    from modules.gamepad_monitor import GamepadMonitor
+
+    # 1) Dongle idle PID_0575 (UsagePage consumer/vendor) nunca debe reconocerse como control activo
+    assert not GamepadMonitor.is_standard_gamepad_caps(usage_page=0x000C, usage=0x0001)
+    assert GamepadMonitor.is_standard_gamepad_caps(usage_page=0x0001, usage=0x0005)
+    gm = GamepadMonitor()
+    payload = gm._build_batteries_payload()
+    assert isinstance(payload.get("controllers"), list) and isinstance(payload.get("bluetooth_devices"), list)
+
+    # 2) Juego sin bordes (borderless fullscreen) vs navegador
+    assert is_borderless_game(
+        exe_name="expedition33.exe",
+        exe_path=r"d:\steamlibrary\steamapps\common\expedition33\expedition33.exe",
+        cls_name="unrealwindow",
+        is_fs=True,
+        has_caption=False,
+        d3d_fs=False,
+    )
+    assert not is_borderless_game(
+        exe_name="chrome.exe",
+        exe_path=r"c:\program files\google\chrome\application\chrome.exe",
+        cls_name="chrome_widgetwin_1",
+        is_fs=True,
+        has_caption=False,
+        d3d_fs=False,
+    )
+
+    # 3) MascotWidget: timer solo activo cuando visible y no pausado
+    mascot = MascotWidget(next(iter(THEMES.values())), size=80)
+    assert not mascot._timer.isActive()
+    mascot.show()
+    QApplication.processEvents()
+    assert mascot._timer.isActive()
+    mascot.set_paused(True)
+    assert not mascot._timer.isActive()
+    mascot.set_paused(False)
+    assert mascot._timer.isActive()
+    mascot.hide()
+    QApplication.processEvents()
+    assert not mascot._timer.isActive()
+    mascot.close()
+
+    # 4) Updater version comparison y selección de Ailand.exe (--onefile)
+    assert parse_version("v3.2.0") == (3, 2, 0)
+    assert is_newer_version("v3.3.0", "3.2.0")
+    assert not is_newer_version("v3.2.0", "3.2.0")
+    asset, sha_url = select_release_asset(
+        [
+            {"name": "Ailand-Setup.exe", "browser_download_url": "https://example/setup.exe"},
+            {"name": "Ailand.exe", "browser_download_url": "https://example/Ailand.exe"},
+            {"name": "Ailand.exe.sha256", "browser_download_url": "https://example/Ailand.exe.sha256"},
+        ],
+        prefer_onefile_exe=True,
+    )
+    assert asset is not None and asset["name"] == "Ailand.exe"
+    assert sha_url.endswith("Ailand.exe.sha256")
+
+    # 5) Two-phase controller toast + borderless game hide/peek over paused game
+    db_path = tmp_dir / "v32_test.db"
+    st = StorageManager(db_path)
+    island = IslandWindow(st)
+    island.show()
+    QApplication.processEvents()
+    try:
+        island._on_controller_event("connected", "GameSir Cyclone 2", 1)
+        assert island._state == "toast"
+        assert "Cyclone 2" in island._toast_title
+        assert island._toast_phase_timer.isActive()
+        island._toast_phase_timer.stop()
+        island._fire_pending_phase_toast()
+        assert island._state == "toast"
+        assert "Entrando a modo gamer" in island._toast_title
+
+        # Activar gaming_mode y simular juego borderless: debe pausar y ocultar la isla igualmente
+        island._on_gaming_mode_changed(True, "Ryujinx")
+        island._on_heavy_game_changed(True, "ryujinx.exe")
+        assert island._paused_for_game
+        assert not island.isVisible()
+
+        # Combo de control permite asomar Game Bar y volver a ocultar al terminar juego
+        island.toggle_game_bar()
+        assert island._state == "game_bar"
+        assert island._game_bar_over_paused_game
+        island._on_heavy_game_changed(False, "")
+        assert not island._paused_for_game
+        assert not island._game_bar_over_paused_game
+        assert island.isVisible()
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+    print("[PASS] Toasts 2-fases, MascotWidget, Juego sin bordes y Updater GitHub")
+
+
 def main() -> int:
+    os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
     logging.basicConfig(
         filename=str(LOG_FILE),
@@ -1079,10 +1466,14 @@ def main() -> int:
         test_storage_concurrency(tmp_dir)
         test_media_norm_converter_and_services(tmp_dir)
         test_album_aura_and_lyrics()
-        test_outlook_and_clipboard_pomo(tmp_dir)
+        test_clipboard_and_pomo(tmp_dir)
         test_shelf_ocr_gemini_telemetry(tmp_dir)
         gc.collect()
         test_ui_v3_features_and_snapshots(tmp_dir)
+        gc.collect()
+        test_gaming_integration_and_fluidity(tmp_dir)
+        gc.collect()
+        test_v32_toasts_mascot_borderless_updater(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

@@ -61,9 +61,91 @@ KNOWN_HEAVY_GAMES: set[str] = {
     "rainbowsix.exe",
     "doom.exe",
     "doometernalx64vk.exe",
+    "ryujinx.exe",
+    "yuzu.exe",
+    "suyu.exe",
+    "dolphin.exe",
+    "rpcs3.exe",
+    "pcsx2-qt.exe",
+    "cemu.exe",
+    "retroarch.exe",
+    "ppssppwindows64.exe",
+    "playnite.fullscreenapp.exe",
+    "warframe.x64.exe",
+    "pathofexile.exe",
+    "diablo iv.exe",
 }
 
+_NON_GAME_FULLSCREEN_EXES: set[str] = {
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "lockapp.exe",
+    "applicationframehost.exe",
+    "mstsc.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "vlc.exe",
+    "mpv.exe",
+    "potplayermini64.exe",
+    "code.exe",
+    "devenv.exe",
+    "windowsterminal.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "discord.exe",
+    "spotify.exe",
+    "obs64.exe",
+    "ailand.exe",
+    "python.exe",
+    "pythonw.exe",
+}
+
+_GAME_PATH_MARKERS: tuple[str, ...] = (
+    "steamapps",
+    "epic games",
+    "riot games",
+    "xboxgames",
+    "gog galaxy",
+    "ubisoft",
+    "ea games",
+    "battle.net",
+    "program files\\games",
+    "program files (x86)\\games",
+    "playnite",
+    "ryujinx",
+    "yuzu",
+    "suyu",
+    "dolphin",
+    "rpcs3",
+    "pcsx2",
+    "cemu",
+    "retroarch",
+    "ppsspp",
+)
+
+_GAME_WINDOW_CLASSES: tuple[str, ...] = (
+    "unrealwindow",
+    "unitywndclass",
+    "sdl_app",
+    "glfw",
+    "cryengine",
+    "grcwindow",
+    "rage",
+    "rgsc",
+)
+
 _SHELL_IGNORE_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+_GWL_STYLE = -16
+_WS_CAPTION = 0x00C00000
+_EVENT_SYSTEM_FOREGROUND = 0x0003
+_WINEVENT_OUTOFCONTEXT = 0x0000
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -122,7 +204,7 @@ def set_startup_enabled(enabled: bool) -> bool:
 
 def is_heavy_game_exe(exe_name: str, custom_exes: Optional[set[str]] = None) -> bool:
     low = (exe_name or "").strip().lower()
-    if not low:
+    if not low or low in _NON_GAME_FULLSCREEN_EXES:
         return False
     if low in KNOWN_HEAVY_GAMES:
         return True
@@ -133,8 +215,36 @@ def is_heavy_game_exe(exe_name: str, custom_exes: Optional[set[str]] = None) -> 
     return False
 
 
-def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, bool, bool]:
-    """Devuelve (exe_name_lower, is_fullscreen_window, is_d3d_exclusive)."""
+def is_borderless_game(
+    exe_name: str,
+    exe_path: str,
+    cls_name: str,
+    is_fs: bool,
+    has_caption: bool,
+    d3d_fs: bool,
+    custom_exes: Optional[set[str]] = None,
+) -> bool:
+    """Determina si la ventana en primer plano es un juego exclusivo o pantalla sin bordes."""
+    low_exe = (exe_name or "").strip().lower()
+    if low_exe in _NON_GAME_FULLSCREEN_EXES:
+        return False
+    if is_heavy_game_exe(low_exe, custom_exes):
+        return True
+    if d3d_fs:
+        return True
+    if not is_fs or has_caption:
+        return False
+    low_path = (exe_path or "").strip().lower()
+    low_cls = (cls_name or "").strip().lower()
+    if any(marker in low_path for marker in _GAME_PATH_MARKERS):
+        return True
+    if any(marker in low_cls for marker in _GAME_WINDOW_CLASSES):
+        return True
+    return False
+
+
+def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool]:
+    """Devuelve (exe_name_lower, exe_path_lower, cls_lower, is_fullscreen, has_caption, d3d_exclusive)."""
     u32 = ctypes.windll.user32
     d3d_fs = False
     try:
@@ -147,14 +257,16 @@ def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, bool, bool]:
 
     hwnd = int(u32.GetForegroundWindow() or 0)
     if not hwnd or hwnd == own_hwnd:
-        return "", False, d3d_fs
+        return "", "", "", False, True, d3d_fs
 
     cls_buf = ctypes.create_unicode_buffer(128)
     u32.GetClassNameW(hwnd, cls_buf, 128)
-    if cls_buf.value in _SHELL_IGNORE_CLASSES:
-        return "", False, d3d_fs
+    cls_val = cls_buf.value or ""
+    if cls_val in _SHELL_IGNORE_CLASSES:
+        return "", "", "", False, True, d3d_fs
 
     exe_name = ""
+    exe_path = ""
     pid = wintypes.DWORD(0)
     u32.GetWindowThreadProcessId(hwnd, byref(pid))
     if pid.value:
@@ -164,9 +276,17 @@ def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, bool, bool]:
                 sz = wintypes.DWORD(512)
                 buf = ctypes.create_unicode_buffer(512)
                 if ctypes.windll.kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, byref(sz)):
+                    exe_path = buf.value.lower()
                     exe_name = Path(buf.value).name.lower()
             finally:
                 ctypes.windll.kernel32.CloseHandle(h_proc)
+
+    has_caption = True
+    try:
+        style = int(u32.GetWindowLongW(hwnd, _GWL_STYLE))
+        has_caption = bool(style & _WS_CAPTION)
+    except Exception:
+        pass
 
     is_fs = False
     try:
@@ -183,20 +303,20 @@ def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, bool, bool]:
                         ww = w_rect.right - w_rect.left
                         wh = w_rect.bottom - w_rect.top
                         if (
-                            w_rect.left <= mi.rcMonitor.left + 2
-                            and w_rect.top <= mi.rcMonitor.top + 2
-                            and ww >= mw - 4
-                            and wh >= mh - 4
+                            w_rect.left <= mi.rcMonitor.left + 4
+                            and w_rect.top <= mi.rcMonitor.top + 4
+                            and ww >= mw - 6
+                            and wh >= mh - 6
                         ):
                             is_fs = True
     except Exception:
         pass
 
-    return exe_name, is_fs, d3d_fs
+    return exe_name, exe_path, cls_val.lower(), is_fs, has_caption, d3d_fs
 
 
 class SystemMonitorService(QObject):
-    """Detecta aplicaciones en pantalla completa y juegos pesados con impacto ~0."""
+    """Detecta aplicaciones en pantalla completa, juegos D3D y juegos sin bordes con impacto ~0."""
 
     fullscreen_changed = Signal(bool)
     heavy_game_changed = Signal(bool, str)
@@ -209,10 +329,55 @@ class SystemMonitorService(QObject):
         self._custom_games: set[str] = set()
         self._is_fullscreen: bool = False
         self._active_game: str = ""
+        self._win_event_hook: int = 0
+        self._win_event_cb = None
 
         self._timer = QTimer(self)
-        self._timer.setInterval(2500)
+        self._timer.setInterval(1000)
         self._timer.timeout.connect(self._poll)
+
+    def _install_foreground_hook(self) -> None:
+        if self._win_event_hook:
+            return
+        try:
+            cb_type = ctypes.WINFUNCTYPE(
+                None,
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.HWND,
+                wintypes.LONG,
+                wintypes.LONG,
+                wintypes.DWORD,
+                wintypes.DWORD,
+            )
+
+            def _on_fg(_hook, _ev, _hwnd, _id_obj, _id_child, _tid, _ms) -> None:
+                QTimer.singleShot(0, self._poll)
+
+            self._win_event_cb = cb_type(_on_fg)
+            hook = ctypes.windll.user32.SetWinEventHook(
+                _EVENT_SYSTEM_FOREGROUND,
+                _EVENT_SYSTEM_FOREGROUND,
+                0,
+                self._win_event_cb,
+                0,
+                0,
+                _WINEVENT_OUTOFCONTEXT,
+            )
+            self._win_event_hook = int(hook or 0)
+        except Exception as exc:
+            log.debug("SetWinEventHook no disponible: %s", exc)
+            self._win_event_hook = 0
+            self._win_event_cb = None
+
+    def _uninstall_foreground_hook(self) -> None:
+        if self._win_event_hook:
+            try:
+                ctypes.windll.user32.UnhookWinEvent(wintypes.HANDLE(self._win_event_hook))
+            except Exception:
+                pass
+            self._win_event_hook = 0
+            self._win_event_cb = None
 
     def configure(
         self,
@@ -227,10 +392,12 @@ class SystemMonitorService(QObject):
         if custom_games is not None:
             self._custom_games = {g.strip().lower() for g in custom_games if g.strip()}
         if self._watch_fullscreen or self._watch_games:
+            self._install_foreground_hook()
             if not self._timer.isActive():
                 self._timer.start()
         else:
             self._timer.stop()
+            self._uninstall_foreground_hook()
             if self._is_fullscreen:
                 self._is_fullscreen = False
                 self.fullscreen_changed.emit(False)
@@ -240,13 +407,22 @@ class SystemMonitorService(QObject):
 
     def stop(self) -> None:
         self._timer.stop()
+        self._uninstall_foreground_hook()
 
     def _poll(self) -> None:
-        exe, is_fs, d3d_fs = _foreground_exe_and_fullscreen(self._own_hwnd)
+        exe, exe_path, cls_low, is_fs, has_caption, d3d_fs = _foreground_exe_and_fullscreen(self._own_hwnd)
 
         if self._watch_games:
-            is_game = bool(d3d_fs or (exe and is_heavy_game_exe(exe, self._custom_games)))
-            new_game = (exe or "Juego D3D") if is_game else ""
+            is_game = is_borderless_game(
+                exe_name=exe,
+                exe_path=exe_path,
+                cls_name=cls_low,
+                is_fs=is_fs,
+                has_caption=has_caption,
+                d3d_fs=d3d_fs,
+                custom_exes=self._custom_games,
+            )
+            new_game = (exe or "Juego Fullscreen") if is_game else ""
             if bool(new_game) != bool(self._active_game):
                 self._active_game = new_game
                 self.heavy_game_changed.emit(bool(new_game), new_game)
@@ -257,6 +433,6 @@ class SystemMonitorService(QObject):
             if is_fs != self._is_fullscreen:
                 self._is_fullscreen = is_fs
                 self.fullscreen_changed.emit(is_fs)
-        elif self._is_fullscreen and not is_fs:
+        elif self._is_fullscreen and (is_game or not is_fs):
             self._is_fullscreen = False
             self.fullscreen_changed.emit(False)

@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import colorsys
-import io
 import math
 from dataclasses import dataclass
 from typing import Optional
 
-from PIL import Image, ImageEnhance, ImageFilter
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
@@ -32,29 +30,112 @@ class AlbumAuraState:
     wash_pixmap: Optional[QPixmap] = None
 
 
-def _qimage_to_pil(image: QImage) -> Optional[Image.Image]:
+def _extract_dominant_rgb(image: QImage) -> list[tuple[int, int, int]]:
+    """Extrae colores dominantes mediante cuantización rápida en cubetas de 4 bits sobre QImage."""
+    if image.isNull():
+        return []
+    small = image.scaled(
+        32,
+        32,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.FastTransformation,
+    ).convertToFormat(QImage.Format.Format_RGB888)
+    if small.isNull():
+        return []
+
+    w, h = small.width(), small.height()
+    bpl = small.bytesPerLine()
+    buf = bytes(small.constBits())
+
+    buckets: dict[tuple[int, int, int], list[int]] = {}
+    for y in range(h):
+        row_off = y * bpl
+        for x in range(w):
+            off = row_off + x * 3
+            r = buf[off]
+            g = buf[off + 1]
+            b = buf[off + 2]
+            s = r + g + b
+            if 55 < s < 710:
+                key = (r >> 4, g >> 4, b >> 4)
+                acc = buckets.get(key)
+                if acc is None:
+                    buckets[key] = [1, r, g, b]
+                else:
+                    acc[0] += 1
+                    acc[1] += r
+                    acc[2] += g
+                    acc[3] += b
+
+    if not buckets:
+        return []
+
+    ordered = sorted(buckets.values(), key=lambda v: v[0], reverse=True)
+    c1 = (ordered[0][1] // ordered[0][0], ordered[0][2] // ordered[0][0], ordered[0][3] // ordered[0][0])
+    result = [c1]
+
+    for acc in ordered[1:]:
+        cand = (acc[1] // acc[0], acc[2] // acc[0], acc[3] // acc[0])
+        dist_sq = (cand[0] - c1[0]) ** 2 + (cand[1] - c1[1]) ** 2 + (cand[2] - c1[2]) ** 2
+        if dist_sq > 2400:
+            result.append(cand)
+            break
+
+    if len(result) < 2 and len(ordered) > 1:
+        acc = ordered[1]
+        result.append((acc[1] // acc[0], acc[2] // acc[0], acc[3] // acc[0]))
+
+    return result
+
+
+def _make_vivid_blur_pixmap(
+    image: QImage,
+    tiny_w: int,
+    tiny_h: int,
+    out_w: int,
+    out_h: int,
+    sat: float,
+    bright: float,
+) -> Optional[QPixmap]:
+    """Genera textura difuminada suave y vívida usando escalado piramidal nativo de Qt."""
     if image.isNull():
         return None
-    qimg = image.convertToFormat(QImage.Format.Format_RGBA8888)
-    if qimg.isNull():
+    tiny = image.scaled(
+        tiny_w,
+        tiny_h,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    ).convertToFormat(QImage.Format.Format_RGBA8888)
+    if tiny.isNull():
         return None
-    raw = bytes(qimg.constBits())
-    return Image.frombytes(
-        "RGBA",
-        (qimg.width(), qimg.height()),
-        raw,
-        "raw",
-        "RGBA",
-        qimg.bytesPerLine(),
-        1,
+
+    w, h = tiny.width(), tiny.height()
+    bpl = tiny.bytesPerLine()
+    raw = bytearray(bytes(tiny.constBits()))
+
+    for y in range(h):
+        row_off = y * bpl
+        for x in range(w):
+            off = row_off + x * 4
+            r = raw[off]
+            g = raw[off + 1]
+            b = raw[off + 2]
+            gray = 0.299 * r + 0.587 * g + 0.114 * b
+            nr = int((gray + (r - gray) * sat) * bright)
+            ng = int((gray + (g - gray) * sat) * bright)
+            nb = int((gray + (b - gray) * sat) * bright)
+            raw[off] = 0 if nr < 0 else (255 if nr > 255 else nr)
+            raw[off + 1] = 0 if ng < 0 else (255 if ng > 255 else ng)
+            raw[off + 2] = 0 if nb < 0 else (255 if nb > 255 else nb)
+
+    enhanced = QImage(bytes(raw), w, h, bpl, QImage.Format.Format_RGBA8888).copy()
+    smooth = enhanced.scaled(
+        out_w,
+        out_h,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
     )
-
-
-def _pil_to_qpixmap(img: Image.Image) -> QPixmap:
-    rgba = img.convert("RGBA")
-    data = rgba.tobytes("raw", "RGBA")
-    qimg = QImage(data, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888)
-    return QPixmap.fromImage(qimg.copy())
+    return QPixmap.fromImage(smooth)
 
 
 def _boost_color(r: int, g: int, b: int, min_sat: float = 0.45, min_val: float = 0.58) -> QColor:
@@ -75,30 +156,7 @@ def extract_album_palette_and_wash(image: Optional[QImage]) -> AlbumAuraState:
             wash_pixmap=None,
         )
 
-    pil = _qimage_to_pil(image)
-    if pil is None:
-        return AlbumAuraState(
-            primary=QColor(110, 74, 210),
-            secondary=QColor(46, 155, 224),
-            accent_hex="#C084FC",
-            wash_pixmap=None,
-        )
-
-    # Cuantización rápida de paleta en miniatura 48x48
-    tiny = pil.convert("RGB").resize((48, 48), Image.Resampling.BILINEAR)
-    quant = tiny.quantize(colors=6, method=Image.Quantize.MEDIANCUT)
-    palette = quant.getpalette() or []
-    counts = sorted(quant.getcolors() or [], reverse=True)
-
-    extracted: list[tuple[int, int, int]] = []
-    for _cnt, idx in counts:
-        base = idx * 3
-        if base + 2 < len(palette):
-            r, g, b = palette[base], palette[base + 1], palette[base + 2]
-            # Evitar negros casi puros o blancos puros como color dominante principal
-            if (r + g + b) > 55 and (r + g + b) < 710:
-                extracted.append((r, g, b))
-
+    extracted = _extract_dominant_rgb(image)
     if not extracted:
         extracted = [(124, 92, 255), (56, 189, 248)]
 
@@ -112,11 +170,7 @@ def extract_album_palette_and_wash(image: Optional[QImage]) -> AlbumAuraState:
     accent_col = QColor(int(ar * 255), int(ag * 255), int(ab * 255))
 
     # Textura difuminada artística del álbum (wash)
-    wash_base = pil.resize((120, 72), Image.Resampling.BILINEAR)
-    wash_blur = wash_base.filter(ImageFilter.GaussianBlur(radius=16))
-    wash_vivid = ImageEnhance.Color(wash_blur).enhance(1.38)
-    wash_dark = ImageEnhance.Brightness(wash_vivid).enhance(0.68)
-    wash_px = _pil_to_qpixmap(wash_dark)
+    wash_px = _make_vivid_blur_pixmap(image, 18, 12, 120, 72, sat=1.38, bright=0.68)
 
     return AlbumAuraState(
         primary=c1,
@@ -130,14 +184,7 @@ def make_blurred_backdrop(image: Optional[QImage]) -> Optional[QPixmap]:
     """Genera un fondo pequeño difuminado (72x72) de la carátula para el reproductor estilo Big Picture."""
     if image is None or image.isNull():
         return None
-    pil = _qimage_to_pil(image)
-    if pil is None:
-        return None
-    base = pil.convert("RGBA").resize((72, 72), Image.Resampling.BILINEAR)
-    blurred = base.filter(ImageFilter.GaussianBlur(radius=7))
-    vivid = ImageEnhance.Color(blurred).enhance(1.25)
-    dark = ImageEnhance.Brightness(vivid).enhance(0.62)
-    return _pil_to_qpixmap(dark)
+    return _make_vivid_blur_pixmap(image, 16, 16, 72, 72, sat=1.25, bright=0.62)
 
 
 def lerp_color(a: QColor, b: QColor, t: float) -> QColor:
@@ -224,6 +271,8 @@ class LiquidGlassRenderer:
         oled_mix: float = 0.0,
         drop_burst: float = 0.0,
         clip_pulse: float = 0.0,
+        gaming_oled: bool = False,
+        click_pulse: float = 0.0,
     ) -> None:
         """Dibuja el cuerpo redondeado de la isla con caché en estado estable y efectos activos."""
         painter.save()
@@ -236,6 +285,7 @@ class LiquidGlassRenderer:
             self._hover_glow <= 0.01
             and drop_burst <= 0.005
             and clip_pulse <= 0.005
+            and click_pulse <= 0.005
             and rect.width() >= 20
             and rect.height() >= 10
             and rect.width() <= 640
@@ -256,6 +306,7 @@ class LiquidGlassRenderer:
                 round(glass_opacity, 2),
                 round(aura_strength, 2),
                 round(oled_mix, 2),
+                bool(gaming_oled),
                 round(dpr, 2),
             )
             cached = self._shell_cache.get(key)
@@ -280,6 +331,7 @@ class LiquidGlassRenderer:
                     glass_opacity=glass_opacity,
                     aura_strength=aura_strength,
                     oled_mix=oled_mix,
+                    gaming_oled=gaming_oled,
                 )
                 cp.end()
                 if len(self._shell_cache) >= 3:
@@ -298,6 +350,7 @@ class LiquidGlassRenderer:
                     glass_opacity=glass_opacity,
                     aura_strength=aura_strength,
                     oled_mix=oled_mix,
+                    gaming_oled=gaming_oled,
                 )
             painter.restore()
             return
@@ -311,6 +364,7 @@ class LiquidGlassRenderer:
             glass_opacity=glass_opacity,
             aura_strength=aura_strength,
             oled_mix=oled_mix,
+            gaming_oled=gaming_oled,
         )
 
         # Overlay dinámico de hover sobre cuerpo completo
@@ -351,6 +405,17 @@ class LiquidGlassRenderer:
             painter.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), alpha), 1.6))
             painter.drawRoundedRect(c_rect, radius + spread * 0.4, radius + spread * 0.4)
 
+        # Micro-pulso táctil al hacer clic en carátula/reproductor
+        clk_val = max(0.0, min(1.0, float(click_pulse)))
+        if clk_val > 0.005:
+            acc = QColor(theme.accent)
+            spread = (1.0 - clk_val) * 3.0
+            c_rect = rect.adjusted(-spread, -spread * 0.35, spread, spread * 0.35)
+            painter.setClipping(False)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), int(170 * clk_val)), 1.6))
+            painter.drawRoundedRect(c_rect, radius + spread * 0.35, radius + spread * 0.35)
+
         painter.restore()
 
     def _paint_base_shell(
@@ -363,11 +428,26 @@ class LiquidGlassRenderer:
         glass_opacity: float = 0.62,
         aura_strength: float = 1.0,
         oled_mix: float = 0.0,
+        gaming_oled: bool = False,
     ) -> None:
         """Dibuja la capa base del cuerpo de la isla (sombra, cristal/sólido, OLED y borde)."""
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(rect, radius, radius)
+
+        if gaming_oled:
+            painter.fillPath(clip_path, QColor(5, 4, 4, 244))
+            edge = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            edge.setColorAt(0.0, QColor(194, 89, 26, 95))
+            edge.setColorAt(1.0, QColor(153, 27, 27, 75))
+            painter.setPen(QPen(edge, 1.05))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+            painter.restore()
+            return
 
         # Sombra externa ligera
         shadow_alpha = 22 if (theme.is_dark or oled_mix > 0.25) else 14
@@ -377,9 +457,6 @@ class LiquidGlassRenderer:
             s_path = QPainterPath()
             s_path.addRoundedRect(s_rect, radius + grow * 0.5, radius + grow * 0.5)
             painter.fillPath(s_path, QColor(0, 0, 0, max(3, shadow_alpha - i * 4)))
-
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(rect, radius, radius)
 
         if oled_mix < 0.999:
             if theme.is_translucent:

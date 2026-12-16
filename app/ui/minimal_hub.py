@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -30,11 +30,11 @@ from PySide6.QtWidgets import (
 from app.config import ANIM_DROP_BURST_MS
 from app.icons import draw_file_type_pixmap, draw_icon_pixmap, get_icon, wmo_to_icon_name
 from app.services.media_service import MediaSnapshot
-from app.services.outlook_service import OutlookCalendarService, extract_meeting_url
 from app.services.pomodoro_service import PomodoroService
 from app.services.shelf_ocr_service import ShelfItem, ShelfOcrService
 from app.storage import StorageManager
-from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet
+from app.themes import THEMES, ThemeSpec, accent_foreground_color, build_stylesheet
+from app.ui.mascot import MascotWidget
 from app.ui.motion import SlidingNavCapsule, fade_widget, spring_drop_pop
 from app.ui.shelf_tab import _DraggableShelfCard, _fmt_size
 from app.ui.thumbs import load_thumb
@@ -234,7 +234,6 @@ class _DesktopShelfTile(_DraggableShelfCard):
         on_drag_state: Optional[Callable[[bool], None]],
         on_open_file: Callable[[str], None],
         on_remove: Callable[[str], None],
-        on_ocr_file: Optional[Callable[[str, str], None]],
         on_open_full: Callable[[], None],
         on_clear_all: Callable[[], None],
         icon_color: str,
@@ -245,7 +244,6 @@ class _DesktopShelfTile(_DraggableShelfCard):
         self.setFixedSize(82, 84)
         self._on_open_file = on_open_file
         self._on_remove = on_remove
-        self._on_ocr_file = on_ocr_file
         self._on_open_full = on_open_full
         self._on_clear_all = on_clear_all
 
@@ -307,11 +305,6 @@ class _DesktopShelfTile(_DraggableShelfCard):
     def contextMenuEvent(self, event) -> None:
         menu = QMenu(self)
         menu.addAction("Abrir archivo", lambda: self._on_open_file(self._item_path))
-        if self._item.kind == "image" and self._on_ocr_file is not None:
-            menu.addAction(
-                "Extraer texto (OCR)",
-                lambda: self._on_ocr_file(self._item_path, self._item.name),
-            )
         menu.addAction("Quitar del Estante", lambda: self._on_remove(self._item.id))
         menu.addSeparator()
         menu.addAction("Abrir Estante completo", self._on_open_full)
@@ -335,45 +328,44 @@ class _ShelfPageContainer(QWidget):
 class MinimalHubWidget(QWidget):
     """Hub ultra-compacto (428x162) con tipografía legible, Estante inteligente y vista Inicio adaptativa."""
 
-    SUBTABS = ("home", "music", "todos", "calendar", "shelf")
+    SUBTABS = ("home", "music", "todos", "shelf")
 
     def __init__(
         self,
         storage: StorageManager,
-        outlook: OutlookCalendarService,
         pomodoro: PomodoroService,
         on_play_pause: Callable[[], None],
         on_prev: Callable[[], None],
         on_next: Callable[[], None],
         on_seek: Callable[[int], None],
         on_open_quick_gemini: Callable[[], None],
-        on_open_ocr: Callable[[], None],
-        on_open_settings: Callable[[], None],
-        on_open_full_tab: Callable[[str], None],
-        on_toggle_ui_mode: Callable[[], None],
-        on_enter_orb: Callable[[], None],
-        on_changed_agenda: Callable[[], None],
+        on_snip_region: Optional[Callable[[], None]] = None,
+        on_open_settings: Optional[Callable[[], None]] = None,
+        on_open_full_tab: Optional[Callable[[str], None]] = None,
+        on_toggle_ui_mode: Optional[Callable[[], None]] = None,
+        on_enter_orb: Optional[Callable[[], None]] = None,
+        on_changed_todos: Optional[Callable[[], None]] = None,
         shelf_ocr: Optional[ShelfOcrService] = None,
         on_drag_state: Optional[Callable[[bool], None]] = None,
-        on_ocr_file: Optional[Callable[[str, str], None]] = None,
         on_copy_recent_clip: Optional[Callable[[], None]] = None,
         on_dismiss_recent_clip: Optional[Callable[[], None]] = None,
         on_clip_to_shelf: Optional[Callable[[], None]] = None,
+        on_focus_media_app: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.storage = storage
-        self.outlook = outlook
         self.pomo = pomodoro
         self.shelf = shelf_ocr
         self._on_seek = on_seek
-        self._on_open_full_tab = on_open_full_tab
-        self._on_changed_agenda = on_changed_agenda
+        self._on_snip_region = on_snip_region
+        self._on_open_full_tab = on_open_full_tab or (lambda _t: None)
+        self._on_changed_todos = on_changed_todos or (lambda: None)
         self._on_drag_state = on_drag_state
-        self._on_ocr_file = on_ocr_file
         self._on_copy_recent_clip = on_copy_recent_clip
         self._on_dismiss_recent_clip = on_dismiss_recent_clip
         self._on_clip_to_shelf = on_clip_to_shelf
+        self._on_focus_media_app = on_focus_media_app
         self._theme: Optional[ThemeSpec] = None
         self._current_subtab = "home"
         self._duration_ms = 0
@@ -383,6 +375,10 @@ class MinimalHubWidget(QWidget):
         self._drag_active = False
         self._recent_clip: Optional[dict] = None
         self._tab_fade_anim: Optional[QVariantAnimation] = None
+        self._gemini_enabled = True
+        self._pomodoro_enabled = True
+        self._shelf_enabled = True
+        self._weather_enabled = True
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 6, 10, 8)
@@ -403,7 +399,6 @@ class MinimalHubWidget(QWidget):
             ("home", "Inicio"),
             ("music", "Música"),
             ("todos", "Tareas"),
-            ("calendar", "Agenda"),
             ("shelf", "Estante"),
         ):
             b = QPushButton(lbl)
@@ -448,15 +443,14 @@ class MinimalHubWidget(QWidget):
         self.stack = QStackedWidget()
         self._sub_indices: dict[str, int] = {}
 
-        self._build_home_page(on_play_pause, on_prev, on_next, on_open_quick_gemini, on_open_ocr)
+        self._build_home_page(on_play_pause, on_prev, on_next, on_open_quick_gemini)
         self._build_music_page(on_play_pause, on_prev, on_next)
         self._build_todos_page()
-        self._build_calendar_page()
         self._build_shelf_page()
 
         root.addWidget(self.stack, 1)
 
-    def _build_home_page(self, on_play, on_prev, on_next, on_gem, on_ocr) -> None:
+    def _build_home_page(self, on_play, on_prev, on_next, on_gem) -> None:
         self.home_stack = QStackedWidget()
 
         # Vista 0: Con música activa
@@ -474,6 +468,10 @@ class MinimalHubWidget(QWidget):
         self.h_cover = QLabel()
         self.h_cover.setFixedSize(44, 44)
         self.h_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if self._on_focus_media_app is not None:
+            self.h_cover.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.h_cover.setToolTip("Clic para enfocar app de música")
+            self.h_cover.installEventFilter(self)
         ml.addWidget(self.h_cover)
 
         ctrl = QHBoxLayout()
@@ -501,9 +499,14 @@ class MinimalHubWidget(QWidget):
         self.h_title = QLabel("Sin reproducción")
         self.h_title.setObjectName("TitleMd")
         self.h_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.h_title.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.h_title.setToolTip("Abrir pestaña de música")
+        self.h_title.installEventFilter(self)
         self.h_artist = QLabel("Spotify / Navegador")
         self.h_artist.setObjectName("Muted")
         self.h_artist.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.h_artist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.h_artist.installEventFilter(self)
         info.addWidget(self.h_title)
         info.addWidget(self.h_artist)
         info.addLayout(ctrl)
@@ -531,10 +534,10 @@ class MinimalHubWidget(QWidget):
         top.addStretch()
         top.addWidget(self.btn_h_notifs)
         rl.addLayout(top)
-        self.btn_h_event = QPushButton("Sin citas")
+        self.btn_h_event = QPushButton("0 tareas")
         self.btn_h_event.setObjectName("ChipBtn")
         self.btn_h_event.setFixedHeight(24)
-        self.btn_h_event.clicked.connect(lambda: self.switch_subtab("calendar"))
+        self.btn_h_event.clicked.connect(lambda: self.switch_subtab("todos"))
         rl.addWidget(self.btn_h_event)
 
         # Chip compacto de portapapeles reciente en vista con música (5 min)
@@ -582,13 +585,16 @@ class MinimalHubWidget(QWidget):
         top_i.addWidget(self.i_w_temp)
         cl.addLayout(top_i)
 
-        self.i_event_lbl = QLabel("Sin reuniones próximas")
-        self.i_event_lbl.setObjectName("Subtitle")
-        cl.addWidget(self.i_event_lbl)
-
         self.i_tasks_lbl = QLabel("0 tareas pendientes")
-        self.i_tasks_lbl.setObjectName("Muted")
-        cl.addWidget(self.i_tasks_lbl)
+        self.i_tasks_lbl.setObjectName("Subtitle")
+
+        idle_mid = QHBoxLayout()
+        idle_mid.setContentsMargins(0, 0, 0, 0)
+        idle_mid.setSpacing(6)
+        self.mascot = MascotWidget(next(iter(THEMES.values())), size=48, parent=c_card)
+        idle_mid.addWidget(self.mascot)
+        idle_mid.addWidget(self.i_tasks_lbl, 1)
+        cl.addLayout(idle_mid)
 
         # Banner efímero de Portapapeles Reciente en Inicio minimalista (5 min)
         self.i_clip_bar = QFrame()
@@ -619,27 +625,30 @@ class MinimalHubWidget(QWidget):
         cl.addWidget(self.i_clip_bar)
         hi.addWidget(c_card, 3)
 
-        a_card = QFrame()
-        a_card.setObjectName("Card")
-        al = QVBoxLayout(a_card)
+        self.a_card = QFrame()
+        self.a_card.setObjectName("Card")
+        al = QVBoxLayout(self.a_card)
         al.setContentsMargins(10, 8, 10, 8)
         al.setSpacing(6)
-        b_gem = QPushButton("Gemini")
-        b_gem.setObjectName("AccentBtn")
-        b_gem.clicked.connect(on_gem)
+        self.b_gem = QPushButton("Gemini")
+        self.b_gem.setObjectName("AccentBtn")
+        self.b_gem.clicked.connect(on_gem)
         row_b = QHBoxLayout()
         row_b.setSpacing(6)
         self.btn_i_pomo = QPushButton("25:00")
         self.btn_i_pomo.setObjectName("ChipBtn")
         self.btn_i_pomo.clicked.connect(self.pomo.toggle_start_pause)
-        b_ocr = QPushButton("OCR")
-        b_ocr.setObjectName("ChipBtn")
-        b_ocr.clicked.connect(on_ocr)
+        self.b_snip_idle = QPushButton("Captura")
+        self.b_snip_idle.setObjectName("ChipBtn")
+        if self._on_snip_region is not None:
+            self.b_snip_idle.clicked.connect(self._on_snip_region)
+        else:
+            self.b_snip_idle.clicked.connect(lambda: self._on_open_full_tab("clipboard"))
         row_b.addWidget(self.btn_i_pomo, 1)
-        row_b.addWidget(b_ocr)
-        al.addWidget(b_gem)
+        row_b.addWidget(self.b_snip_idle, 1)
+        al.addWidget(self.b_gem)
         al.addLayout(row_b)
-        hi.addWidget(a_card, 2)
+        hi.addWidget(self.a_card, 2)
         self.home_stack.addWidget(w_idle)
         self.home_stack.setCurrentIndex(1)
 
@@ -656,6 +665,10 @@ class MinimalHubWidget(QWidget):
         self.m_cover = QLabel()
         self.m_cover.setFixedSize(78, 78)
         self.m_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if self._on_focus_media_app is not None:
+            self.m_cover.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.m_cover.setToolTip("Clic para enfocar app de música")
+            self.m_cover.installEventFilter(self)
         hl.addWidget(self.m_cover)
 
         col = QVBoxLayout()
@@ -733,24 +746,6 @@ class MinimalHubWidget(QWidget):
         vl.addWidget(sc, 1)
         self._sub_indices["todos"] = self.stack.addWidget(w)
 
-    def _build_calendar_page(self) -> None:
-        w = QWidget()
-        vl = QVBoxLayout(w)
-        vl.setContentsMargins(0, 0, 0, 0)
-        vl.setSpacing(4)
-
-        sc = QScrollArea()
-        sc.setWidgetResizable(True)
-        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.c_cont = QWidget()
-        self.c_lay = QVBoxLayout(self.c_cont)
-        self.c_lay.setContentsMargins(0, 0, 4, 0)
-        self.c_lay.setSpacing(4)
-        self.c_lay.addStretch()
-        sc.setWidget(self.c_cont)
-        vl.addWidget(sc, 1)
-        self._sub_indices["calendar"] = self.stack.addWidget(w)
-
     def _build_shelf_page(self) -> None:
         """Vista minimalista estilo accesos directos de escritorio con overlay de spotlight y onda al soltar."""
         self.drop_overlay = _MinimalDropOverlay()
@@ -801,9 +796,29 @@ class MinimalHubWidget(QWidget):
 
     def visible_subtabs(self) -> tuple[str, ...]:
         has_items = bool(self.shelf is not None and self.shelf.items)
-        if has_items or self._drag_active or self._current_subtab == "shelf":
+        if self._shelf_enabled and (has_items or self._drag_active or self._current_subtab == "shelf"):
             return self.SUBTABS
-        return ("home", "music", "todos", "calendar")
+        return ("home", "music", "todos")
+
+    def set_modules_state(self, gemini: bool, pomodoro: bool, shelf: bool, weather: bool) -> None:
+        self._gemini_enabled = bool(gemini)
+        self._pomodoro_enabled = bool(pomodoro)
+        self._shelf_enabled = bool(shelf)
+        self._weather_enabled = bool(weather)
+
+        self.h_w_icon.setVisible(self._weather_enabled)
+        self.h_w_temp.setVisible(self._weather_enabled)
+        self.i_w_icon.setVisible(self._weather_enabled)
+        self.i_w_temp.setVisible(self._weather_enabled)
+
+        self.btn_i_pomo.setVisible(self._pomodoro_enabled)
+        self.b_gem.setVisible(self._gemini_enabled)
+        self.btn_gem.setVisible(self._gemini_enabled)
+        self.btn_i_clip_shelf.setVisible(self._shelf_enabled)
+
+        if not self._shelf_enabled and self._current_subtab == "shelf":
+            self.switch_subtab("home", animate=False)
+        self._update_shelf_nav_visibility()
 
     def set_drag_pos(self, pos: QPointF) -> None:
         self.drop_overlay.set_drag_pos(pos)
@@ -824,7 +839,9 @@ class MinimalHubWidget(QWidget):
 
     def _update_shelf_nav_visibility(self) -> None:
         count = len(self.shelf.items) if self.shelf is not None else 0
-        show = count > 0 or self._drag_active or self._current_subtab == "shelf"
+        show = bool(
+            self._shelf_enabled and (count > 0 or self._drag_active or self._current_subtab == "shelf")
+        )
         btn = self._nav_btns.get("shelf")
         if btn is not None:
             btn.setText(f"Estante · {count}" if count > 0 else "Estante")
@@ -861,7 +878,6 @@ class MinimalHubWidget(QWidget):
                 on_drag_state=self._on_drag_state,
                 on_open_file=self._open_shelf_file,
                 on_remove=self._remove_shelf_item,
-                on_ocr_file=self._on_ocr_file,
                 on_open_full=lambda: self._on_open_full_tab("shelf"),
                 on_clear_all=self._clear_shelf,
                 icon_color=icon_col,
@@ -928,8 +944,6 @@ class MinimalHubWidget(QWidget):
             btn.style().polish(btn)
         if tid == "todos":
             self.refresh_todos()
-        elif tid == "calendar":
-            self.refresh_calendar()
         elif tid == "shelf":
             self.refresh_shelf()
         self._update_shelf_nav_visibility()
@@ -943,6 +957,24 @@ class MinimalHubWidget(QWidget):
             w = self.stack.currentWidget()
             if w is not None:
                 self._tab_fade_anim = fade_widget(self, w, 0.25, 1.0, 125)
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            self._on_focus_media_app is not None
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+            and obj in (getattr(self, "h_cover", None), getattr(self, "m_cover", None))
+        ):
+            self._on_focus_media_app()
+            return True
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+            and obj in (getattr(self, "h_title", None), getattr(self, "h_artist", None))
+        ):
+            self.switch_subtab("music")
+            return True
+        return super().eventFilter(obj, event)
 
     def current_subtab(self) -> str:
         return self._current_subtab
@@ -1056,17 +1088,18 @@ class MinimalHubWidget(QWidget):
         self.m_play.setIcon(get_icon("play", 15, on_acc))
 
         self.nav_capsule.set_colors(theme.accent, is_dark=theme.is_dark, radius=10.0)
+        self.mascot.set_theme(theme)
         for b in self._nav_btns.values():
             b.style().unpolish(b)
             b.style().polish(b)
         self.refresh_todos()
-        self.refresh_calendar()
         self.refresh_shelf()
         QTimer.singleShot(0, self.nav_capsule.sync_to_active)
 
     def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], _lyric: str, theme: ThemeSpec) -> None:
         self._theme = theme
         has_media = snap.source != "none"
+        self.mascot.set_playing(bool(has_media and snap.is_playing), theme.accent)
         self.home_stack.setCurrentIndex(0 if has_media else 1)
         self.i_clock.setText(datetime.now().strftime("%H:%M"))
 
@@ -1125,20 +1158,12 @@ class MinimalHubWidget(QWidget):
         m, s = divmod(max(0, rem_sec), 60)
         self.btn_i_pomo.setText(f"{m:02d}:{s:02d}")
 
-    def update_next_event(self, next_ev: Optional[dict]) -> None:
+    def update_todos_summary(self) -> None:
         done, total = self.storage.todo_counts()
         pending = max(0, total - done)
-        self.i_tasks_lbl.setText(f"{pending} tarea{'s' if pending != 1 else ''} pendiente{'s' if pending != 1 else ''}")
-        if next_ev:
-            t = next_ev.get("start_iso", "")[11:16]
-            raw = next_ev.get("title", "Reunión")
-            short_h = raw if len(raw) <= 13 else (raw[:12].rstrip() + "…")
-            short_i = raw if len(raw) <= 20 else (raw[:19].rstrip() + "…")
-            self.btn_h_event.setText(f"{t} • {short_h}")
-            self.i_event_lbl.setText(f"{t} • {short_i}")
-        else:
-            self.btn_h_event.setText("Sin citas")
-            self.i_event_lbl.setText("Sin reuniones próximas")
+        lbl = f"{pending} tarea{'s' if pending != 1 else ''} pendiente{'s' if pending != 1 else ''}"
+        self.i_tasks_lbl.setText(lbl)
+        self.btn_h_event.setText(f"{pending} tareas" if pending else "Sin tareas")
 
     def _add_todo(self) -> None:
         txt = self.t_in.text().strip()
@@ -1147,7 +1172,7 @@ class MinimalHubWidget(QWidget):
         self.storage.add_todo(txt, "media")
         self.t_in.clear()
         self.refresh_todos()
-        self._on_changed_agenda()
+        self._on_changed_todos()
 
     def refresh_todos(self) -> None:
         while self.t_lay.count() > 1:
@@ -1172,52 +1197,12 @@ class MinimalHubWidget(QWidget):
             hl.setContentsMargins(8, 3, 8, 3)
             chk = QCheckBox(r["title"][:34])
             chk.setChecked(bool(r["completed"]))
-            chk.clicked.connect(lambda _=False, tid=r["id"]: (self.storage.toggle_todo(tid), self.refresh_todos(), self._on_changed_agenda()))
+            chk.clicked.connect(lambda _=False, tid=r["id"]: (self.storage.toggle_todo(tid), self.refresh_todos(), self._on_changed_todos()))
             b_del = QPushButton()
             b_del.setObjectName("GhostBtn")
             b_del.setFixedSize(22, 22)
             b_del.setIcon(get_icon("trash", 12, del_c))
-            b_del.clicked.connect(lambda _=False, tid=r["id"]: (self.storage.delete_todo(tid), self.refresh_todos(), self._on_changed_agenda()))
+            b_del.clicked.connect(lambda _=False, tid=r["id"]: (self.storage.delete_todo(tid), self.refresh_todos(), self._on_changed_todos()))
             hl.addWidget(chk, 1)
             hl.addWidget(b_del)
             self.t_lay.insertWidget(idx, row)
-
-    def refresh_calendar(self) -> None:
-        while self.c_lay.count() > 1:
-            it = self.c_lay.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-        events = self.outlook.get_upcoming_events(days=7)
-        if not events:
-            lbl = QLabel("Sin eventos próximos.")
-            lbl.setObjectName("Muted")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.c_lay.insertWidget(0, lbl)
-            return
-        on_acc = accent_foreground_color(self._theme) if self._theme else "#FFFFFF"
-        # Conectar señales de todos los cards
-        for idx, ev in enumerate(events[:8]):
-            card = QFrame()
-            card.setObjectName("CardAlt")
-            card.setFixedHeight(34)
-            hl = QHBoxLayout(card)
-            hl.setContentsMargins(8, 3, 8, 3)
-            hl.setSpacing(6)
-            tm = QLabel("Día" if ev["all_day"] else ev["start_iso"][11:16])
-            tm.setObjectName("Badge")
-            raw_t = ev["title"]
-            tl = QLabel(raw_t if len(raw_t) <= 26 else (raw_t[:25].rstrip() + "…"))
-            tl.setObjectName("Subtitle")
-            hl.addWidget(tm)
-            hl.addWidget(tl, 1)
-            url = extract_meeting_url(ev)
-            if url:
-                bj = QPushButton("Unirse")
-                bj.setObjectName("AccentBtn")
-                bj.setIcon(get_icon("video", 12, on_acc))
-                bj.clicked.connect(lambda _=False, u=url: os.startfile(u))
-                hl.addWidget(bj)
-            self.c_lay.insertWidget(idx, card)

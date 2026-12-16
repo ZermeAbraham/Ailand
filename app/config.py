@@ -7,8 +7,10 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Ailand"
-APP_VERSION = "3.1.0"
-USER_AGENT = f"Ailand-DynamicIsland/{APP_VERSION} (https://localhost)"
+APP_VERSION = "3.2.0"
+GITHUB_REPO = "ZermeAbraham/Ailand"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+USER_AGENT = f"Ailand-DynamicIsland/{APP_VERSION} (https://github.com/{GITHUB_REPO})"
 
 # Rutas dinÃ¡micas fuera de OneDrive para evitar bloqueos y sincronizaciÃ³n innecesaria
 _LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
@@ -20,6 +22,7 @@ DEMO_DIR = DATA_DIR / "demo"
 LOGS_DIR = DATA_DIR / "logs"
 LOG_FILE = LOGS_DIR / "ailand.log"
 QA_SNAPSHOTS_DIR = DATA_DIR / "qa_snapshots"
+UPDATES_DIR = DATA_DIR / "updates"
 LOCK_FILE = DATA_DIR / "ailand.lock"
 
 # Carpeta de capturas en ImÃ¡genes del usuario (con fallback a LOCALAPPDATA)
@@ -51,10 +54,10 @@ QUICK_ASK_W = 560
 QUICK_ASK_COMPACT_H = 66
 QUICK_ASK_EXPANDED_H = 246
 
-TOAST_HWND_W = 452
-TOAST_HWND_H = 74
-TOAST_PILL_W = 428
-TOAST_PILL_H = 52
+TOAST_HWND_W = 470
+TOAST_HWND_H = 78
+TOAST_PILL_W = 446
+TOAST_PILL_H = 56
 
 EXPANDED_HWND_W = 900
 EXPANDED_HWND_H = 504
@@ -66,14 +69,25 @@ MINIMAL_HWND_H = 186
 MINIMAL_HUB_W = 428
 MINIMAL_HUB_H = 162
 
+GAME_BAR_W = 640
+GAME_BAR_H = 320
+VRAM_ALERT_W = 504
+VRAM_ALERT_H = 110
+VRAM_ALERT_DURATION_MS = 6000
+
 WINDOW_SHADOW_MARGIN = 12
 FLOAT_TOP_MARGIN = 8
 NOTCH_TOP_MARGIN = 0
 
 # Tiempos de animación (ms) y TTL
-ANIM_EXPAND_MS = 270
-ANIM_COLLAPSE_MS = 220
-ANIM_PILL_GLIDE_MS = 340
+ANIM_EXPAND_MS = 200
+ANIM_COLLAPSE_MS = 190
+ANIM_CLICK_PULSE_MS = 120
+HOVER_OPEN_DELAY_MS = 16
+EYES_FPS_INTERVAL_MS = 40
+OLED_PIXEL_SHIFT_MS = 180_000
+OLED_GAMING_OPACITY = 0.30
+ANIM_PILL_GLIDE_MS = 220
 ANIM_OLED_MIX_MS = 360
 ANIM_TAB_FADE_MS = 140
 ANIM_AURA_MIX_MS = 280
@@ -97,6 +111,11 @@ HOTKEY_ID_SCREENSHOT = 1001    # Alt + Shift + S
 HOTKEY_ID_GEMINI_QUICK = 1003  # Ctrl + Alt + Espacio
 HOTKEY_ID_UI_MODE = 1004       # Ctrl + Alt + V (Completa <-> Minimalista)
 HOTKEY_ID_ORB_MODE = 1005      # Ctrl + Alt + B (Modo Bolita / Orb)
+HOTKEY_ID_DISP_1 = 1011        # Ctrl + Alt + Shift + 1 (Solo LG)
+HOTKEY_ID_DISP_2 = 1012        # Ctrl + Alt + Shift + 2 (Solo Samsung)
+HOTKEY_ID_DISP_3 = 1013        # Ctrl + Alt + Shift + 3 (Modo Sillón TV)
+HOTKEY_ID_DISP_4 = 1014        # Ctrl + Alt + Shift + 4 (Dual)
+HOTKEY_ID_DISP_5 = 1015        # Ctrl + Alt + Shift + 5 (3 Monitores)
 
 
 def ensure_directories() -> None:
@@ -108,6 +127,7 @@ def ensure_directories() -> None:
         DEMO_DIR,
         LOGS_DIR,
         QA_SNAPSHOTS_DIR,
+        UPDATES_DIR,
     ):
         folder.mkdir(parents=True, exist_ok=True)
     try:

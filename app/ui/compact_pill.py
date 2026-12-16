@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -12,6 +13,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPai
 from app.icons import draw_icon_pixmap, wmo_to_icon_name
 from app.services.media_service import MediaSnapshot
 from app.themes import ThemeSpec
+from app.ui.mascot import paint_expressive_eyes
 
 
 def resolve_compact_lyric_text(media: MediaSnapshot, active_lyric: str) -> str:
@@ -242,6 +244,21 @@ def paint_fullscreen_micro(
     painter.restore()
 
 
+_TOAST_CATEGORY_STYLE: dict[str, tuple[str, str]] = {
+    "bluetooth": ("#38BDF8", "bluetooth"),
+    "gamepad": ("#22C55E", "gamepad"),
+    "gamer": ("#22C55E", "gamepad"),
+    "display": ("#A855F7", "monitor"),
+    "tv": ("#A855F7", "tv"),
+    "alert": ("#F59E0B", "alert"),
+    "warning": ("#EF4444", "alert"),
+    "music": ("#C084FC", "music"),
+    "clipboard": ("#5AC8FA", "clipboard"),
+    "shelf": ("#34D399", "shelf"),
+    "info": ("#5AC8FA", "bell"),
+}
+
+
 def paint_compact_pill_content(
     painter: QPainter,
     pill_rect: QRectF,
@@ -269,6 +286,13 @@ def paint_compact_pill_content(
     shelf_count: int = 0,
     clip_pulse: float = 0.0,
     drag_pos_x: float = -1.0,
+    eye_gaze: tuple[float, float] = (0.0, 0.0),
+    eye_blink: float = 0.0,
+    gaming_mode: bool = False,
+    eye_mood: str = "normal",
+    toast_category: str = "info",
+    toast_badge: str = "",
+    toast_progress: float = 1.0,
 ) -> None:
     """Dibuja el contenido nítido dentro de la píldora compacta, letras estilo Nusa o Toast Peek."""
     painter.save()
@@ -311,19 +335,70 @@ def paint_compact_pill_content(
         painter.restore()
         return
 
-    # Modo Toast Peek (notificación temporal morph)
+    # Modo Toast Peek estilizado (notificación por categoría con icono, glow y barra de tiempo)
     if toast_title:
-        badge_size = 26.0
+        cat_hex, icon_name = _TOAST_CATEGORY_STYLE.get(
+            (toast_category or "info").lower(),
+            (theme.accent, "bell"),
+        )
+        cat_col = QColor(cat_hex if toast_category != "info" else theme.accent)
+
+        clip = QPainterPath()
+        clip.addRoundedRect(pill_rect, radius, radius)
+        painter.save()
+        painter.setClipPath(clip)
+
+        # Halo radial suave a la izquierda con el color de la categoría
+        glow = QRadialGradient(QPointF(pill_rect.left() + 26.0, pill_rect.center().y()), pill_rect.width() * 0.42)
+        glow.setColorAt(0.0, QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 68))
+        glow.setColorAt(0.65, QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 16))
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(pill_rect, glow)
+
+        # Barra fina inferior de progreso
+        tp = max(0.0, min(1.0, float(toast_progress)))
+        if tp > 0.01:
+            bar_h = 2.2
+            bar_w = max(0.0, (pill_rect.width() - 28.0) * tp)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 175))
+            painter.drawRoundedRect(
+                QRectF(pill_rect.left() + 14.0, pill_rect.bottom() - bar_h - 1.5, bar_w, bar_h),
+                1.1,
+                1.1,
+            )
+        painter.restore()
+
+        badge_size = 30.0
         bx = inner.left()
         by = inner.center().y() - badge_size / 2.0
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 46))
+        painter.setPen(QPen(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 120), 1.0))
+        painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 44))
         painter.drawEllipse(QRectF(bx, by, badge_size, badge_size))
-        painter.setBrush(accent)
-        painter.drawEllipse(QRectF(bx + 7, by + 7, badge_size - 14, badge_size - 14))
+        ico_px = draw_icon_pixmap(icon_name, size=16, color=cat_col.lighter(130).name())
+        painter.drawPixmap(int(bx + (badge_size - 16) / 2.0), int(by + (badge_size - 16) / 2.0), ico_px)
 
-        t_rect = QRectF(bx + badge_size + 10, inner.top(), inner.width() - badge_size - 14, 18)
-        s_rect = QRectF(bx + badge_size + 10, inner.top() + 18, inner.width() - badge_size - 14, 16)
+        right_badge_w = 0.0
+        clean_badge = (toast_badge or "").strip()
+        if clean_badge:
+            f_b = QFont("Segoe UI", 10)
+            f_b.setPixelSize(_fs(10, font_scale))
+            f_b.setBold(True)
+            painter.setFont(f_b)
+            bw = float(painter.fontMetrics().horizontalAdvance(clean_badge) + 16)
+            bh = 22.0
+            b_rect = QRectF(inner.right() - bw, inner.center().y() - bh / 2.0, bw, bh)
+            painter.setPen(QPen(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 145), 1.0))
+            painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 42))
+            painter.drawRoundedRect(b_rect, bh / 2.0, bh / 2.0)
+            painter.setPen(QColor("#F8FAFC"))
+            painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, clean_badge)
+            right_badge_w = bw + 8.0
+
+        txt_x = bx + badge_size + 10.0
+        txt_w = max(40.0, inner.right() - txt_x - right_badge_w)
+        t_rect = QRectF(txt_x, inner.top() + 2.0, txt_w, 19.0)
+        s_rect = QRectF(txt_x, inner.top() + 21.0, txt_w, 16.0)
 
         f_title = QFont("Segoe UI", 12)
         f_title.setPixelSize(_fs(12, font_scale))
@@ -405,21 +480,44 @@ def paint_compact_pill_content(
         painter.restore()
         return
 
-    # ── Modo Ultra-Compacto en Reposo (solo punto + hora + clima, sin texto extra) ──
+    # ── Modo Ultra-Compacto en Reposo (ojitos expresivos + hora + clima) ──
     if media.source == "none" and not pomo_running:
         cy = inner.center().y()
-        dot_rect = QRectF(inner.left(), cy - 3.5, 7.0, 7.0)
+        eyes_box = QRectF(inner.left(), cy - 7.0, 22.0, 14.0)
         cp = max(0.0, min(1.0, float(clip_pulse)))
         if cp > 0.01:
-            ring_pad = (1.0 - cp) * 4.5 + 1.5
+            ring_pad = (1.0 - cp) * 4.0 + 1.5
             r_col = QColor(accent)
             r_col.setAlpha(int(180 * cp))
             painter.setPen(QPen(r_col, 1.4))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(dot_rect.adjusted(-ring_pad, -ring_pad, ring_pad, ring_pad))
+            painter.drawRoundedRect(eyes_box.adjusted(-ring_pad, -ring_pad * 0.5, ring_pad, ring_pad * 0.5), 7.0, 7.0)
+
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(theme.warning if unread_notifs > 0 else theme.accent))
-        painter.drawEllipse(dot_rect)
+        if gaming_mode:
+            # Sin ojitos animados en juego: indicador OLED estático ultra-tenue en ámbar
+            painter.setBrush(QColor("#C2591A"))
+            painter.drawEllipse(QRectF(inner.left() + 4.0, cy - 2.5, 5.0, 5.0))
+        else:
+            mood = (eye_mood or "normal").lower()
+            if mood == "alert":
+                eye_col = QColor("#F59E0B")
+            elif unread_notifs > 0:
+                eye_col = QColor(theme.warning)
+            else:
+                eye_col = QColor(theme.accent)
+
+            paint_expressive_eyes(
+                painter,
+                eyes_box,
+                theme=theme,
+                now_mono=time.monotonic(),
+                is_hover=(mood == "curious"),
+                mood=mood,
+                accent_color=eye_col,
+                eye_blink=float(eye_blink),
+                eye_gaze=eye_gaze,
+            )
 
         now_str = datetime.now().strftime("%H:%M")
         f_t = QFont("Segoe UI", 12)
@@ -427,7 +525,7 @@ def paint_compact_pill_content(
         f_t.setBold(True)
         painter.setFont(f_t)
         painter.setPen(text_primary)
-        time_x = dot_rect.right() + 7.0
+        time_x = eyes_box.right() + 6.0
         time_w = float(painter.fontMetrics().horizontalAdvance(now_str) + 4)
         painter.drawText(
             QRectF(time_x, inner.top(), time_w, inner.height()),

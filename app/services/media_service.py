@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import hashlib
-import io
 import logging
 import re
 import threading
@@ -13,9 +12,8 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from PIL import Image
-from PySide6.QtCore import QObject, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen, QRadialGradient
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QRectF, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QImageReader, QLinearGradient, QPainter, QPen, QRadialGradient
 
 log = logging.getLogger("ailand.media")
 
@@ -111,6 +109,7 @@ def _generate_demo_artwork() -> QImage:
 class MediaSnapshot:
     source: str = "none"  # "smtc" | "none"
     app_name: str = ""
+    source_aumid: str = ""
     title: str = "Sin reproducción"
     artist: str = "Abre Spotify, YouTube o tu navegador"
     album: str = ""
@@ -128,27 +127,32 @@ class MediaService(QObject):
     artwork_changed = Signal(object)  # QImage o None
     position_tick = Signal(int, int)  # position_ms, duration_ms
     track_changed = Signal(str, str, int, str)  # title, artist, duration_sec, local_path
+    _smtc_updated = Signal()
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._snapshot = MediaSnapshot()
         self._artwork: Optional[QImage] = None
         self._preview_active = False
+        self._game_suspended = False
 
-        # Estado SMTC (actualizado desde hilo daemon winrt)
+        # Estado SMTC (actualizado desde hilo daemon winrt orientado a eventos)
         self._smtc_lock = threading.Lock()
         self._smtc_data: dict = {"available": False}
+        self._cached_source_aumid: str = ""
         self._smtc_command_queue: Optional[asyncio.Queue] = None
         self._smtc_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._smtc_wake_event: Optional[asyncio.Event] = None
         self._stop_flag = False
         self._last_track_sig = ""
         self._last_thumb_cache: tuple[str, Optional[QImage]] = ("", None)
 
-        # Timer de tick en hilo UI para interpolación suave de letras (120ms)
+        self._smtc_updated.connect(self._on_smtc_updated)
+
+        # Timer de tick en hilo UI solo cuando hay reproducción activa (0% CPU en reposo)
         self._ui_tick = QTimer(self)
-        self._ui_tick.setInterval(120)
+        self._ui_tick.setInterval(160)
         self._ui_tick.timeout.connect(self._on_ui_tick)
-        self._ui_tick.start()
 
         self._smtc_thread = threading.Thread(target=self._run_smtc_loop, daemon=True)
         self._smtc_thread.start()
@@ -156,6 +160,32 @@ class MediaService(QObject):
     def shutdown(self) -> None:
         self._stop_flag = True
         self._ui_tick.stop()
+        self._wake_smtc_loop()
+
+    def set_game_suspended(self, suspended: bool) -> None:
+        self._game_suspended = bool(suspended)
+        self._sync_ui_tick_state()
+        if not self._game_suspended and not self._preview_active:
+            self._refresh_active_snapshot(force_emit=False)
+            self._wake_smtc_loop()
+
+    def _sync_ui_tick_state(self) -> None:
+        should_run = bool(not self._game_suspended and self._snapshot.is_playing)
+        if should_run:
+            if not self._ui_tick.isActive():
+                self._ui_tick.start()
+        else:
+            if self._ui_tick.isActive():
+                self._ui_tick.stop()
+
+    def _wake_smtc_loop(self) -> None:
+        loop = self._smtc_loop
+        ev = self._smtc_wake_event
+        if loop is not None and ev is not None:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
 
     @property
     def snapshot(self) -> MediaSnapshot:
@@ -164,6 +194,12 @@ class MediaService(QObject):
     @property
     def artwork(self) -> Optional[QImage]:
         return self._artwork
+
+    @property
+    def cached_source_aumid(self) -> str:
+        """Devuelve el source_app_user_model_id cacheado sin consultar WinRT."""
+        with self._smtc_lock:
+            return self._cached_source_aumid
 
     @staticmethod
     def system_volume(action: str) -> None:
@@ -192,17 +228,21 @@ class MediaService(QObject):
         track_changed = sig != self._last_track_sig
         self._snapshot = snap
         self._artwork = artwork
+        with self._smtc_lock:
+            self._cached_source_aumid = snap.source_aumid
         self._last_track_sig = sig
         self.artwork_changed.emit(artwork)
         self.state_changed.emit(snap)
         if track_changed:
             self.track_changed.emit(snap.title, snap.artist, snap.duration_ms // 1000, "")
         self.position_tick.emit(snap.position_ms, snap.duration_ms)
+        self._sync_ui_tick_state()
 
     # ── Controles SMTC ───────────────────────────────────────────────────────
     def toggle_play_pause(self) -> None:
         if self._preview_active:
             self._snapshot.is_playing = not self._snapshot.is_playing
+            self._sync_ui_tick_state()
             self.state_changed.emit(self._snapshot)
             return
         self._send_smtc_command("toggle")
@@ -231,20 +271,35 @@ class MediaService(QObject):
     def _send_smtc_command(self, cmd) -> None:
         if self._smtc_loop and self._smtc_command_queue:
             try:
-                self._smtc_loop.call_soon_threadsafe(self._smtc_command_queue.put_nowait, cmd)
+                def _enqueue() -> None:
+                    if self._smtc_command_queue is not None:
+                        self._smtc_command_queue.put_nowait(cmd)
+                    if self._smtc_wake_event is not None:
+                        self._smtc_wake_event.set()
+
+                self._smtc_loop.call_soon_threadsafe(_enqueue)
             except Exception as exc:
                 log.debug("No se pudo enviar comando SMTC: %s", exc)
 
-    # ── Loop Windows SMTC (WinRT) en hilo separado ───────────────────────────
+    # ── Loop Windows SMTC (WinRT orientado a eventos) en hilo separado ───────
     def _run_smtc_loop(self) -> None:
+        loop = asyncio.new_event_loop()
         try:
-            loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             self._smtc_loop = loop
             self._smtc_command_queue = asyncio.Queue()
+            self._smtc_wake_event = asyncio.Event()
             loop.run_until_complete(self._smtc_async_worker())
         except Exception as exc:
             log.info("SMTC WinRT no disponible o detenido: %s", exc)
+        finally:
+            self._smtc_loop = None
+            self._smtc_wake_event = None
+            self._smtc_command_queue = None
+            try:
+                loop.close()
+            except Exception:
+                pass
 
     async def _smtc_async_worker(self) -> None:
         try:
@@ -257,163 +312,347 @@ class MediaService(QObject):
             log.info("Módulos winrt.windows.media.control no cargados: %s", exc)
             return
 
+        loop = asyncio.get_running_loop()
+        wake_event = self._smtc_wake_event or asyncio.Event()
+        self._smtc_wake_event = wake_event
+
+        def _signal_wake(*_args) -> None:
+            try:
+                loop.call_soon_threadsafe(wake_event.set)
+            except RuntimeError:
+                pass
+
+        media_props_dirty = True
+
+        def _mark_media_and_wake() -> None:
+            nonlocal media_props_dirty
+            media_props_dirty = True
+            wake_event.set()
+
+        def _signal_media_wake(*_args) -> None:
+            try:
+                loop.call_soon_threadsafe(_mark_media_and_wake)
+            except RuntimeError:
+                pass
+
+        async def _read_thumbnail_bytes(thumbnail) -> Optional[bytes]:
+            stream = None
+            reader = None
+            try:
+                stream = await thumbnail.open_read_async()
+                size = int(getattr(stream, "size", 0) or 0)
+                reader = DataReader(stream.get_input_stream_at(0))
+                if 0 < size < 4_000_000:
+                    loaded = int(await reader.load_async(size))
+                    if loaded <= 0:
+                        return None
+                    buf = bytearray(loaded)
+                    reader.read_bytes(buf)
+                    return bytes(buf)
+                if size == 0:
+                    chunks = bytearray()
+                    while len(chunks) < 4_000_000:
+                        loaded = int(await reader.load_async(65536))
+                        if loaded <= 0:
+                            break
+                        part = bytearray(loaded)
+                        reader.read_bytes(part)
+                        chunks.extend(part)
+                    return bytes(chunks) if chunks else None
+            except Exception:
+                return None
+            finally:
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        pass
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            return None
+
         manager = None
+        mgr_token = None
+        bound_session = None
+        bound_session_aumid = ""
+        session_tokens: list[tuple[str, object]] = []
+
+        def _unbind_session() -> None:
+            nonlocal bound_session, bound_session_aumid, session_tokens
+            if bound_session is not None:
+                for method_name, tok in session_tokens:
+                    try:
+                        getattr(bound_session, method_name)(tok)
+                    except Exception:
+                        pass
+            bound_session = None
+            bound_session_aumid = ""
+            session_tokens = []
+            with self._smtc_lock:
+                self._cached_source_aumid = ""
+
+        def _bind_session(session) -> bool:
+            """Suscribe eventos nativos de la sesión activa. Devuelve True si usa eventos."""
+            nonlocal bound_session, bound_session_aumid, session_tokens
+            if session is None:
+                _unbind_session()
+                return mgr_token is not None
+            if bound_session is not None and bound_session == session:
+                return len(session_tokens) > 0
+            _unbind_session()
+            bound_session = session
+            try:
+                bound_session_aumid = (session.source_app_user_model_id or "").strip()
+            except Exception:
+                bound_session_aumid = ""
+            with self._smtc_lock:
+                self._cached_source_aumid = bound_session_aumid
+            for add_m, rem_m, cb in (
+                ("add_media_properties_changed", "remove_media_properties_changed", _signal_media_wake),
+                ("add_playback_info_changed", "remove_playback_info_changed", _signal_wake),
+                ("add_timeline_properties_changed", "remove_timeline_properties_changed", _signal_wake),
+            ):
+                try:
+                    tok = getattr(session, add_m)(cb)
+                    session_tokens.append((rem_m, tok))
+                except Exception:
+                    pass
+            return len(session_tokens) > 0
+
         last_track_key = ""
         prev_artist = ""
         prev_album = ""
         prev_track_thumb_hash = ""
         cached_thumb_bytes: Optional[bytes] = None
         cached_thumb_hash = ""
-        recheck_polls = 0
+        thumb_pending_until = 0.0
+        track_changed_mono = 0.0
         same_release = False
-        empty_polls = 0
+        last_emitted_sig: tuple = ()
 
-        while not self._stop_flag:
-            try:
-                if manager is None:
-                    manager = await SessionManager.request_async()
-
-                session = manager.get_current_session()
-                while self._smtc_command_queue and not self._smtc_command_queue.empty():
-                    cmd = self._smtc_command_queue.get_nowait()
-                    if session is not None:
-                        if cmd == "toggle":
-                            await session.try_toggle_play_pause_async()
-                        elif cmd == "next":
-                            await session.try_skip_next_async()
-                        elif cmd == "prev":
-                            await session.try_skip_previous_async()
-                        elif isinstance(cmd, tuple) and cmd[0] == "seek":
-                            await session.try_change_playback_position_async(int(cmd[1]) * 10000)
-
-                if session is None:
-                    empty_polls += 1
-                    if empty_polls >= 4:
-                        last_track_key = ""
-                        prev_artist = ""
-                        prev_album = ""
-                        prev_track_thumb_hash = ""
-                        cached_thumb_bytes = None
-                        cached_thumb_hash = ""
-                        recheck_polls = 0
-                        with self._smtc_lock:
-                            self._smtc_data = {"available": False}
-                    await asyncio.sleep(0.45)
-                    continue
-
-                media_props = await session.try_get_media_properties_async()
-                playback_info = session.get_playback_info()
-                timeline = session.get_timeline_properties()
-
-                title = (media_props.title or "").strip() if media_props else ""
-                if not title:
-                    empty_polls += 1
-                    if empty_polls >= 4:
-                        last_track_key = ""
-                        prev_artist = ""
-                        prev_album = ""
-                        prev_track_thumb_hash = ""
-                        cached_thumb_bytes = None
-                        cached_thumb_hash = ""
-                        recheck_polls = 0
-                        with self._smtc_lock:
-                            self._smtc_data = {"available": False}
-                    await asyncio.sleep(0.45)
-                    continue
-
-                empty_polls = 0
-                artist = (media_props.artist or "").strip() if media_props else ""
-                album = (media_props.album_title or "").strip() if media_props else ""
-                app_id = session.source_app_user_model_id or "Sistema"
-                app_name = normalize_media_app_name(app_id)
-
-                is_playing = bool(
-                    playback_info and playback_info.playback_status == PlaybackStatus.PLAYING
-                )
-
-                pos_ms = 0
-                dur_ms = 0
-                last_updated_mono = time.monotonic()
-                if timeline:
-                    pos_ms = int(timeline.position.total_seconds() * 1000)
-                    dur_ms = int(timeline.end_time.total_seconds() * 1000)
-                    try:
-                        lut = timeline.last_updated_time
-                        if lut and lut.year >= 2020:
-                            delta_s = time.time() - lut.timestamp()
-                            if 0.0 <= delta_s <= 600.0 and is_playing:
-                                pos_ms += int(delta_s * 1000)
-                    except Exception:
-                        pass
-
-                track_key = f"{title}::{artist}::{album}"
-                if track_key != last_track_key:
-                    same_release = bool(
-                        artist
-                        and prev_artist
-                        and artist.lower() == prev_artist.lower()
-                        and album
-                        and prev_album
-                        and album.lower() == prev_album.lower()
-                    )
-                    prev_track_thumb_hash = cached_thumb_hash
-                    prev_artist, prev_album = artist, album
-                    last_track_key = track_key
-                    cached_thumb_bytes = None
-                    cached_thumb_hash = ""
-                    recheck_polls = 10
-
-                if recheck_polls > 0:
-                    recheck_polls -= 1
-                    raw_bytes: Optional[bytes] = None
-                    if media_props and media_props.thumbnail:
+        try:
+            while not self._stop_flag:
+                wake_event.clear()
+                read_media_props = media_props_dirty
+                media_props_dirty = False
+                events_active = False
+                try:
+                    if manager is None:
+                        manager = await SessionManager.request_async()
                         try:
-                            stream = await media_props.thumbnail.open_read_async()
-                            size = int(stream.size)
-                            if 0 < size < 4_000_000:
-                                reader = DataReader(stream.get_input_stream_at(0))
-                                await reader.load_async(size)
-                                buf = bytearray(size)
-                                reader.read_bytes(buf)
-                                raw_bytes = bytes(buf)
+                            mgr_token = manager.add_current_session_changed(_signal_media_wake)
                         except Exception:
-                            raw_bytes = None
-                    if raw_bytes:
-                        new_hash = _thumb_bytes_hash(raw_bytes)
-                        if (
-                            prev_track_thumb_hash
-                            and new_hash == prev_track_thumb_hash
-                            and not same_release
-                            and recheck_polls > 4
-                        ):
+                            mgr_token = None
+
+                    session = manager.get_current_session()
+                    events_active = _bind_session(session)
+
+                    while self._smtc_command_queue and not self._smtc_command_queue.empty():
+                        cmd = self._smtc_command_queue.get_nowait()
+                        if session is not None:
+                            if cmd == "toggle":
+                                await session.try_toggle_play_pause_async()
+                            elif cmd == "next":
+                                await session.try_skip_next_async()
+                            elif cmd == "prev":
+                                await session.try_skip_previous_async()
+                            elif isinstance(cmd, tuple) and cmd[0] == "seek":
+                                await session.try_change_playback_position_async(int(cmd[1]) * 10000)
+
+                    if session is None:
+                        last_track_key = ""
+                        prev_artist = ""
+                        prev_album = ""
+                        prev_track_thumb_hash = ""
+                        cached_thumb_bytes = None
+                        cached_thumb_hash = ""
+                        thumb_pending_until = 0.0
+                        track_changed_mono = 0.0
+                        media_props_dirty = True
+                        sig = (False,)
+                        if sig != last_emitted_sig:
+                            last_emitted_sig = sig
+                            with self._smtc_lock:
+                                self._smtc_data = {"available": False}
+                            self._smtc_updated.emit()
+                    else:
+                        media_props = await session.try_get_media_properties_async()
+                        playback_info = session.get_playback_info()
+                        timeline = session.get_timeline_properties()
+
+                        title = (media_props.title or "").strip() if media_props else ""
+                        if not title:
+                            last_track_key = ""
+                            prev_artist = ""
+                            prev_album = ""
+                            prev_track_thumb_hash = ""
+                            cached_thumb_bytes = None
+                            cached_thumb_hash = ""
+                            thumb_pending_until = 0.0
+                            track_changed_mono = 0.0
+                            media_props_dirty = True
+                            sig = (False,)
+                            if sig != last_emitted_sig:
+                                last_emitted_sig = sig
+                                with self._smtc_lock:
+                                    self._smtc_data = {"available": False}
+                                self._smtc_updated.emit()
+                        else:
+                            artist = (media_props.artist or "").strip() if media_props else ""
+                            album = (media_props.album_title or "").strip() if media_props else ""
+                            app_id = bound_session_aumid or "Sistema"
+                            app_name = normalize_media_app_name(app_id)
+
+                            is_playing = bool(
+                                playback_info and playback_info.playback_status == PlaybackStatus.PLAYING
+                            )
+
+                            pos_ms = 0
+                            dur_ms = 0
+                            last_updated_mono = time.monotonic()
+                            if timeline:
+                                pos_ms = int(timeline.position.total_seconds() * 1000)
+                                dur_ms = int(timeline.end_time.total_seconds() * 1000)
+                                try:
+                                    lut = timeline.last_updated_time
+                                    if lut and lut.year >= 2020:
+                                        delta_s = time.time() - lut.timestamp()
+                                        if 0.0 <= delta_s <= 600.0 and is_playing:
+                                            pos_ms += int(delta_s * 1000)
+                                except Exception:
+                                    pass
+
+                            track_key = f"{title}::{artist}::{album}"
+                            if track_key != last_track_key:
+                                same_release = bool(
+                                    artist
+                                    and prev_artist
+                                    and artist.lower() == prev_artist.lower()
+                                    and album
+                                    and prev_album
+                                    and album.lower() == prev_album.lower()
+                                )
+                                prev_track_thumb_hash = cached_thumb_hash
+                                prev_artist, prev_album = artist, album
+                                last_track_key = track_key
+                                cached_thumb_bytes = None
+                                cached_thumb_hash = ""
+                                track_changed_mono = time.monotonic()
+                                thumb_pending_until = track_changed_mono + 5.0
+                                read_media_props = True
+
+                            need_thumb = bool(
+                                read_media_props
+                                or thumb_pending_until > 0.0
+                                or (
+                                    cached_thumb_bytes is None
+                                    and media_props is not None
+                                    and media_props.thumbnail is not None
+                                )
+                            )
+                            if need_thumb and media_props and media_props.thumbnail:
+                                raw_bytes = await _read_thumbnail_bytes(media_props.thumbnail)
+                                if raw_bytes:
+                                    new_hash = _thumb_bytes_hash(raw_bytes)
+                                    now_m = time.monotonic()
+                                    if (
+                                        prev_track_thumb_hash
+                                        and new_hash == prev_track_thumb_hash
+                                        and not same_release
+                                        and thumb_pending_until > 0.0
+                                        and (now_m - track_changed_mono) < 2.2
+                                    ):
+                                        pass
+                                    else:
+                                        if new_hash != cached_thumb_hash:
+                                            cached_thumb_bytes = raw_bytes
+                                            cached_thumb_hash = new_hash
+                                        thumb_pending_until = 0.0
+
+                            if thumb_pending_until > 0.0 and time.monotonic() >= thumb_pending_until:
+                                thumb_pending_until = 0.0
+
+                            new_data = {
+                                "available": True,
+                                "app_name": app_name,
+                                "source_aumid": bound_session_aumid,
+                                "title": title or "Sin título",
+                                "artist": artist or app_name,
+                                "album": album,
+                                "is_playing": is_playing,
+                                "base_pos_ms": max(0, pos_ms),
+                                "duration_ms": max(0, dur_ms),
+                                "sampled_at": last_updated_mono,
+                                "thumb_bytes": cached_thumb_bytes,
+                                "thumb_sig": f"{track_key}::{cached_thumb_hash}",
+                            }
+                            sig = (
+                                True,
+                                app_name,
+                                title,
+                                artist,
+                                is_playing,
+                                max(0, pos_ms),
+                                max(0, dur_ms),
+                                cached_thumb_hash,
+                            )
+                            with self._smtc_lock:
+                                self._smtc_data = new_data
+                            if sig != last_emitted_sig:
+                                last_emitted_sig = sig
+                                self._smtc_updated.emit()
+                except Exception as exc:
+                    log.debug("Iteración SMTC: %s", exc)
+                    _unbind_session()
+                    if manager is not None and mgr_token is not None:
+                        try:
+                            manager.remove_current_session_changed(mgr_token)
+                        except Exception:
                             pass
-                        elif new_hash != cached_thumb_hash:
-                            cached_thumb_bytes = raw_bytes
-                            cached_thumb_hash = new_hash
-                            if new_hash != prev_track_thumb_hash:
-                                recheck_polls = min(recheck_polls, 2)
+                    manager = None
+                    mgr_token = None
+                    thumb_pending_until = 0.0
+                    media_props_dirty = True
 
-                with self._smtc_lock:
-                    self._smtc_data = {
-                        "available": bool(title),
-                        "app_name": app_name,
-                        "title": title or "Sin título",
-                        "artist": artist or app_name,
-                        "album": album,
-                        "is_playing": is_playing,
-                        "base_pos_ms": max(0, pos_ms),
-                        "duration_ms": max(0, dur_ms),
-                        "sampled_at": last_updated_mono,
-                        "thumb_bytes": cached_thumb_bytes,
-                        "thumb_sig": f"{track_key}::{cached_thumb_hash}",
-                    }
-            except Exception as exc:
-                log.debug("Iteración SMTC: %s", exc)
-                manager = None
+                if self._stop_flag:
+                    break
 
-            await asyncio.sleep(0.45)
+                timeout: Optional[float]
+                if thumb_pending_until > 0.0:
+                    elapsed = time.monotonic() - track_changed_mono
+                    timeout = 0.15 if elapsed < 1.5 else 0.35
+                elif events_active:
+                    timeout = None
+                else:
+                    timeout = 1.5
+
+                try:
+                    if timeout is None:
+                        await wake_event.wait()
+                    else:
+                        await asyncio.wait_for(wake_event.wait(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            _unbind_session()
+            if manager is not None and mgr_token is not None:
+                try:
+                    manager.remove_current_session_changed(mgr_token)
+                except Exception:
+                    pass
+
+    def _on_smtc_updated(self) -> None:
+        if self._preview_active or self._game_suspended:
+            return
+        self._refresh_active_snapshot(force_emit=False)
 
     def _on_ui_tick(self) -> None:
+        if self._game_suspended:
+            self._ui_tick.stop()
+            return
         if self._preview_active:
             self.position_tick.emit(self._snapshot.position_ms, self._snapshot.duration_ms)
             return
@@ -433,6 +672,7 @@ class MediaService(QObject):
             snap = MediaSnapshot(
                 source="smtc",
                 app_name=data.get("app_name", "Sistema"),
+                source_aumid=data.get("source_aumid", ""),
                 title=data.get("title", "Sin título"),
                 artist=data.get("artist", ""),
                 album=data.get("album", ""),
@@ -459,6 +699,7 @@ class MediaService(QObject):
         )
 
         self._snapshot = snap
+        self._sync_ui_tick_state()
         self.position_tick.emit(snap.position_ms, snap.duration_ms)
 
         if new_art is not self._artwork:
@@ -482,10 +723,29 @@ class MediaService(QObject):
         if self._last_thumb_cache[0] == sig:
             return self._last_thumb_cache[1]
         try:
-            pil = Image.open(io.BytesIO(raw)).convert("RGBA")
-            pil.thumbnail((320, 320), Image.Resampling.LANCZOS)
-            data = pil.tobytes("raw", "RGBA")
-            img = QImage(data, pil.width, pil.height, pil.width * 4, QImage.Format.Format_RGBA8888).copy()
+            ba = QByteArray(raw)
+            buf = QBuffer(ba)
+            buf.open(QIODevice.OpenModeFlag.ReadOnly)
+            reader = QImageReader(buf)
+            reader.setAutoTransform(True)
+            orig = reader.size()
+            if orig.isValid() and (orig.width() > 320 or orig.height() > 320):
+                reader.setScaledSize(orig.scaled(320, 320, Qt.AspectRatioMode.KeepAspectRatio))
+            img = reader.read()
+            buf.close()
+            if img.isNull():
+                img = QImage.fromData(raw)
+            if img.isNull():
+                self._last_thumb_cache = (sig, None)
+                return None
+            if img.width() > 320 or img.height() > 320:
+                img = img.scaled(
+                    320,
+                    320,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            img = img.convertToFormat(QImage.Format.Format_RGBA8888)
             self._last_thumb_cache = (sig, img)
             return img
         except Exception:

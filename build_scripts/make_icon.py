@@ -1,12 +1,12 @@
-"""Genera el icono multi-resolución de Ailand (.ico y .png 256px) con QPainter + Pillow."""
+"""Genera el icono multi-resolución de Ailand (.ico y .png 256px) con QPainter nativo."""
 
 from __future__ import annotations
 
 import os
+import struct
 from pathlib import Path
 
-from PIL import Image
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QGuiApplication,
@@ -141,17 +141,29 @@ def main() -> None:
 
     qimg.save(str(png_path), "PNG")
 
-    pil_img = Image.frombytes(
-        "RGBA",
-        (qimg.width(), qimg.height()),
-        bytes(qimg.constBits()),
-        "raw",
-        "RGBA",
-        qimg.bytesPerLine(),
-        1,
-    )
-    sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-    pil_img.save(str(ico_path), format="ICO", sizes=sizes)
+    ico_sizes = [16, 24, 32, 48, 64, 128, 256]
+    png_frames: list[tuple[int, bytes]] = []
+    for sz in ico_sizes:
+        scaled = qimg if sz == 256 else qimg.scaled(
+            sz, sz, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        scaled.save(buf, "PNG")
+        buf.close()
+        png_frames.append((sz, bytes(ba)))
+
+    header = struct.pack("<HHH", 0, 1, len(png_frames))
+    offset = 6 + 16 * len(png_frames)
+    entries = bytearray()
+    payload = bytearray()
+    for sz, data in png_frames:
+        dim = 0 if sz >= 256 else sz
+        entries.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset))
+        payload.extend(data)
+        offset += len(data)
+    ico_path.write_bytes(header + bytes(entries) + bytes(payload))
     print(f"ICON_READY: {png_path} | {ico_path}")
 
 
