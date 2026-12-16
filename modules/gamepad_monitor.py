@@ -92,12 +92,17 @@ _DIGCF_ALLCLASSES = 0x00000004
 _DIGCF_DEVICEINTERFACE = 0x00000010
 
 _WM_DEVICECHANGE = 0x0219
+_WM_INPUT = 0x00FF
 _DBT_DEVNODES_CHANGED = 0x0007
 _DBT_DEVICEARRIVAL = 0x8000
 _DBT_DEVICEREMOVECOMPLETE = 0x8004
 _DBT_DEVTYP_DEVICEINTERFACE = 0x00000005
 _DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000
 _DEVICE_NOTIFY_ALL_INTERFACE_CLASSES = 0x00000004
+_RIDEV_REMOVE = 0x00000001
+_RIDEV_INPUTSINK = 0x00000100
+_RID_INPUT = 0x10000003
+_RIM_TYPEHID = 2
 
 _CR_SUCCESS = 0
 _DEVPROP_TYPE_BYTE = 3
@@ -225,6 +230,42 @@ class _DEV_BROADCAST_DEVICEINTERFACE_W(ctypes.Structure):
     ]
 
 
+class _RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [
+        ("usUsagePage", wintypes.USHORT),
+        ("usUsage", wintypes.USHORT),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTarget", wintypes.HWND),
+    ]
+
+
+class _RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [
+        ("dwType", wintypes.DWORD),
+        ("dwSize", wintypes.DWORD),
+        ("hDevice", wintypes.HANDLE),
+        ("wParam", wintypes.WPARAM),
+    ]
+
+
+class _RAWHID_HDR(ctypes.Structure):
+    _fields_ = [
+        ("dwSizeHid", wintypes.DWORD),
+        ("dwCount", wintypes.DWORD),
+    ]
+
+
+def is_raw_consumer_home_report(raw_bytes: bytes) -> bool:
+    """Detecta reporte HID Consumer Control AC Home (0x0223) dentro de tramas cortas."""
+    if not raw_bytes or len(raw_bytes) > 12:
+        return False
+    # En reportes HID Consumer Control (con o sin Report ID inicial), AC Home = 0x0223 little-endian
+    for idx in range(0, len(raw_bytes) - 1):
+        if raw_bytes[idx] == 0x23 and raw_bytes[idx + 1] == 0x02:
+            return True
+    return False
+
+
 def _make_guid(d1: int, d2: int, d3: int, d4_hex: str) -> _GUID:
     return _GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*bytes.fromhex(d4_hex)))
 
@@ -301,6 +342,18 @@ _user32.RegisterDeviceNotificationW.restype = wintypes.HANDLE
 
 _user32.UnregisterDeviceNotification.argtypes = [wintypes.HANDLE]
 _user32.UnregisterDeviceNotification.restype = wintypes.BOOL
+
+_user32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(_RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT]
+_user32.RegisterRawInputDevices.restype = wintypes.BOOL
+
+_user32.GetRawInputData.argtypes = [
+    ctypes.c_void_p,
+    wintypes.UINT,
+    ctypes.c_void_p,
+    ctypes.POINTER(wintypes.UINT),
+    wintypes.UINT,
+]
+_user32.GetRawInputData.restype = wintypes.UINT
 
 _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -435,8 +488,10 @@ _XINPUT_GAMEPAD_START = 0x0010
 _XINPUT_GAMEPAD_BACK = 0x0020
 _XINPUT_GAMEPAD_LEFT_SHOULDER = 0x0100
 _XINPUT_GAMEPAD_RIGHT_SHOULDER = 0x0200
+_XINPUT_GAMEPAD_GUIDE = 0x0400
 _XINPUT_GAMEPAD_A = 0x1000
 _XINPUT_GAMEPAD_B = 0x2000
+_GUIDE_DEBOUNCE_SEC = 0.35
 
 _BATTERY_DEVTYPE_GAMEPAD = 0x00
 _BATTERY_TYPE_DISCONNECTED = 0x00
@@ -480,7 +535,11 @@ class _XINPUT_BATTERY_INFORMATION(ctypes.Structure):
     ]
 
 
+_xinput_get_state_ex = None
+
+
 def _load_xinput_dll() -> Optional[ctypes.WinDLL]:
+    global _xinput_get_state_ex
     for dll_name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
         try:
             dll = ctypes.WinDLL(dll_name)
@@ -489,6 +548,12 @@ def _load_xinput_dll() -> Optional[ctypes.WinDLL]:
         if hasattr(dll, "XInputGetState"):
             dll.XInputGetState.argtypes = [wintypes.DWORD, ctypes.POINTER(_XINPUT_STATE)]
             dll.XInputGetState.restype = wintypes.DWORD
+        if dll_name in ("xinput1_4", "xinput1_3"):
+            try:
+                fn_proto = ctypes.WINFUNCTYPE(wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_XINPUT_STATE))
+                _xinput_get_state_ex = fn_proto((100, dll))
+            except Exception:
+                _xinput_get_state_ex = None
         if hasattr(dll, "XInputGetBatteryInformation"):
             dll.XInputGetBatteryInformation.argtypes = [
                 wintypes.DWORD,
@@ -522,6 +587,7 @@ class _UnifiedInput:
     battery_charging: Optional[bool]
     tab_prev: bool = False
     tab_next: bool = False
+    guide_pressed: bool = False
 
 
 def _hat_to_direction(hat: int) -> Optional[str]:
@@ -1255,20 +1321,55 @@ def _discover_xinput_friendly_devices() -> list[tuple[str, str]]:
 
 
 class _DeviceChangeListener:
-    """Ventana oculta registrada para recibir eventos WM_DEVICECHANGE de Windows."""
+    """Ventana oculta registrada para recibir eventos WM_DEVICECHANGE y WM_INPUT (Raw Input Home/Guide)."""
 
-    def __init__(self, on_change: Callable[[], None]) -> None:
+    def __init__(self, on_change: Callable[[], None], on_guide_pressed: Optional[Callable[[], None]] = None) -> None:
         self._on_change = on_change
+        self._on_guide_pressed = on_guide_pressed
         self._hinst = _kernel32.GetModuleHandleW(None)
         self._class_name = f"AilandDevNotify_{os.getpid()}_{id(self)}"
         self._wnd_proc: Optional[_WNDPROC] = None
         self._hwnd: Optional[int] = None
         self._hdevnotify: Optional[int] = None
+        self._raw_registered = False
         self._class_registered = False
 
     @property
     def active(self) -> bool:
         return bool(self._hwnd and self._hdevnotify)
+
+    def _handle_raw_input(self, lparam: int) -> None:
+        if self._on_guide_pressed is None or not lparam:
+            return
+        size = wintypes.UINT(0)
+        hdr_size = ctypes.sizeof(_RAWINPUTHEADER)
+        _user32.GetRawInputData(ctypes.c_void_p(lparam), _RID_INPUT, None, ctypes.byref(size), hdr_size)
+        if size.value <= hdr_size or size.value > 512:
+            return
+        buf = (ctypes.c_ubyte * size.value)()
+        copied = _user32.GetRawInputData(
+            ctypes.c_void_p(lparam),
+            _RID_INPUT,
+            buf,
+            ctypes.byref(size),
+            hdr_size,
+        )
+        if copied != size.value:
+            return
+        raw_bytes = bytes(buf)
+        hdr = _RAWINPUTHEADER.from_buffer_copy(raw_bytes[:hdr_size])
+        if hdr.dwType != _RIM_TYPEHID:
+            return
+        hid_hdr_size = ctypes.sizeof(_RAWHID_HDR)
+        if len(raw_bytes) < hdr_size + hid_hdr_size + 2:
+            return
+        hid_hdr = _RAWHID_HDR.from_buffer_copy(raw_bytes[hdr_size : hdr_size + hid_hdr_size])
+        payload = raw_bytes[hdr_size + hid_hdr_size : hdr_size + hid_hdr_size + int(hid_hdr.dwSizeHid)]
+        if is_raw_consumer_home_report(payload):
+            try:
+                self._on_guide_pressed()
+            except Exception:
+                pass
 
     def start(self) -> bool:
         if self._hwnd:
@@ -1282,6 +1383,11 @@ class _DeviceChangeListener:
             ):
                 try:
                     self._on_change()
+                except Exception:
+                    pass
+            elif msg == _WM_INPUT:
+                try:
+                    self._handle_raw_input(int(lparam))
                 except Exception:
                     pass
             return int(_user32.DefWindowProcW(hwnd, msg, wparam, lparam))
@@ -1334,9 +1440,27 @@ class _DeviceChangeListener:
             return False
 
         self._hdevnotify = int(notify)
+        if self._on_guide_pressed is not None:
+            rids = (_RAWINPUTDEVICE * 2)(
+                _RAWINPUTDEVICE(0x0C, 0x01, _RIDEV_INPUTSINK, self._hwnd),  # Consumer Control (AC Home)
+                _RAWINPUTDEVICE(0x01, 0x05, _RIDEV_INPUTSINK, self._hwnd),  # Gamepad HID
+            )
+            self._raw_registered = bool(
+                _user32.RegisterRawInputDevices(rids, 2, ctypes.sizeof(_RAWINPUTDEVICE))
+            )
         return True
 
     def stop(self) -> None:
+        if self._raw_registered:
+            try:
+                rids = (_RAWINPUTDEVICE * 2)(
+                    _RAWINPUTDEVICE(0x0C, 0x01, _RIDEV_REMOVE, None),
+                    _RAWINPUTDEVICE(0x01, 0x05, _RIDEV_REMOVE, None),
+                )
+                _user32.RegisterRawInputDevices(rids, 2, ctypes.sizeof(_RAWINPUTDEVICE))
+            except Exception:
+                pass
+            self._raw_registered = False
         if self._hdevnotify:
             _user32.UnregisterDeviceNotification(self._hdevnotify)
             self._hdevnotify = None
@@ -1656,6 +1780,8 @@ def _query_connected_bluetooth_devices() -> list[dict[str, object]]:
 
 
 def _xinput_get_state(slot: int, state: _XINPUT_STATE) -> int:
+    if _xinput_get_state_ex is not None:
+        return int(_xinput_get_state_ex(slot, ctypes.byref(state)))
     if _xinput is None:
         return 1
     return int(_xinput.XInputGetState(slot, ctypes.byref(state)))
@@ -1718,6 +1844,7 @@ def _parse_xinput_state(gp: _XINPUT_GAMEPAD, bat_pct: Optional[int], charging: b
         battery_charging=charging,
         tab_prev=bool(buttons & _XINPUT_GAMEPAD_LEFT_SHOULDER),
         tab_next=bool(buttons & _XINPUT_GAMEPAD_RIGHT_SHOULDER),
+        guide_pressed=bool(buttons & _XINPUT_GAMEPAD_GUIDE),
     )
 
 
@@ -1734,6 +1861,7 @@ class _NavState:
     prev_back: bool = False
     prev_tab_prev: bool = False
     prev_tab_next: bool = False
+    prev_guide: bool = False
     active_dir: Optional[str] = None
     dir_next_repeat: float = 0.0
     suppress_nav_until_release: bool = False
@@ -1790,11 +1918,15 @@ class GamepadMonitor(QObject):
         self._last_xinput_bat_read = 0.0
         self._last_xinput_scan_mono = 0.0
         self._last_hid_liveness_mono = 0.0
+        self._last_guide_trigger_mono = 0.0
 
         self._audio_lock = threading.Lock()
         self._audio_query_running = False
 
-        self._hotplug_listener = _DeviceChangeListener(self._on_win32_device_change)
+        self._hotplug_listener = _DeviceChangeListener(
+            self._on_win32_device_change,
+            on_guide_pressed=self._on_raw_guide_pressed,
+        )
         self._hotplug_debounce = QTimer(self)
         self._hotplug_debounce.setSingleShot(True)
         self._hotplug_debounce.setInterval(HOTPLUG_DEBOUNCE_MS)
@@ -1882,7 +2014,15 @@ class GamepadMonitor(QObject):
         self._bt_devices_by_key.clear()
         self._bt_baseline_ready = False
         self._primary_controller_key = None
+        self._last_guide_trigger_mono = 0.0
         self._hotplug_listener.stop()
+
+    def _on_raw_guide_pressed(self) -> None:
+        now = time.monotonic()
+        if (now - self._last_guide_trigger_mono) < _GUIDE_DEBOUNCE_SEC:
+            return
+        self._last_guide_trigger_mono = now
+        QTimer.singleShot(0, self.combo_triggered.emit)
 
     @Slot(bool)
     def set_navigation_mode(self, enabled: bool) -> None:
@@ -2262,6 +2402,13 @@ class GamepadMonitor(QObject):
             self._primary_controller_key = key
 
         st = self._nav_states.setdefault(key, _NavState())
+        if inp.guide_pressed and not st.prev_guide:
+            if (now - self._last_guide_trigger_mono) >= _GUIDE_DEBOUNCE_SEC:
+                self._last_guide_trigger_mono = now
+                st.suppress_nav_until_release = True
+                self.combo_triggered.emit()
+        st.prev_guide = inp.guide_pressed
+
         if inp.combo_held:
             if st.combo_hold_start is None:
                 st.combo_hold_start = now

@@ -540,16 +540,30 @@ class LiquidGlassRenderer:
                 painter.setPen(QPen(spec, 1.15))
                 painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
             else:
-                bg_color = QColor(theme.pill_bg if is_compact else theme.window_bg)
-                painter.fillPath(clip_path, bg_color)
+                if theme.is_album_aura:
+                    # OLED Dinámico: fondo negro puro absoluto (#000000) con borde reactivo del álbum
+                    painter.fillPath(clip_path, QColor(0, 0, 0, 255))
+                    edge = QLinearGradient(rect.topLeft(), rect.bottomRight())
+                    c1 = QColor(self._aura_primary).lighter(135)
+                    c1.setAlpha(155 if aura_strength >= 0.4 else 85)
+                    c2 = QColor(self._aura_secondary).lighter(130)
+                    c2.setAlpha(125 if aura_strength >= 0.4 else 65)
+                    edge.setColorAt(0.0, c1)
+                    edge.setColorAt(1.0, c2)
+                    painter.setPen(QPen(edge, 1.25))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+                else:
+                    bg_color = QColor(theme.pill_bg if is_compact else theme.window_bg)
+                    painter.fillPath(clip_path, bg_color)
 
-                border_col = QColor(theme.pill_border if is_compact else theme.border_color)
-                border_col.setAlpha(int(border_col.alpha() * (1.0 - oled_mix)))
-                painter.setPen(QPen(border_col, 1.15))
-                painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+                    border_col = QColor(theme.pill_border if is_compact else theme.border_color)
+                    border_col.setAlpha(int(border_col.alpha() * (1.0 - oled_mix)))
+                    painter.setPen(QPen(border_col, 1.15))
+                    painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
 
-        # Capa OLED con resplandor inferior del álbum mezclada suavemente por oled_mix
-        if oled_mix > 0.001 and is_compact:
+        # Capa OLED con resplandor inferior del álbum mezclada suavemente por oled_mix (omitida si ya es negro puro)
+        if oled_mix > 0.001 and is_compact and not (not theme.is_translucent and theme.is_album_aura):
             painter.save()
             painter.setOpacity(oled_mix)
             painter.setClipPath(clip_path)

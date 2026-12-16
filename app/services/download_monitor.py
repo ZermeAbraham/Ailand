@@ -1,11 +1,13 @@
-"""Monitor ligero de descargas (Chrome/Firefox y Steam) con 0% CPU en reposo."""
+"""Monitor dinámico de descargas (Chrome/Edge/Opera/Firefox y Steam) con 0% CPU en reposo."""
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import re
 import time
 import winreg
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -14,11 +16,105 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 
 log = logging.getLogger("ailand.downloads")
 
-_PARTIAL_SUFFIXES = (".crdownload", ".part", ".tmp")
+_PARTIAL_SUFFIXES = (".crdownload", ".part", ".tmp", ".opdownload")
 _IGNORE_FILES = {"desktop.ini", "thumbs.db"}
-_POLL_ACTIVE_MS = 750
+_POLL_ACTIVE_MS = 250
 _ACF_RE = re.compile(r'"([^"]+)"\s+"([^"]*)"')
 _VDF_PATH_RE = re.compile(r'"path"\s+"([^"]+)"', re.IGNORECASE)
+
+_FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004  # READ | WRITE | DELETE
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_NORMAL = 0x80
+_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+_kernel32_dl = ctypes.WinDLL("kernel32", use_last_error=True)
+_shell32_dl = ctypes.WinDLL("shell32", use_last_error=True)
+_ole32_dl = ctypes.WinDLL("ole32", use_last_error=True)
+
+_kernel32_dl.CreateFileW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HANDLE,
+]
+_kernel32_dl.CreateFileW.restype = wintypes.HANDLE
+
+_kernel32_dl.GetFileSizeEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_int64)]
+_kernel32_dl.GetFileSizeEx.restype = wintypes.BOOL
+
+_kernel32_dl.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32_dl.CloseHandle.restype = wintypes.BOOL
+
+
+class _KNOWN_GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+_FOLDERID_DOWNLOADS = _KNOWN_GUID(
+    0x374DE290,
+    0x123F,
+    0x4565,
+    (ctypes.c_ubyte * 8)(*bytes.fromhex("916439C4925E467B")),
+)
+
+
+def get_known_downloads_dir() -> Path:
+    """Resuelve FOLDERID_Downloads vía SHGetKnownFolderPath (con fallback seguro)."""
+    try:
+        ptr = wintypes.LPWSTR()
+        _shell32_dl.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_KNOWN_GUID),
+            wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.LPWSTR),
+        ]
+        _shell32_dl.SHGetKnownFolderPath.restype = ctypes.c_long
+        _ole32_dl.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        _ole32_dl.CoTaskMemFree.restype = None
+
+        hr = _shell32_dl.SHGetKnownFolderPath(ctypes.byref(_FOLDERID_DOWNLOADS), 0, None, ctypes.byref(ptr))
+        if hr == 0 and ptr:
+            try:
+                resolved = Path(ptr.value)
+                if resolved.exists():
+                    return resolved
+            finally:
+                _ole32_dl.CoTaskMemFree(ptr)
+    except Exception:
+        pass
+    return Path.home() / "Downloads"
+
+
+def get_live_file_size(path: Path) -> int:
+    """Lee bytes escritos en tiempo real mediante CreateFileW + GetFileSizeEx sin caché obsoleta de os.stat()."""
+    h = _kernel32_dl.CreateFileW(
+        str(path),
+        0,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_EXISTING,
+        _FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if h and h != _INVALID_HANDLE_VALUE:
+        try:
+            sz = ctypes.c_int64(0)
+            if _kernel32_dl.GetFileSizeEx(h, ctypes.byref(sz)):
+                return max(0, int(sz.value))
+        finally:
+            _kernel32_dl.CloseHandle(h)
+    try:
+        return max(0, int(path.stat().st_size))
+    except OSError:
+        return 0
 
 
 @dataclass
@@ -30,6 +126,7 @@ class DownloadProgress:
     total_mb: float
     speed_mbps: float
     active: bool = True
+    completed: bool = False
 
 
 def parse_steam_acf(text: str) -> Optional[dict[str, object]]:
@@ -107,7 +204,7 @@ def discover_steam_libraries() -> list[Path]:
 
 
 class DownloadMonitorService(QObject):
-    """Detecta descargas activas en Chrome y Steam con 0% CPU cuando no hay descargas."""
+    """Detecta descargas activas en navegadores y Steam (250ms activo, 0% en reposo/Gamer)."""
 
     download_updated = Signal(object)  # Optional[DownloadProgress]
     file_downloaded = Signal(str)      # Ruta final de descarga completada en Descargas
@@ -119,7 +216,7 @@ class DownloadMonitorService(QObject):
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
-        self._downloads_dir = downloads_dir or (Path.home() / "Downloads")
+        self._downloads_dir = downloads_dir or get_known_downloads_dir()
         self._steam_dirs = steam_dirs if steam_dirs is not None else discover_steam_libraries()
         self._suspended = False
 
@@ -130,14 +227,22 @@ class DownloadMonitorService(QObject):
         self._poll_timer.setInterval(_POLL_ACTIVE_MS)
         self._poll_timer.timeout.connect(self._scan_active)
 
+        self._completed_clear_timer = QTimer(self)
+        self._completed_clear_timer.setSingleShot(True)
+        self._completed_clear_timer.timeout.connect(self._clear_completed_banner)
+
         self._known_files: set[str] = set()
         self._emitted_files: set[str] = set()
-        self._had_partial = False
-        self._last_partial_mono = 0.0
         self._prev_sample: dict[str, tuple[int, float]] = {}
+        self._speed_ema: dict[str, float] = {}
         self._current_progress: Optional[DownloadProgress] = None
+        self._completed_until: float = 0.0
 
         self._setup_watchers()
+
+    @property
+    def is_suspended(self) -> bool:
+        return self._suspended
 
     def _setup_watchers(self) -> None:
         watch_paths: list[str] = []
@@ -156,22 +261,40 @@ class DownloadMonitorService(QObject):
             self._watcher.addPaths(watch_paths)
 
     def set_game_suspended(self, suspended: bool) -> None:
-        self._suspended = bool(suspended)
+        sus = bool(suspended)
+        if self._suspended == sus:
+            return
+        self._suspended = sus
         if self._suspended:
             self._poll_timer.stop()
+            self._completed_clear_timer.stop()
+            self._completed_until = 0.0
+            self._prev_sample.clear()
+            self._speed_ema.clear()
+            dirs = self._watcher.directories()
+            if dirs:
+                self._watcher.removePaths(dirs)
             if self._current_progress is not None:
                 self._current_progress = None
                 self.download_updated.emit(None)
         else:
+            self._setup_watchers()
             self._scan_active()
 
     def stop(self) -> None:
         self._poll_timer.stop()
+        self._completed_clear_timer.stop()
         dirs = self._watcher.directories()
         if dirs:
             self._watcher.removePaths(dirs)
 
-    def _on_dir_changed(self, path: str) -> None:
+    def _clear_completed_banner(self) -> None:
+        self._completed_until = 0.0
+        if self._current_progress is not None and self._current_progress.completed:
+            self._current_progress = None
+            self.download_updated.emit(None)
+
+    def _on_dir_changed(self, _path: str) -> None:
         if self._suspended:
             return
         self._check_completed_downloads()
@@ -181,7 +304,6 @@ class DownloadMonitorService(QObject):
         if not self._downloads_dir.exists():
             return
         now_files: set[str] = set()
-        partials_now = False
         try:
             entries = list(self._downloads_dir.iterdir())
         except OSError:
@@ -195,29 +317,34 @@ class DownloadMonitorService(QObject):
                 if low_name in _IGNORE_FILES or low_name.startswith("."):
                     continue
                 if any(low_name.endswith(suf) for suf in _PARTIAL_SUFFIXES):
-                    partials_now = True
                     continue
-                sp = str(p)
-                now_files.add(sp)
+                now_files.add(str(p))
             except OSError:
                 continue
-
-        if partials_now:
-            self._had_partial = True
-            self._last_partial_mono = time.monotonic()
 
         new_files = sorted(now_files - self._known_files)
         for sp in new_files:
             p = Path(sp)
-            try:
-                size = p.stat().st_size
-            except OSError:
-                size = 0
+            size = get_live_file_size(p)
             if size <= 0:
                 continue
             self._known_files.add(sp)
             if sp not in self._emitted_files:
                 self._emitted_files.add(sp)
+                done_dl = DownloadProgress(
+                    source="chrome",
+                    name=p.name,
+                    progress=1.0,
+                    downloaded_mb=round(size / (1024.0 * 1024.0), 1),
+                    total_mb=round(size / (1024.0 * 1024.0), 1),
+                    speed_mbps=0.0,
+                    active=True,
+                    completed=True,
+                )
+                self._current_progress = done_dl
+                self._completed_until = time.monotonic() + 2.2
+                self.download_updated.emit(done_dl)
+                self._completed_clear_timer.start(2200)
                 self.file_downloaded.emit(sp)
 
         self._known_files &= now_files
@@ -239,14 +366,12 @@ class DownloadMonitorService(QObject):
                 if st.st_mtime >= best_mtime:
                     best_mtime = st.st_mtime
                     best_file = p
-                    best_size = int(st.st_size)
+                    best_size = get_live_file_size(p)
         except OSError:
             return None
 
         if best_file is None:
             return None
-        self._had_partial = True
-        self._last_partial_mono = now
         key = f"chrome:{best_file.name}"
         speed_mbps = self._compute_speed_mbps(key, best_size, now)
         clean_name = best_file.name
@@ -255,15 +380,16 @@ class DownloadMonitorService(QObject):
                 clean_name = clean_name[: -len(suf)]
                 break
         if clean_name.lower().startswith("unconfirmed "):
-            clean_name = "Descarga Chrome"
+            clean_name = "Descarga navegador"
         return DownloadProgress(
             source="chrome",
-            name=clean_name or "Descarga Chrome",
+            name=clean_name or "Descarga navegador",
             progress=None,
             downloaded_mb=round(best_size / (1024.0 * 1024.0), 1),
             total_mb=0.0,
             speed_mbps=speed_mbps,
             active=True,
+            completed=False,
         )
 
     def _scan_steam_download(self, now: float) -> Optional[DownloadProgress]:
@@ -311,6 +437,7 @@ class DownloadMonitorService(QObject):
                     total_mb=round(tot_b / (1024.0 * 1024.0), 1),
                     speed_mbps=speed_mbps,
                     active=True,
+                    completed=False,
                 )
         return None
 
@@ -318,12 +445,16 @@ class DownloadMonitorService(QObject):
         prev = self._prev_sample.get(key)
         self._prev_sample[key] = (current_bytes, now)
         if prev is None:
-            return 0.0
+            return self._speed_ema.get(key, 0.0)
         dt = now - prev[1]
         if dt <= 0.05:
-            return 0.0
+            return self._speed_ema.get(key, 0.0)
         delta_b = max(0, current_bytes - prev[0])
-        return round((delta_b / (1024.0 * 1024.0)) / dt, 1)
+        inst = (delta_b / (1024.0 * 1024.0)) / dt
+        old = self._speed_ema.get(key, inst)
+        ema = old * 0.55 + inst * 0.45 if delta_b > 0 else old * 0.80
+        self._speed_ema[key] = round(ema, 1)
+        return self._speed_ema[key]
 
     def _scan_active(self) -> None:
         if self._suspended:
@@ -333,6 +464,8 @@ class DownloadMonitorService(QObject):
         active = self._scan_steam_download(now) or self._scan_chrome_download(now)
 
         if active is not None:
+            self._completed_clear_timer.stop()
+            self._completed_until = 0.0
             if not self._poll_timer.isActive():
                 self._poll_timer.start()
             self._current_progress = active
@@ -341,6 +474,9 @@ class DownloadMonitorService(QObject):
             if self._poll_timer.isActive():
                 self._poll_timer.stop()
             self._prev_sample.clear()
+            self._speed_ema.clear()
+            if self._completed_until > now and self._current_progress is not None and self._current_progress.completed:
+                return
             if self._current_progress is not None:
                 self._current_progress = None
                 self.download_updated.emit(None)

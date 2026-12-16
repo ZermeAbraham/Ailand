@@ -82,6 +82,7 @@ class NotificationService(QObject):
 
     _raw_system_toast = Signal(str, str, str)  # source_app, title, body
     _raw_listener_status = Signal(str, bool)
+    raw_toast_with_aumid = Signal(str, str, str, str)  # aumid, app_name, title, body
 
     def shutdown(self) -> None:
         self._stop_flag = True
@@ -292,9 +293,12 @@ class NotificationService(QObject):
 
         def _extract_and_emit(n) -> None:
             app_name = "Windows"
+            aumid = ""
             try:
-                if n.app_info and n.app_info.display_info:
-                    app_name = n.app_info.display_info.display_name or "Windows"
+                if n.app_info:
+                    aumid = str(getattr(n.app_info, "app_user_model_id", "") or "")
+                    if n.app_info.display_info:
+                        app_name = n.app_info.display_info.display_name or "Windows"
             except Exception:
                 pass
 
@@ -316,6 +320,8 @@ class NotificationService(QObject):
 
             if app_name.lower() != "ailand":
                 self._raw_system_toast.emit(app_name, title, body)
+                if not self._game_suspended:
+                    self.raw_toast_with_aumid.emit(aumid, app_name, title, body)
 
         # Sembrar notificaciones previas una sola vez
         try:

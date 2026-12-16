@@ -23,6 +23,7 @@ from app.config import (
     HOTKEY_ID_DISP_5,
     HOTKEY_ID_GEMINI_QUICK,
     HOTKEY_ID_ORB_MODE,
+    HOTKEY_ID_PERF_OVERLAY,
     HOTKEY_ID_SCREENSHOT,
     HOTKEY_ID_UI_MODE,
     LOCK_FILE,
@@ -59,11 +60,12 @@ def _qt_message_handler(mode, _ctx, message: str) -> None:
         log.error("Qt: %s", message)
 
 
-def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, dict[int, bool]]:
+def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, bool, dict[int, bool]]:
     ok_shot = False
     ok_quick = False
     ok_ui = False
     ok_orb = False
+    ok_overlay = False
     disp_ok: dict[int, bool] = {}
     try:
         # Alt + Shift + S (0x4005 = MOD_ALT|MOD_SHIFT|MOD_NOREPEAT, 0x53 = 'S')
@@ -85,6 +87,11 @@ def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, dict[int, bool
         ok_orb = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE, 0x4003, 0x42))
     except Exception:
         pass
+    try:
+        # Ctrl + Alt + O (0x4F = 'O')
+        ok_overlay = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_PERF_OVERLAY, 0x4003, 0x4F))
+    except Exception:
+        pass
     # Ctrl + Alt + Shift + 1..5 (0x4007 = MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT, '1'..'5' = 0x31..0x35)
     for offset, hk_id in enumerate(
         (HOTKEY_ID_DISP_1, HOTKEY_ID_DISP_2, HOTKEY_ID_DISP_3, HOTKEY_ID_DISP_4, HOTKEY_ID_DISP_5)
@@ -95,7 +102,7 @@ def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, dict[int, bool
             )
         except Exception:
             disp_ok[hk_id] = False
-    return ok_shot, ok_quick, ok_ui, ok_orb, disp_ok
+    return ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok
 
 
 def _unregister_hotkeys(
@@ -104,6 +111,7 @@ def _unregister_hotkeys(
     ok_quick: bool,
     ok_ui: bool,
     ok_orb: bool,
+    ok_overlay: bool = False,
     disp_ok: Optional[dict[int, bool]] = None,
 ) -> None:
     try:
@@ -115,6 +123,8 @@ def _unregister_hotkeys(
             ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_UI_MODE)
         if ok_orb:
             ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE)
+        if ok_overlay:
+            ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_PERF_OVERLAY)
         if disp_ok:
             for hk_id, registered in disp_ok.items():
                 if registered:
@@ -233,10 +243,11 @@ def main() -> int:
         island.toggle_ui_mode,
         island.toggle_orb_mode,
         on_switch_display_profile=island.switch_display_profile,
+        on_toggle_perf_overlay=island.toggle_perf_overlay,
     )
     app.installNativeEventFilter(hotkey_filter)
     hwnd = int(island.winId())
-    ok_shot, ok_quick, ok_ui, ok_orb, disp_ok = _register_hotkeys(hwnd)
+    ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok = _register_hotkeys(hwnd)
     if not ok_shot:
         log.info("Atajo global Alt+Shift+S ocupado; captura disponible desde UI/Bandeja.")
     if not ok_quick:
@@ -255,6 +266,8 @@ def main() -> int:
     act_orb.triggered.connect(island.toggle_orb_mode)
     act_game_bar = menu.addAction("Modo Gamer / Game Bar")
     act_game_bar.triggered.connect(island.toggle_game_bar)
+    act_overlay = menu.addAction("Overlay Rendimiento (Ctrl+Alt+O)")
+    act_overlay.triggered.connect(island.toggle_perf_overlay)
     disp_menu = menu.addMenu("Perfiles de Pantalla")
     for p_label, p_key in (
         ("Modo Sillón TV (Ctrl+Alt+Shift+3)", "tv_couch"),
@@ -293,7 +306,7 @@ def main() -> int:
     menu.addSeparator()
 
     def _quit_app() -> None:
-        _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, disp_ok)
+        _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok)
         island.shutdown()
         tray.hide()
         lock.unlock()
@@ -314,9 +327,9 @@ def main() -> int:
     ):
         QTimer.singleShot(350, _open_onboarding)
 
-    log.info("Ailand v3.3 iniciado correctamente.")
+    log.info("Ailand v3.4 iniciado correctamente.")
     exit_code = app.exec()
-    _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, disp_ok)
+    _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok)
     island.shutdown()
     lock.unlock()
     return exit_code

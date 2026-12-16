@@ -88,6 +88,7 @@ class GamerHubWidget(QWidget):
         on_focus_media_app: Optional[Callable[[], None]] = None,
         on_open_desktop_hub: Optional[Callable[[], None]] = None,
         on_launch_game: Optional[Callable[[object], None]] = None,
+        on_toggle_perf_overlay: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -101,6 +102,7 @@ class GamerHubWidget(QWidget):
         self._on_focus_media_app = on_focus_media_app
         self._on_open_desktop_hub = on_open_desktop_hub
         self._on_launch_game = on_launch_game
+        self._on_toggle_perf_overlay = on_toggle_perf_overlay
         self._games_entries: list = []
 
         self._theme: Optional[ThemeSpec] = None
@@ -221,89 +223,138 @@ class GamerHubWidget(QWidget):
     # ── Construcción de pestañas ─────────────────────────────────────────────
     def _build_perf_page(self) -> None:
         page = QWidget(self.stack)
-        vl = QVBoxLayout(page)
-        vl.setContentsMargins(0, 0, 0, 0)
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+
+        self.perf_scroll = QScrollArea(page)
+        self.perf_scroll.setWidgetResizable(True)
+        self.perf_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sc_body = QWidget(self.perf_scroll)
+        vl = QVBoxLayout(sc_body)
+        vl.setContentsMargins(0, 0, 4, 4)
         vl.setSpacing(8)
 
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(8)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        grid.setRowStretch(0, 1)
-        grid.setRowStretch(1, 1)
+        # ── 1) Tarjetas térmicas destacadas (GPU & CPU) ───────────────────────
+        thermals_row = QHBoxLayout()
+        thermals_row.setSpacing(8)
+        self._temp_badges: dict[str, QLabel] = {}
+        self._temp_status_lbls: dict[str, QLabel] = {}
+        self._temp_detail_lbls: dict[str, QLabel] = {}
+        self._temp_cards: dict[str, QFrame] = {}
+
+        for key, hdr_txt, sub_init in (
+            ("gpu", "TÉRMICA GPU", "Hotspot --°C · --W"),
+            ("cpu", "TÉRMICA CPU", "Sensor Windows / carga"),
+        ):
+            tcard = QFrame(sc_body)
+            tcard.setObjectName("CardAlt")
+            tcl = QVBoxLayout(tcard)
+            tcl.setContentsMargins(12, 9, 12, 9)
+            tcl.setSpacing(4)
+
+            top_t = QHBoxLayout()
+            hlbl = QLabel(hdr_txt, tcard)
+            hlbl.setObjectName("Muted")
+            st_lbl = QLabel("Óptima", tcard)
+            st_lbl.setObjectName("Badge")
+            top_t.addWidget(hlbl)
+            top_t.addStretch()
+            top_t.addWidget(st_lbl)
+            tcl.addLayout(top_t)
+
+            big_lbl = QLabel("--°C", tcard)
+            big_lbl.setStyleSheet("font-size: 24px; font-weight: 800;")
+            det_lbl = QLabel(sub_init, tcard)
+            det_lbl.setObjectName("Muted")
+            tcl.addWidget(big_lbl)
+            tcl.addWidget(det_lbl)
+
+            self._temp_cards[key] = tcard
+            self._temp_badges[key] = big_lbl
+            self._temp_status_lbls[key] = st_lbl
+            self._temp_detail_lbls[key] = det_lbl
+            thermals_row.addWidget(tcard, 1)
+
+        vl.addLayout(thermals_row)
+
+        # ── 2) Barras detalladas de uso y memoria ────────────────────────────
+        mem_card = QFrame(sc_body)
+        mem_card.setObjectName("Card")
+        ml = QVBoxLayout(mem_card)
+        ml.setContentsMargins(12, 10, 12, 10)
+        ml.setSpacing(7)
 
         self._metric_rows: dict[str, tuple[QLabel, QProgressBar, QLabel]] = {}
-        self._temp_badges: dict[str, QLabel] = {}
-        specs = (
-            ("gpu", "GPU", 0, 0),
-            ("cpu", "CPU", 0, 1),
-            ("vram", "VRAM", 1, 0),
-            ("ram", "RAM", 1, 1),
-        )
-        for key, title, row, col in specs:
-            card = QFrame(page)
-            card.setObjectName("CardAlt")
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(12, 9, 12, 9)
-            cl.setSpacing(6)
-
-            top = QHBoxLayout()
-            lbl = QLabel(title, card)
-            lbl.setObjectName("TitleMd")
-            top.addWidget(lbl)
-            if key in ("gpu", "cpu"):
-                t_badge = QLabel("--°C", card)
-                t_badge.setObjectName("Badge")
-                self._temp_badges[key] = t_badge
-                top.addWidget(t_badge)
-            top.addStretch()
-            val = QLabel("0%", card)
-            val.setObjectName("Subtitle")
-            top.addWidget(val)
-            cl.addLayout(top)
-
-            bar = QProgressBar(card)
+        for key, title in (("gpu", "Uso GPU"), ("cpu", "Uso CPU"), ("vram", "VRAM"), ("ram", "RAM")):
+            row_l = QVBoxLayout()
+            row_l.setSpacing(3)
+            hdr_r = QHBoxLayout()
+            lbl = QLabel(title, mem_card)
+            lbl.setObjectName("Subtitle")
+            val = QLabel("0%", mem_card)
+            val.setObjectName("TitleMd")
+            hdr_r.addWidget(lbl)
+            hdr_r.addStretch()
+            hdr_r.addWidget(val)
+            bar = QProgressBar(mem_card)
             bar.setRange(0, 100)
             bar.setValue(0)
             bar.setTextVisible(False)
-            bar.setFixedHeight(8)
-            cl.addWidget(bar)
-
+            bar.setFixedHeight(7)
+            row_l.addLayout(hdr_r)
+            row_l.addWidget(bar)
+            ml.addLayout(row_l)
             self._metric_rows[key] = (lbl, bar, val)
-            grid.addWidget(card, row, col)
 
-        vl.addLayout(grid, 1)
+        vl.addWidget(mem_card)
+        vl.addStretch()
+        self.perf_scroll.setWidget(sc_body)
+        outer.addWidget(self.perf_scroll, 1)
 
+        # ── 3) Pie con FPS, Overlay (Ctrl+Alt+O) y Playnite ─────────────────
         footer_card = QFrame(page)
         footer_card.setObjectName("Card")
         fl = QHBoxLayout(footer_card)
-        fl.setContentsMargins(12, 8, 12, 8)
-        fl.setSpacing(10)
+        fl.setContentsMargins(12, 7, 12, 7)
+        fl.setSpacing(8)
 
         stat_col = QVBoxLayout()
-        stat_col.setSpacing(2)
+        stat_col.setSpacing(1)
         self.perf_fps_lbl = QLabel("-- FPS • -- Hz", footer_card)
         self.perf_fps_lbl.setObjectName("TitleMd")
-        self.perf_footer_lbl = QLabel("GPU --°C • Hotspot --°C • CPU --°C", footer_card)
+        self.perf_footer_lbl = QLabel("GPU • Clocks & Energía", footer_card)
         self.perf_footer_lbl.setObjectName("Muted")
         stat_col.addWidget(self.perf_fps_lbl)
         stat_col.addWidget(self.perf_footer_lbl)
 
-        self.btn_playnite = QPushButton("Abrir Playnite", footer_card)
+        self.btn_perf_overlay = QPushButton("Overlay (Ctrl+Alt+O)", footer_card)
+        self.btn_perf_overlay.setObjectName("ChipBtn")
+        self.btn_perf_overlay.setCheckable(True)
+        self.btn_perf_overlay.setFixedHeight(28)
+        self.btn_perf_overlay.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        if self._on_toggle_perf_overlay is not None:
+            self.btn_perf_overlay.clicked.connect(self._on_toggle_perf_overlay)
+        else:
+            self.btn_perf_overlay.setVisible(False)
+
+        self.btn_playnite = QPushButton("Playnite", footer_card)
         self.btn_playnite.setObjectName("ChipBtn")
-        self.btn_playnite.setFixedHeight(30)
+        self.btn_playnite.setFixedHeight(28)
         self.btn_playnite.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_playnite.clicked.connect(self._on_open_playnite)
 
         fl.addLayout(stat_col, 1)
+        fl.addWidget(self.btn_perf_overlay)
         fl.addWidget(self.btn_playnite)
-        vl.addWidget(footer_card)
+        outer.addWidget(footer_card)
 
         self._tab_indices["perf"] = self.stack.addWidget(page)
-        self._tab_nav_entries["perf"] = [
-            (self.btn_playnite, self._on_open_playnite),
-        ]
+        nav_perf = []
+        if self._on_toggle_perf_overlay is not None:
+            nav_perf.append((self.btn_perf_overlay, self._on_toggle_perf_overlay))
+        nav_perf.append((self.btn_playnite, self._on_open_playnite))
+        self._tab_nav_entries["perf"] = nav_perf
 
     def _build_games_page(self) -> None:
         page = QWidget(self.stack)
@@ -743,6 +794,15 @@ class GamerHubWidget(QWidget):
         nxt = self.TABS_ORDER[(idx + delta) % len(self.TABS_ORDER)]
         self.switch_tab(nxt)
 
+    def set_perf_overlay_active(self, active: bool) -> None:
+        is_on = bool(active)
+        if hasattr(self, "btn_perf_overlay") and self.btn_perf_overlay is not None:
+            self.btn_perf_overlay.setChecked(is_on)
+            self.btn_perf_overlay.setText("Overlay ON (Ctrl+Alt+O)" if is_on else "Overlay (Ctrl+Alt+O)")
+            self.btn_perf_overlay.setProperty("active", is_on)
+            self.btn_perf_overlay.style().unpolish(self.btn_perf_overlay)
+            self.btn_perf_overlay.style().polish(self.btn_perf_overlay)
+
     def _focus_media_target(self) -> None:
         if self._on_focus_media_app is not None:
             self._on_focus_media_app()
@@ -859,12 +919,29 @@ class GamerHubWidget(QWidget):
         gpu_hot = m.get("gpu_hotspot_temp_c")
         vram_p = float(m.get("vram_percent") or 0.0)
         ram_p = float(m.get("ram_percent") or 0.0)
+        vram_used = m.get("vram_used_mb")
+        vram_tot = m.get("vram_total_mb")
+        ram_used = m.get("ram_used_mb")
+        ram_tot = m.get("ram_total_mb")
+        fan_rpm = m.get("gpu_fan_rpm")
+        gpu_clk = m.get("gpu_clock_mhz")
+        pwr = m.get("gpu_power_w")
 
+        vram_txt = (
+            f"{float(vram_used) / 1024.0:.1f} / {float(vram_tot) / 1024.0:.0f} GB ({vram_p:.0f}%)"
+            if isinstance(vram_used, (int, float)) and isinstance(vram_tot, (int, float)) and float(vram_tot) > 0
+            else f"{vram_p:.0f}%"
+        )
+        ram_txt = (
+            f"{float(ram_used) / 1024.0:.1f} / {float(ram_tot) / 1024.0:.0f} GB ({ram_p:.0f}%)"
+            if isinstance(ram_used, (int, float)) and isinstance(ram_tot, (int, float)) and float(ram_tot) > 0
+            else f"{ram_p:.0f}%"
+        )
         rows_data = {
             "cpu": (cpu_p, f"{cpu_p:.0f}%"),
             "gpu": (gpu_p, f"{gpu_p:.0f}%"),
-            "vram": (vram_p, f"{vram_p:.0f}%"),
-            "ram": (ram_p, f"{ram_p:.0f}%"),
+            "vram": (vram_p, vram_txt),
+            "ram": (ram_p, ram_txt),
         }
         for key, (pct, txt) in rows_data.items():
             _lbl, bar, val = self._metric_rows[key]
@@ -882,29 +959,55 @@ class GamerHubWidget(QWidget):
                 f"QProgressBar::chunk {{ background: {bar_col}; border-radius: 4px; }}"
             )
 
-        def _style_temp_badge(badge: Optional[QLabel], t_val: object, warn_t: float, crit_t: float) -> None:
-            if badge is None:
+        def _update_thermal_card(
+            key: str,
+            temp_val: object,
+            warn_t: float,
+            crit_t: float,
+            detail_txt: str,
+        ) -> None:
+            big = self._temp_badges.get(key)
+            st = self._temp_status_lbls.get(key)
+            det = self._temp_detail_lbls.get(key)
+            card = self._temp_cards.get(key)
+            if det is not None:
+                det.setText(detail_txt)
+            if temp_val is None:
+                if big is not None:
+                    big.setText("N/D °C")
+                    big.setStyleSheet("font-size: 22px; font-weight: 800; color: #94A3B8;")
+                if st is not None:
+                    st.setText("Sin sensor")
+                    st.setStyleSheet("background: rgba(255,255,255,14); color: #9CA3AF; border-radius: 6px; padding: 2px 7px; font-weight: 700; font-size: 10px;")
+                if card is not None:
+                    card.setStyleSheet("")
                 return
-            if t_val is None:
-                badge.setText("N/D °C")
-                badge.setStyleSheet(
-                    "background: rgba(255,255,255,14); color: #9CA3AF; border-radius: 6px; padding: 1px 6px; font-weight: 700; font-size: 11px;"
-                )
-                return
-            tf = float(t_val)
-            badge.setText(f"{tf:.0f}°C")
+            tf = float(temp_val)
             if tf >= crit_t:
-                bg, fg = "rgba(239,68,68,55)", "#FCA5A5"
+                fg, st_txt, brd = "#F87171", "ALTA", "rgba(239,68,68,140)"
+                bg_badge, bg_card = "rgba(239,68,68,55)", "rgba(239,68,68,20)"
             elif tf >= warn_t:
-                bg, fg = "rgba(245,158,11,50)", "#FCD34D"
+                fg, st_txt, brd = "#FBBF24", "Cálida", "rgba(245,158,11,130)"
+                bg_badge, bg_card = "rgba(245,158,11,48)", "rgba(245,158,11,16)"
             else:
-                bg, fg = "rgba(34,197,94,42)", "#86EFAC"
-            badge.setStyleSheet(
-                f"background: {bg}; color: {fg}; border-radius: 6px; padding: 1px 6px; font-weight: 700; font-size: 11px;"
-            )
+                fg, st_txt, brd = "#4ADE80", "Óptima", "rgba(34,197,94,110)"
+                bg_badge, bg_card = "rgba(34,197,94,42)", "rgba(34,197,94,14)"
+            if big is not None:
+                big.setText(f"{tf:.0f}°C")
+                big.setStyleSheet(f"font-size: 24px; font-weight: 800; color: {fg};")
+            if st is not None:
+                st.setText(st_txt)
+                st.setStyleSheet(f"background: {bg_badge}; color: {fg}; border-radius: 6px; padding: 2px 7px; font-weight: 700; font-size: 10px;")
+            if card is not None:
+                card.setStyleSheet(f"QFrame#CardAlt {{ background-color: {bg_card}; border: 1px solid {brd}; border-radius: 12px; }}")
 
-        _style_temp_badge(self._temp_badges.get("gpu"), gpu_t, 72.0, 85.0)
-        _style_temp_badge(self._temp_badges.get("cpu"), cpu_t, 75.0, 90.0)
+        gpu_parts = [f"Hotspot {_fmt_opt(gpu_hot, '°C')}"]
+        if pwr is not None:
+            gpu_parts.append(f"{float(pwr):.0f}W")
+        if fan_rpm is not None:
+            gpu_parts.append(f"{int(fan_rpm)} RPM")
+        _update_thermal_card("gpu", gpu_t, 72.0, 85.0, " · ".join(gpu_parts))
+        _update_thermal_card("cpu", cpu_t, 75.0, 90.0, f"Carga {cpu_p:.0f}% • RAM {ram_p:.0f}%")
 
         fps = m.get("fps")
         hz = m.get("refresh_rate_hz")
@@ -913,10 +1016,9 @@ class GamerHubWidget(QWidget):
         self.perf_fps_lbl.setText(f"{fps_str} • {hz_str}")
 
         gname = str(m.get("gpu_name") or "GPU")
-        pwr = m.get("gpu_power_w")
-        hot_s = f" • Hotspot {_fmt_opt(gpu_hot, '°C')}" if gpu_hot is not None else ""
+        clk_s = f" • {int(gpu_clk)} MHz" if gpu_clk is not None else ""
         pwr_s = f" • {float(pwr):.0f}W" if pwr is not None else ""
-        self.perf_footer_lbl.setText(f"{gname[:22]} • GPU {_fmt_opt(gpu_t, '°C')}{hot_s}{pwr_s}")
+        self.perf_footer_lbl.setText(f"{gname[:24]}{clk_s}{pwr_s}")
 
     def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], theme: ThemeSpec) -> None:
         self._theme = theme

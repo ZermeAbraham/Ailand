@@ -23,6 +23,7 @@ class ShelfItem:
     name: str
     path: str
     preview_text: str = ""
+    temporary: bool = False
 
 
 class ShelfOcrService(QObject):
@@ -35,7 +36,7 @@ class ShelfOcrService(QObject):
         ensure_directories()
         self.items: list[ShelfItem] = []
 
-    def add_files(self, paths: list[str]) -> int:
+    def add_files(self, paths: list[str], temporary: bool = False) -> int:
         added = 0
         for p_str in paths:
             p = Path(p_str)
@@ -52,12 +53,22 @@ class ShelfOcrService(QObject):
                     kind=kind,
                     name=p.name,
                     path=str(p),
+                    temporary=bool(temporary),
                 ),
             )
             added += 1
         if added:
             self.shelf_changed.emit()
         return added
+
+    def clear_temporary(self) -> int:
+        """Elimina referencias temporales del Shelf al cerrar sin borrar descargas reales del usuario."""
+        before = len(self.items)
+        self.items = [it for it in self.items if not it.temporary]
+        removed = before - len(self.items)
+        if removed:
+            self.shelf_changed.emit()
+        return removed
 
     def add_image(self, image: QImage, name_prefix: str = "Recorte") -> Optional[ShelfItem]:
         if image.isNull():

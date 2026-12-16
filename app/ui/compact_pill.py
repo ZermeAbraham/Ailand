@@ -254,6 +254,7 @@ _TOAST_CATEGORY_STYLE: dict[str, tuple[str, str]] = {
     "warning": ("#EF4444", "alert"),
     "music": ("#C084FC", "music"),
     "clipboard": ("#5AC8FA", "clipboard"),
+    "otp": ("#F59E0B", "clipboard"),
     "shelf": ("#34D399", "shelf"),
     "info": ("#5AC8FA", "bell"),
 }
@@ -485,17 +486,21 @@ def paint_compact_pill_content(
     if download_info is not None and getattr(download_info, "active", False) and not gaming_mode:
         cy = inner.center().y() - 1.5
         dl_src = str(getattr(download_info, "source", "chrome"))
-        dl_col = QColor("#38BDF8" if dl_src == "steam" else "#34D399")
+        dl_done = bool(getattr(download_info, "completed", False))
+        dl_col = QColor("#34D399" if dl_done else ("#38BDF8" if dl_src == "steam" else "#34D399"))
         dl_px = draw_icon_pixmap("download", size=14, color=dl_col.name())
         painter.drawPixmap(int(inner.left()), int(cy - 7), dl_px)
 
         prog = getattr(download_info, "progress", None)
         dl_mb = float(getattr(download_info, "downloaded_mb", 0.0) or 0.0)
         spd = float(getattr(download_info, "speed_mbps", 0.0) or 0.0)
-        if prog is not None:
-            right_txt = f"{int(round(max(0.0, min(1.0, float(prog))) * 100))}%"
+        if dl_done:
+            right_txt = "100% ✓"
+        elif prog is not None:
+            pct_i = int(round(max(0.0, min(1.0, float(prog))) * 100))
+            right_txt = f"{pct_i}% · {spd:.1f}/s" if spd > 0.05 else f"{pct_i}%"
         elif spd > 0.05:
-            right_txt = f"{dl_mb:.0f}MB · {spd:.1f}/s"
+            right_txt = f"{dl_mb:.1f} MB · {spd:.1f} MB/s"
         else:
             right_txt = f"{dl_mb:.1f} MB"
 

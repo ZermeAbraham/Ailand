@@ -46,6 +46,7 @@ class ClipboardService(QObject):
         self.storage = storage
         self._clipboard = QGuiApplication.clipboard()
         self._ignore_hash: str = ""
+        self._suspended: bool = False
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(65)
@@ -70,13 +71,24 @@ class ClipboardService(QObject):
             pass
         return removed
 
+    def set_suspended(self, suspended: bool) -> None:
+        self._suspended = bool(suspended)
+        if self._suspended:
+            self._debounce.stop()
+
     def _on_data_changed(self) -> None:
+        if self._suspended:
+            return
         self._debounce.start()
 
     def _process_clipboard(self) -> None:
-        if self._clipboard is None:
+        if self._clipboard is None or self._suspended:
             return
         try:
+            from modules.otp_reader import is_clipboard_excluded_from_monitor
+
+            if is_clipboard_excluded_from_monitor():
+                return
             mime = self._clipboard.mimeData()
             if mime is None:
                 return

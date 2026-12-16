@@ -556,7 +556,7 @@ class SettingsTab(QWidget):
         th_lay.setContentsMargins(12, 12, 12, 12)
         th_lay.setSpacing(8)
         self._theme_cards: dict[str, QPushButton] = {}
-        for tid in ("album_aura", "liquid_glass", "obsidian", "minimal_slate", "minimal_snow"):
+        for tid in ("album_aura", "oled_dynamic", "liquid_glass", "obsidian", "minimal_slate", "minimal_snow"):
             spec = THEMES[tid]
             card_btn = QPushButton()
             card_btn.setObjectName("MacThemeTile")
@@ -781,6 +781,7 @@ class SettingsTab(QWidget):
             ("Consulta rápida Gemini / Conversor", "Ctrl + Alt + Espacio"),
             ("Alternar interfaz Completa / Minimalista", "Ctrl + Alt + V"),
             ("Modo Bolita (vinilo compacto)", "Ctrl + Alt + B"),
+            ("Overlay de rendimiento (anti-Adrenalin)", "Ctrl + Alt + O"),
             ("Capturar región de pantalla", "Alt + Shift + S"),
             ("Perfil Pantalla 1..5 (LG / Sam / TV / Dual / 3Mon)", "Ctrl + Alt + Shift + 1..5"),
             ("Cambiar pestaña / Mover barra", "Rueda / Alt + Arrastrar"),
@@ -895,6 +896,12 @@ class SettingsTab(QWidget):
 
     @staticmethod
     def _swatch_css(spec: ThemeSpec) -> str:
+        if spec.id == "oled_dynamic":
+            return (
+                "background: #000000; "
+                "border: 1.8px solid qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #C084FC, stop:1 #06B6D4); "
+                "border-radius: 6px;"
+            )
         if spec.is_album_aura:
             bg_css = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6D28D9, stop:0.5 #EC4899, stop:1 #06B6D4)"
         elif spec.is_translucent:

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Ailand"
-APP_VERSION = "3.3.0"
+APP_VERSION = "3.4.0"
 GITHUB_REPO = "ZermeAbraham/Ailand"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 USER_AGENT = f"Ailand-DynamicIsland/{APP_VERSION} (https://github.com/{GITHUB_REPO})"
@@ -116,6 +116,7 @@ HOTKEY_ID_DISP_2 = 1012        # Ctrl + Alt + Shift + 2 (Solo Samsung)
 HOTKEY_ID_DISP_3 = 1013        # Ctrl + Alt + Shift + 3 (Modo Sillón TV)
 HOTKEY_ID_DISP_4 = 1014        # Ctrl + Alt + Shift + 4 (Dual)
 HOTKEY_ID_DISP_5 = 1015        # Ctrl + Alt + Shift + 5 (3 Monitores)
+HOTKEY_ID_PERF_OVERLAY = 1016  # Ctrl + Alt + O (Overlay Rendimiento Adrenalin-lite)
 
 
 def ensure_directories() -> None:

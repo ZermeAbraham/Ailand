@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand v3.3.0."""
+"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand v3.4.0."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files
@@ -23,6 +23,7 @@ hidden_imports = sorted(
             "app.ui.notifications_tab",
             "app.ui.onboarding_dialog",
             "app.ui.game_bar_widget",
+            "app.ui.perf_overlay",
             "app.ui.mascot",
             "app.services.win32_windows",
             "app.services.updater_service",
@@ -32,6 +33,7 @@ hidden_imports = sorted(
             "modules.vram_guard",
             "modules.display_audio",
             "modules.game_library",
+            "modules.otp_reader",
         ]
     )
 )

@@ -143,6 +143,20 @@ class ProcessTelemetry:
             if fn is None:
                 fn = ctypes.windll.psapi.EmptyWorkingSet
             fn(wintypes.HANDLE(handle))
+            try:
+                k32.SetProcessWorkingSetSize.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_size_t,
+                    ctypes.c_size_t,
+                ]
+                k32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+                k32.SetProcessWorkingSetSize(
+                    wintypes.HANDLE(handle),
+                    ctypes.c_size_t(-1),
+                    ctypes.c_size_t(-1),
+                )
+            except Exception:
+                pass
         except Exception:
             pass
 

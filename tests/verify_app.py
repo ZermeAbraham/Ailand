@@ -28,6 +28,11 @@ from app.http_client import _build_url
 from app.services.audio_meter_service import AudioMeterService
 from app.services.clipboard_service import ClipboardService
 from app.services.converter_service import SmartConverterService
+from app.services.download_monitor import (
+    DownloadMonitorService,
+    _POLL_ACTIVE_MS,
+    get_live_file_size,
+)
 from app.services.gemini_service import GeminiService, build_gemini_payload
 from app.services.lyrics_service import LyricsService, parse_lrc
 from app.services.media_service import MediaSnapshot, _generate_demo_artwork, normalize_media_app_name
@@ -38,6 +43,7 @@ from app.services.system_monitor import is_heavy_game_exe, is_startup_enabled
 from app.services.telemetry_service import ProcessTelemetry
 from app.services.win32_windows import close_process_cleanly
 from app.storage import StorageManager
+from app.themes import get_theme
 from app.ui.compact_pill import resolve_compact_lyric_text
 from app.ui.island_window import IslandWindow
 from app.ui.motion import (
@@ -1512,6 +1518,163 @@ def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
     print("[PASS] Toasts 2-fases, MascotWidget, Juego sin bordes y Updater GitHub")
 
 
+def test_v34_features(tmp_dir: Path) -> None:
+    from modules.gamepad_monitor import (
+        GamepadMonitor,
+        _GUIDE_DEBOUNCE_SEC,
+        _XINPUT_GAMEPAD_GUIDE,
+        _UnifiedInput,
+        is_raw_consumer_home_report,
+    )
+    from modules.otp_reader import OtpReader, extract_otp_code, is_allowed_otp_source
+
+    # 1) OLED Dinámico theme
+    t_oled = get_theme("oled_dynamic", dynamic_accent="#FF55AA")
+    assert t_oled.window_bg == "#000000"
+    assert t_oled.pill_bg == "#000000"
+    assert not t_oled.is_translucent
+    assert t_oled.is_album_aura
+    assert t_oled.accent.lower() == "#ff55aa"
+
+    # 2) DownloadMonitor 250ms, CreateFileW live size, .opdownload & Shelf temporary
+    assert _POLL_ACTIVE_MS == 250
+    dl_dir = tmp_dir / "dl_v34"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    part_file = dl_dir / "video.mkv.opdownload"
+    part_file.write_bytes(b"A" * 262144)
+    assert get_live_file_size(part_file) == 262144
+
+    seen_dl: list[object] = []
+    dm = DownloadMonitorService(downloads_dir=dl_dir, steam_dirs=[])
+    dm.download_updated.connect(lambda p: seen_dl.append(p))
+    dm._scan_active()
+    QApplication.processEvents()
+    assert seen_dl and seen_dl[-1].active and "video.mkv" in seen_dl[-1].name
+    assert seen_dl[-1].downloaded_mb > 0.0
+    dm.stop()
+
+    perm_file = dl_dir / "perm.txt"
+    perm_file.write_text("keep", encoding="utf-8")
+    temp_file = dl_dir / "temp.zip"
+    temp_file.write_bytes(b"zip")
+    shelf = ShelfOcrService()
+    shelf.add_files([str(perm_file)], temporary=False)
+    shelf.add_files([str(temp_file)], temporary=True)
+    assert len(shelf.items) == 2
+    removed_tmp = shelf.clear_temporary()
+    assert removed_tmp == 1
+    assert len(shelf.items) == 1 and shelf.items[0].name == "perm.txt"
+
+    # 3) OTP Reader extraction, currency filtering & RAM wipe
+    assert is_allowed_otp_source("Chrome", "")
+    assert is_allowed_otp_source("Microsoft.YourPhone_8wekyb3d8bbwe!App", "")
+    assert not is_allowed_otp_source("EldenRing.exe", "")
+    assert extract_otp_code("Tu código de verificación es 482910", "") == "482910"
+    assert extract_otp_code("Compra aprobada por $1299 MXN", "") is None
+    assert extract_otp_code("Security 2FA code: AB123C", "") == "AB123C"
+
+    otp = OtpReader()
+    captured_otp: list[tuple[str, str, int]] = []
+    otp.otp_detected.connect(lambda c, a, t: captured_otp.append((c, a, t)))
+    otp.on_notification("Chrome", "Google Chrome", "Acceso", "Tu código OTP es 918273", require_login_foreground=False)
+    assert captured_otp and captured_otp[-1][0] == "918273"
+    assert otp.has_active_otp
+    otp.expire_and_wipe()
+    assert not otp.has_active_otp
+
+    # 4) Gamepad Guide 0x0400 + Raw Input AC Home + debounce
+    assert _XINPUT_GAMEPAD_GUIDE == 0x0400
+    assert _GUIDE_DEBOUNCE_SEC == 0.35
+    assert is_raw_consumer_home_report(bytes([0x0C, 0x23, 0x02]))
+    assert not is_raw_consumer_home_report(bytes([0x00, 0x01]))
+    gm = GamepadMonitor()
+    combo_hits: list[int] = []
+    gm.combo_triggered.connect(lambda: combo_hits.append(1))
+    inp = _UnifiedInput(
+        direction=None,
+        confirm=False,
+        back=False,
+        combo_held=False,
+        battery_percent=None,
+        battery_charging=False,
+        guide_pressed=True,
+    )
+    gm._nav_mode = False
+    gm._process_unified_input(key="x0", inp=inp, controller_name="GameSir Cyclone 2", transport="USB", now=10.0)
+    assert len(combo_hits) == 1
+    # Still held -> no repeat
+    gm._process_unified_input(key="x0", inp=inp, controller_name="GameSir Cyclone 2", transport="USB", now=10.05)
+    assert len(combo_hits) == 1
+    # Quick release + re-press within debounce -> still suppressed
+    inp_rel = _UnifiedInput(
+        direction=None,
+        confirm=False,
+        back=False,
+        combo_held=False,
+        battery_percent=None,
+        battery_charging=False,
+        guide_pressed=False,
+    )
+    gm._process_unified_input(key="x0", inp=inp_rel, controller_name="GameSir Cyclone 2", transport="USB", now=10.10)
+    gm._process_unified_input(key="x0", inp=inp, controller_name="GameSir Cyclone 2", transport="USB", now=10.15)
+    assert len(combo_hits) == 1
+    gm.stop()
+
+    # 5) Gamer Isolation, OLED Dinámico live accent & PerfOverlayWindow / Scrollable Thermal UI
+    db_path = tmp_dir / "v34_test.db"
+    st = StorageManager(db_path)
+    island = IslandWindow(st)
+    island.show()
+    QApplication.processEvents()
+    try:
+        island.set_theme("oled_dynamic")
+        assert island._theme_id == "oled_dynamic"
+        assert island._aura_enabled()
+        island._update_album_aura_from_art(_generate_demo_artwork())
+        assert island._theme.window_bg == "#000000"
+
+        island.toggle_perf_overlay()
+        assert island._perf_overlay_enabled and island._perf_overlay is not None
+        assert len(island._perf_overlay.children()) == 0
+        assert island._perf_overlay.isVisible()
+        assert island.vram_guard._live_hud
+        island.collapse()
+        assert island.vram_guard._live_hud
+
+        island.open_game_bar()
+        _wait_morph(island)
+        gb = island._game_bar_widget
+        assert gb is not None and hasattr(gb, "perf_scroll")
+        assert "gpu" in gb._temp_cards and "cpu" in gb._temp_cards
+        assert gb.btn_perf_overlay.isChecked()
+
+        island._on_gaming_mode_changed(True, "Cyberpunk 2077")
+        QApplication.processEvents()
+        assert island._gamer_isolated
+        assert island.notifications._game_suspended
+        assert island.otp_reader.is_suspended
+        assert island.download_monitor.is_suspended
+        assert island.clipboard._suspended
+        island.show_toast("Notificación", "Bloqueada en juego", category="otp", badge_text="OTP")
+        assert island._toast_category != "otp"
+
+        island.switch_to_desktop_mode()
+        island._on_gaming_mode_changed(False, "")
+        QApplication.processEvents()
+        assert not island._gamer_isolated
+        assert not island.notifications._game_suspended
+        assert not island.otp_reader.is_suspended
+        assert not island.download_monitor.is_suspended
+
+        island.toggle_perf_overlay()
+        assert not island._perf_overlay_enabled and island._perf_overlay is None
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+    print("[PASS] v3.4.0: Aislamiento Gamer, OLED Dinámico, Descargas 250ms, OTP, Guide y Overlay")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -1540,6 +1703,8 @@ def main() -> int:
         test_gaming_integration_and_fluidity(tmp_dir)
         gc.collect()
         test_v32_toasts_mascot_borderless_updater(tmp_dir)
+        gc.collect()
+        test_v34_features(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")
