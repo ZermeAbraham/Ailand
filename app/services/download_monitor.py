@@ -160,6 +160,111 @@ def parse_steam_acf(text: str) -> Optional[dict[str, object]]:
     }
 
 
+class _PROCESSENTRY32W_DL(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+class _IO_COUNTERS_DL(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+_kernel32_dl.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32_dl.OpenProcess.restype = wintypes.HANDLE
+_kernel32_dl.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.POINTER(_IO_COUNTERS_DL)]
+_kernel32_dl.GetProcessIoCounters.restype = wintypes.BOOL
+_kernel32_dl.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_kernel32_dl.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_kernel32_dl.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W_DL)]
+_kernel32_dl.Process32FirstW.restype = wintypes.BOOL
+_kernel32_dl.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W_DL)]
+_kernel32_dl.Process32NextW.restype = wintypes.BOOL
+
+
+def _find_steam_pid() -> Optional[int]:
+    snap = _kernel32_dl.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return None
+    try:
+        pe = _PROCESSENTRY32W_DL()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W_DL)
+        if not _kernel32_dl.Process32FirstW(snap, ctypes.byref(pe)):
+            return None
+        while True:
+            if str(pe.szExeFile).lower() == "steam.exe":
+                return int(pe.th32ProcessID)
+            if not _kernel32_dl.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    finally:
+        _kernel32_dl.CloseHandle(snap)
+    return None
+
+
+def get_steam_io_write_bytes(cached_pid: Optional[int] = None) -> tuple[Optional[int], Optional[int]]:
+    """Lee WriteTransferCount en tiempo real de steam.exe para progreso entre flushes de .acf."""
+    for candidate in (cached_pid, None):
+        pid = candidate if candidate is not None else _find_steam_pid()
+        if not pid:
+            continue
+        h = _kernel32_dl.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            continue
+        try:
+            cnt = _IO_COUNTERS_DL()
+            if _kernel32_dl.GetProcessIoCounters(h, ctypes.byref(cnt)):
+                return pid, int(cnt.WriteTransferCount)
+        finally:
+            _kernel32_dl.CloseHandle(h)
+    return None, None
+
+
+def compute_steam_live_metrics(
+    acf_downloaded: int,
+    acf_to_download: int,
+    acf_staged: int,
+    acf_to_stage: int,
+    accum_io_write: int,
+) -> tuple[Optional[float], float, float]:
+    """Combina los contadores del .acf de Steam con I/O en vivo de steam.exe."""
+    acc = max(0, int(accum_io_write))
+    dl_cur = max(0, int(acf_downloaded))
+    dl_tot = max(0, int(acf_to_download))
+    st_cur = max(0, int(acf_staged))
+    st_tot = max(0, int(acf_to_stage))
+
+    if st_tot > 0:
+        live_st = min(st_tot, st_cur + acc)
+        done = dl_tot > 0 and dl_cur >= dl_tot and st_cur >= st_tot
+        prog = 1.0 if done else max(0.0, min(0.995, live_st / float(st_tot)))
+        scale_ratio = (dl_tot / float(st_tot)) if dl_tot > 0 else 1.0
+        dl_bytes = (dl_tot * prog) if dl_tot > 0 else float(live_st)
+        return prog, round(dl_bytes / (1024.0 * 1024.0), 1), scale_ratio
+
+    if dl_tot > 0:
+        live_dl = min(dl_tot, dl_cur + acc)
+        prog = 1.0 if dl_cur >= dl_tot else max(0.0, min(0.995, live_dl / float(dl_tot)))
+        return prog, round(live_dl / (1024.0 * 1024.0), 1), 1.0
+
+    return None, round(acc / (1024.0 * 1024.0), 1), 1.0
+
+
 def discover_steam_libraries() -> list[Path]:
     """Localiza carpetas steamapps configuradas en Steam sin escanear discos."""
     libs: list[Path] = []
@@ -235,6 +340,8 @@ class DownloadMonitorService(QObject):
         self._emitted_files: set[str] = set()
         self._prev_sample: dict[str, tuple[int, float]] = {}
         self._speed_ema: dict[str, float] = {}
+        self._steam_pid: Optional[int] = None
+        self._steam_io: dict[str, dict[str, int]] = {}
         self._current_progress: Optional[DownloadProgress] = None
         self._completed_until: float = 0.0
 
@@ -257,6 +364,9 @@ class DownloadMonitorService(QObject):
         for sd in self._steam_dirs:
             if sd.exists() and sd.is_dir():
                 watch_paths.append(str(sd))
+                dl_sub = sd / "downloading"
+                if dl_sub.exists() and dl_sub.is_dir():
+                    watch_paths.append(str(dl_sub))
         if watch_paths:
             self._watcher.addPaths(watch_paths)
 
@@ -271,6 +381,8 @@ class DownloadMonitorService(QObject):
             self._completed_until = 0.0
             self._prev_sample.clear()
             self._speed_ema.clear()
+            self._steam_io.clear()
+            self._steam_pid = None
             dirs = self._watcher.directories()
             if dirs:
                 self._watcher.removePaths(dirs)
@@ -284,6 +396,8 @@ class DownloadMonitorService(QObject):
     def stop(self) -> None:
         self._poll_timer.stop()
         self._completed_clear_timer.stop()
+        self._steam_io.clear()
+        self._steam_pid = None
         dirs = self._watcher.directories()
         if dirs:
             self._watcher.removePaths(dirs)
@@ -413,27 +527,56 @@ class DownloadMonitorService(QObject):
                 b_dl_cur = int(parsed["bytes_downloaded"])
                 b_st_tot = int(parsed["bytes_to_stage"])
                 b_st_cur = int(parsed["bytes_staged"])
+                appid = str(parsed["appid"])
+                dl_sub_active = bool(appid and (sdir / "downloading" / appid).exists())
 
                 dl_active = b_dl_tot > 0 and b_dl_cur < b_dl_tot
                 st_active = flags != 4 and b_st_tot > 0 and b_st_cur < b_st_tot
                 if flags == 4 and not dl_active:
                     continue
-                if not dl_active and not st_active:
+                if not dl_active and not st_active and not (flags != 4 and dl_sub_active):
                     continue
 
-                if dl_active:
-                    cur_b, tot_b = b_dl_cur, b_dl_tot
+                pid, io_w = get_steam_io_write_bytes(self._steam_pid)
+                self._steam_pid = pid
+                entry = self._steam_io.get(appid)
+                if entry is None:
+                    entry = {
+                        "acf_dl": b_dl_cur,
+                        "acf_st": b_st_cur,
+                        "accum_w": 0,
+                        "last_w": int(io_w) if io_w is not None else -1,
+                    }
+                    self._steam_io[appid] = entry
                 else:
-                    cur_b, tot_b = b_st_cur, b_st_tot
+                    if b_dl_cur != entry["acf_dl"] or b_st_cur != entry["acf_st"]:
+                        entry["acf_dl"] = b_dl_cur
+                        entry["acf_st"] = b_st_cur
+                        entry["accum_w"] = 0
+                        if io_w is not None:
+                            entry["last_w"] = int(io_w)
+                    elif io_w is not None:
+                        lw = entry["last_w"]
+                        if lw >= 0 and io_w >= lw:
+                            entry["accum_w"] += int(io_w - lw)
+                        entry["last_w"] = int(io_w)
 
-                key = f"steam:{parsed['appid']}"
-                speed_mbps = self._compute_speed_mbps(key, cur_b, now)
-                prog = max(0.0, min(1.0, cur_b / max(1, tot_b)))
+                prog, dl_mb, _scale = compute_steam_live_metrics(
+                    b_dl_cur,
+                    b_dl_tot,
+                    b_st_cur,
+                    b_st_tot,
+                    entry["accum_w"],
+                )
+                virtual_bytes = int(round(dl_mb * 1024.0 * 1024.0))
+                key = f"steam:{appid}"
+                speed_mbps = self._compute_speed_mbps(key, virtual_bytes, now)
+                tot_b = b_dl_tot if b_dl_tot > 0 else b_st_tot
                 return DownloadProgress(
                     source="steam",
                     name=str(parsed["name"]),
                     progress=prog,
-                    downloaded_mb=round(cur_b / (1024.0 * 1024.0), 1),
+                    downloaded_mb=dl_mb,
                     total_mb=round(tot_b / (1024.0 * 1024.0), 1),
                     speed_mbps=speed_mbps,
                     active=True,
@@ -475,6 +618,7 @@ class DownloadMonitorService(QObject):
                 self._poll_timer.stop()
             self._prev_sample.clear()
             self._speed_ema.clear()
+            self._steam_io.clear()
             if self._completed_until > now and self._current_progress is not None and self._current_progress.completed:
                 return
             if self._current_progress is not None:

@@ -1675,6 +1675,78 @@ def test_v34_features(tmp_dir: Path) -> None:
     print("[PASS] v3.4.0: Aislamiento Gamer, OLED Dinámico, Descargas 250ms, OTP, Guide y Overlay")
 
 
+def test_v341_fixes(tmp_dir: Path) -> None:
+    from app.glass import LiquidGlassRenderer
+    from app.services.download_monitor import compute_steam_live_metrics
+    from modules.otp_reader import (
+        ImapOtpWatcher,
+        dpapi_decrypt_b64,
+        dpapi_encrypt_b64,
+        extract_otp_code,
+        is_allowed_otp_source,
+    )
+
+    # 1) OLED Dinámico debe renderizar negro sólido #000000 (255 alpha) incluso con oled_mix=1.0
+    gl = LiquidGlassRenderer()
+    gl.set_album_aura(QColor("#E11D48"), QColor("#06B6D4"), None)
+    img = QImage(220, 44, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    gl.paint_island_shell(
+        painter=p,
+        rect=QRectF(4.0, 2.0, 212.0, 40.0),
+        radius=20.0,
+        theme=get_theme("oled_dynamic", dynamic_accent="#E11D48"),
+        is_compact=True,
+        glass_opacity=0.25,
+        aura_strength=1.0,
+        oled_mix=1.0,
+    )
+    p.end()
+    center_px = img.pixelColor(110, 22)
+    assert (center_px.red(), center_px.green(), center_px.blue(), center_px.alpha()) == (0, 0, 0, 255), (
+        f"OLED Dinámico compacto no fue negro puro opaco: {center_px.getRgb()}"
+    )
+
+    # 2) Progreso vivo de Steam entre flushes de .acf (evita 0% estático)
+    prog0, dl_mb0, _ = compute_steam_live_metrics(0, 1000 * 1024 * 1024, 0, 1000 * 1024 * 1024, 250 * 1024 * 1024)
+    assert prog0 is not None and 0.24 < prog0 < 0.26 and dl_mb0 >= 249.0
+    prog_ind, dl_mb_ind, _ = compute_steam_live_metrics(0, 0, 0, 0, 64 * 1024 * 1024)
+    assert prog_ind is None and dl_mb_ind >= 63.0
+
+    # 3) OTP Reader UVEG / WhatsApp / DPAPI + ImapOtpWatcher
+    assert extract_otp_code("UVEG confirmación", "Tu código de acceso es 482-910") == "482910"
+    assert is_allowed_otp_source("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "WhatsApp")
+    assert is_allowed_otp_source("Microsoft.OutlookForWindows_8wekyb3d8bbwe!App", "Outlook")
+    enc = dpapi_encrypt_b64("clave-app-uveg-1234")
+    assert enc and dpapi_decrypt_b64(enc) == "clave-app-uveg-1234"
+
+    watcher = ImapOtpWatcher()
+    watcher.configure(True, "imap.gmail.com", "test@uveg.edu.mx", "abcd-efgh")
+    assert watcher._timer.isActive()
+    watcher.set_suspended(True)
+    assert not watcher._timer.isActive()
+    watcher.stop()
+
+    # 4) IslandWindow con OLED Dinámico: oled_mix=0 y windowOpacity=1.0 aunque esté dormido en monitor OLED
+    db_path = tmp_dir / "v341_test.db"
+    st = StorageManager(db_path)
+    island = IslandWindow(st)
+    island.show()
+    QApplication.processEvents()
+    try:
+        island._oled_care_active = True
+        island._eye_mood = "sleep"
+        island.set_theme("oled_dynamic")
+        assert not island._is_oled_music_compact()
+        assert abs(island.windowOpacity() - 1.0) <= 0.02
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+    print("[PASS] v3.4.1: OLED Dinámico opaco #000000, Steam live IO, OTP UVEG/DPAPI/IMAP")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -1705,6 +1777,8 @@ def main() -> int:
         test_v32_toasts_mascot_borderless_updater(tmp_dir)
         gc.collect()
         test_v34_features(tmp_dir)
+        gc.collect()
+        test_v341_fixes(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

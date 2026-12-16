@@ -186,7 +186,7 @@ from modules.display_audio import (
 from modules.game_library import GameLibraryScanner, launch_game
 from modules.game_tracker import GameTracker
 from modules.gamepad_monitor import GamepadMonitor
-from modules.otp_reader import OtpReader
+from modules.otp_reader import OTP_TTL_MS, OtpReader, dpapi_decrypt_b64, dpapi_encrypt_b64
 from modules.vram_guard import VramGuard
 
 log = logging.getLogger("ailand.island")
@@ -649,6 +649,8 @@ class IslandWindow(QWidget):
         self.update()
 
     def _is_oled_music_compact(self) -> bool:
+        if self._theme_id == "oled_dynamic":
+            return False
         return bool(
             self._state == "compact"
             and self._show_lyrics
@@ -1198,6 +1200,8 @@ class IslandWindow(QWidget):
                 on_toast=self.show_toast,
                 on_check_updates=lambda: self.check_for_updates(silent=False),
                 on_install_update=self.install_pending_update,
+                otp_imap_config=self._get_otp_imap_config(),
+                on_otp_imap_changed=self._on_otp_imap_changed,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -1287,6 +1291,7 @@ class IslandWindow(QWidget):
         self.notifications.listener_status_changed.connect(self._on_listener_status_changed)
         self.otp_reader.otp_detected.connect(self._on_otp_detected)
         self.otp_reader.otp_expired.connect(self._on_otp_expired)
+        self._apply_saved_otp_imap_config()
 
         self.sys_monitor.fullscreen_changed.connect(self._on_fullscreen_changed)
         self.sys_monitor.heavy_game_changed.connect(self._on_heavy_game_changed)
@@ -1970,6 +1975,8 @@ class IslandWindow(QWidget):
         self._theme_id = theme_id
         self.storage.set_setting("theme_id", theme_id)
         self._theme = self._window_theme_for(theme_id)
+        self._animate_oled_mix()
+        self._sync_gaming_opacity()
         self._apply_theme_everywhere()
         self.update()
 
@@ -3463,6 +3470,9 @@ class IslandWindow(QWidget):
     def _sync_gaming_opacity(self) -> None:
         if self._gaming_mode_active:
             target = 0.94 if self._state in ("game_bar", "vram_alert") else OLED_GAMING_OPACITY
+        elif self._theme_id == "oled_dynamic":
+            # En OLED Dinámico nunca atenuamos windowOpacity para mantener negro sólido #000000
+            target = 1.0
         elif self._oled_care_active and self._eye_mood == "sleep" and self._state in ("compact", "orb"):
             target = 0.72
         else:
@@ -3601,14 +3611,51 @@ class IslandWindow(QWidget):
         if self._game_bar_widget is not None:
             self._game_bar_widget.set_perf_overlay_active(self._perf_overlay_enabled)
 
-    def _on_otp_detected(self, code: str, app_label: str, ttl_sec: int) -> None:
+    def _get_otp_imap_config(self) -> dict:
+        enc_pw = str(self.storage.get_setting("otp_imap_pw_dpapi", "") or "")
+        return {
+            "enabled": bool(self.storage.get_setting("otp_imap_enabled", False)),
+            "provider": str(self.storage.get_setting("otp_imap_provider", "gmail") or "gmail"),
+            "host": str(self.storage.get_setting("otp_imap_host", "imap.gmail.com") or "imap.gmail.com"),
+            "email": str(self.storage.get_setting("otp_imap_email", "") or ""),
+            "password": dpapi_decrypt_b64(enc_pw) if enc_pw else "",
+            "port": int(self.storage.get_setting("otp_imap_port", 993) or 993),
+        }
+
+    def _apply_saved_otp_imap_config(self) -> None:
+        cfg = self._get_otp_imap_config()
+        self.otp_reader.configure_imap(
+            enabled=bool(cfg["enabled"]),
+            host=str(cfg["host"]),
+            email_addr=str(cfg["email"]),
+            password=str(cfg["password"]),
+            port=int(cfg["port"]),
+        )
+
+    def _on_otp_imap_changed(self, cfg: dict) -> None:
+        pw = str(cfg.get("password", "") or "")
+        self.storage.set_setting("otp_imap_enabled", bool(cfg.get("enabled", False)))
+        self.storage.set_setting("otp_imap_provider", str(cfg.get("provider", "gmail")))
+        self.storage.set_setting("otp_imap_host", str(cfg.get("host", "")))
+        self.storage.set_setting("otp_imap_email", str(cfg.get("email", "")))
+        self.storage.set_setting("otp_imap_port", int(cfg.get("port", 993)))
+        self.storage.set_setting("otp_imap_pw_dpapi", dpapi_encrypt_b64(pw) if pw else "")
+        self.otp_reader.configure_imap(
+            enabled=bool(cfg.get("enabled", False)),
+            host=str(cfg.get("host", "")),
+            email_addr=str(cfg.get("email", "")),
+            password=pw,
+            port=int(cfg.get("port", 993)),
+        )
+
+    def _on_otp_detected(self, code: str, app_label: str, _target_hwnd: int = 0) -> None:
         if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
             return
-        dur_ms = min(max(4000, int(ttl_sec) * 1000), 12000)
+        ttl_sec = max(5, OTP_TTL_MS // 1000)
         self.show_toast(
             f"Código {code}",
-            f"{app_label} • Clic para pegar ({int(ttl_sec)}s)",
-            duration_ms=dur_ms,
+            f"{app_label} • Clic para pegar ({ttl_sec}s)",
+            duration_ms=min(ttl_sec * 1000, 14000),
             category="otp",
             badge_text="OTP",
         )
@@ -4682,7 +4729,7 @@ class IslandWindow(QWidget):
         self._destroy_quick_ask_widget()
         self._destroy_game_bar_widget()
         self._destroy_vram_alert_widget()
-        self.otp_reader.expire_and_wipe()
+        self.otp_reader.shutdown()
         self.shelf_ocr.clear_temporary()
         if self._perf_overlay is not None:
             try:

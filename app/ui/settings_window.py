@@ -185,6 +185,19 @@ def _macos_settings_qss(theme: ThemeSpec) -> str:
         font-weight: 600;
         color: {theme.text_secondary};
     }}
+    QComboBox {{
+        background-color: {seg_bg};
+        border: 1px solid {group_border};
+        border-radius: 7px;
+        padding: 4px 10px;
+        color: {theme.text_primary};
+        font-size: 12px;
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {group_bg};
+        color: {theme.text_primary};
+        selection-background-color: {theme.accent};
+    }}
     """
 
 
@@ -229,6 +242,8 @@ class SettingsWindow(QWidget):
         on_module_toggled: Optional[Callable[[str, bool], None]] = None,
         on_check_updates: Optional[Callable[[], None]] = None,
         on_install_update: Optional[Callable[[], None]] = None,
+        otp_imap_config: Optional[dict] = None,
+        on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -287,6 +302,8 @@ class SettingsWindow(QWidget):
             on_close_window=self.close,
             on_check_updates=on_check_updates,
             on_install_update=on_install_update,
+            otp_imap_config=otp_imap_config,
+            on_otp_imap_changed=on_otp_imap_changed,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)

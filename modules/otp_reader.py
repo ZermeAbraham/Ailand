@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
+import email
+import email.header
+import email.utils
+import html as _html_mod
+import imaplib
 import logging
 import re
+import ssl
+import threading
 from ctypes import wintypes
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +37,8 @@ _ALLOWED_AUMID_OR_APP = (
     "brave",
     "firefox",
     "outlook",
+    "olk",
+    "outlookforwindows",
     "thunderbird",
     "microsoft.windowscommunicationsapps",
     "yourphone",
@@ -37,7 +48,23 @@ _ALLOWED_AUMID_OR_APP = (
     "phone link",
     "correo",
     "mail",
+    "gmail",
+    "google",
+    "uveg",
+    "whatsapp",
+    "telegram",
+    "proton",
+    "spark",
+    "imap_email",
 )
+
+IMAP_PRESETS: dict[str, tuple[str, str]] = {
+    "gmail": ("Gmail / UVEG (imap.gmail.com)", "imap.gmail.com"),
+    "outlook": ("Outlook / Hotmail (outlook.office365.com)", "outlook.office365.com"),
+    "icloud": ("iCloud Mail (imap.mail.me.com)", "imap.mail.me.com"),
+    "yahoo": ("Yahoo Mail (imap.mail.yahoo.com)", "imap.mail.yahoo.com"),
+    "custom": ("Otro servidor IMAP", ""),
+}
 
 _BROWSER_EXES = {
     "chrome.exe",
@@ -73,10 +100,12 @@ _LOGIN_TITLE_HINTS = (
 )
 
 _OTP_ANCHORS_RE = re.compile(
-    r"(c[oó]digo|verificaci[oó]n|verification|security\s*code|one[-\s]?time|otp|2fa|acceso|clave|passcode|pin\b)",
+    r"(c[oó]digo|verificaci[oó]n|verification|confirmaci[oó]n|confirmar|"
+    r"security\s*code|one[-\s]?time|otp|2fa|acceso|clave|passcode|token|"
+    r"temporal|autenticaci[oó]n|ingresar|inicio\s+de\s+sesi[oó]n|uveg|pin\b)",
     re.IGNORECASE,
 )
-_OTP_TOKEN_RE = re.compile(r"\b([A-Z0-9]{4,8})\b")
+_OTP_TOKEN_RE = re.compile(r"\b([A-Z0-9]{4,8}|\d{3}[-\s]\d{3,4})\b")
 _CURRENCY_BEFORE_RE = re.compile(r"[$€£¥]\s*$")
 _CURRENCY_AFTER_RE = re.compile(r"^\s*(?:MXN|USD|EUR|GBP|CAD)\b", re.IGNORECASE)
 
@@ -175,9 +204,10 @@ def extract_otp_code(title: str, body: str) -> Optional[str]:
         return None
 
     for m in _OTP_TOKEN_RE.finditer(text):
-        tok = m.group(1)
+        raw_tok = m.group(1)
+        tok = raw_tok.replace("-", "").replace(" ", "")
         digit_count = sum(1 for c in tok if c.isdigit())
-        if digit_count < 3:
+        if digit_count < 3 or len(tok) < 4 or len(tok) > 8:
             continue
         start, end = m.span()
         before = text[max(0, start - 6) : start]
@@ -364,6 +394,9 @@ class OtpReader(QObject):
         self._ttl_timer.setInterval(OTP_TTL_MS)
         self._ttl_timer.timeout.connect(self.expire_and_wipe)
 
+        self.imap_watcher = ImapOtpWatcher(self)
+        self.imap_watcher.otp_email_arrived.connect(self._on_imap_email_arrived)
+
     @property
     def has_active_otp(self) -> bool:
         return bool(self._active_code)
@@ -375,8 +408,12 @@ class OtpReader(QObject):
     def set_suspended(self, suspended: bool) -> None:
         sus = bool(suspended)
         self._suspended = sus
+        self.imap_watcher.set_suspended(sus)
         if sus:
             self.expire_and_wipe()
+
+    def _on_imap_email_arrived(self, source_label: str, subject: str, body: str) -> None:
+        self.on_notification("imap_email", source_label, subject, body, require_login_foreground=True)
 
     def on_notification(
         self,
@@ -449,3 +486,294 @@ class OtpReader(QObject):
             self._active_source = ""
             self._target_hwnd = 0
             self.otp_expired.emit()
+
+    def configure_imap(
+        self,
+        enabled: bool,
+        host: str,
+        email_addr: str,
+        password: str,
+        port: int = 993,
+    ) -> None:
+        self.imap_watcher.configure(enabled, host, email_addr, password, port=port)
+
+    def shutdown(self) -> None:
+        self.imap_watcher.stop()
+        self.expire_and_wipe()
+
+
+# ---------------------------------------------------------------------------
+# Cifrado DPAPI de Windows para credenciales locales y Watcher IMAP opcional
+# ---------------------------------------------------------------------------
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+_crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+_crypt32.CryptProtectData.argtypes = [
+    ctypes.POINTER(_DATA_BLOB),
+    wintypes.LPCWSTR,
+    ctypes.POINTER(_DATA_BLOB),
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(_DATA_BLOB),
+]
+_crypt32.CryptProtectData.restype = wintypes.BOOL
+_crypt32.CryptUnprotectData.argtypes = [
+    ctypes.POINTER(_DATA_BLOB),
+    ctypes.POINTER(wintypes.LPWSTR),
+    ctypes.POINTER(_DATA_BLOB),
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(_DATA_BLOB),
+]
+_crypt32.CryptUnprotectData.restype = wintypes.BOOL
+_kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+_kernel32.LocalFree.restype = wintypes.HLOCAL
+
+
+def dpapi_encrypt_b64(secret: str) -> str:
+    """Cifra una cadena usando DPAPI del usuario actual de Windows."""
+    if not secret:
+        return ""
+    raw = secret.encode("utf-8")
+    buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    blob_in = _DATA_BLOB(len(raw), buf)
+    blob_out = _DATA_BLOB()
+    if not _crypt32.CryptProtectData(ctypes.byref(blob_in), "AilandOTP", None, None, None, 0x01, ctypes.byref(blob_out)):
+        return ""
+    try:
+        out_bytes = bytes(ctypes.string_at(blob_out.pbData, blob_out.cbData))
+        return base64.b64encode(out_bytes).decode("ascii")
+    finally:
+        _kernel32.LocalFree(blob_out.pbData)
+
+
+def dpapi_decrypt_b64(blob_b64: str) -> str:
+    """Descifra un secreto guardado previamente con dpapi_encrypt_b64."""
+    if not blob_b64:
+        return ""
+    try:
+        raw = base64.b64decode(blob_b64.encode("ascii"))
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    blob_in = _DATA_BLOB(len(raw), buf)
+    blob_out = _DATA_BLOB()
+    if not _crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out)):
+        return ""
+    try:
+        out_bytes = bytes(ctypes.string_at(blob_out.pbData, blob_out.cbData))
+        return out_bytes.decode("utf-8", errors="ignore")
+    finally:
+        _kernel32.LocalFree(blob_out.pbData)
+
+
+def _decode_mime_header(val: str) -> str:
+    if not val:
+        return ""
+    parts = []
+    for chunk, enc in email.header.decode_header(val):
+        if isinstance(chunk, bytes):
+            parts.append(chunk.decode(enc or "utf-8", errors="ignore"))
+        else:
+            parts.append(str(chunk))
+    return "".join(parts).strip()
+
+
+def _extract_email_body(msg: email.message.Message) -> str:
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    for part in msg.walk() if msg.is_multipart() else [msg]:
+        ctype = (part.get_content_type() or "").lower()
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            decoded = payload.decode(charset, errors="ignore")
+        except LookupError:
+            decoded = payload.decode("utf-8", errors="ignore")
+        if ctype == "text/plain":
+            plain_parts.append(decoded)
+        else:
+            html_parts.append(decoded)
+
+    if plain_parts:
+        return "\n".join(plain_parts)[:4000]
+    if html_parts:
+        cleaned = re.sub(r"<style[^>]*>.*?</style>", " ", html_parts[0], flags=re.IGNORECASE | re.DOTALL)
+        cleaned = re.sub(r"<script[^>]*>.*?</script>", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        cleaned = _html_mod.unescape(cleaned)
+        return re.sub(r"\s+", " ", cleaned).strip()[:4000]
+    return ""
+
+
+def test_imap_connection(host: str, email_addr: str, password: str, port: int = 993) -> tuple[bool, str]:
+    """Prueba la conexión IMAP SSL sin marcar ni descargar correos."""
+    h = (host or "").strip()
+    u = (email_addr or "").strip()
+    p = (password or "").strip()
+    if not h or not u or not p:
+        return False, "Completa servidor IMAP, correo y contraseña de aplicación."
+    ctx = ssl.create_default_context()
+    conn = None
+    try:
+        conn = imaplib.IMAP4_SSL(h, int(port or 993), ssl_context=ctx, timeout=8)
+        conn.login(u, p)
+        typ, data = conn.select("INBOX", readonly=True)
+        if typ != "OK":
+            return False, "Autenticado, pero no se pudo abrir INBOX."
+        count = data[0].decode("ascii", errors="ignore") if data and data[0] else "?"
+        return True, f"Conexión OK ({h} • {count} mensajes en INBOX)"
+    except imaplib.IMAP4.error as exc:
+        return False, f"Credenciales o IMAP rechazados: {exc}"
+    except Exception as exc:
+        return False, f"Error de red IMAP: {exc}"
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+
+class ImapOtpWatcher(QObject):
+    """Consulta IMAP SSL solo cuando hay un navegador/login al frente y Desktop activo."""
+
+    otp_email_arrived = Signal(str, str, str)  # source_label, subject, body
+
+    _POLL_MS = 7000
+
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._enabled = False
+        self._suspended = False
+        self._host = ""
+        self._port = 993
+        self._email = ""
+        self._password = ""
+        self._busy = False
+        self._seen_uids: list[str] = []
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(self._POLL_MS)
+        self._timer.timeout.connect(self._on_tick)
+
+    def configure(
+        self,
+        enabled: bool,
+        host: str,
+        email_addr: str,
+        password: str,
+        port: int = 993,
+    ) -> None:
+        self._enabled = bool(enabled)
+        self._host = (host or "").strip()
+        self._email = (email_addr or "").strip()
+        self._password = (password or "").strip()
+        self._port = max(1, int(port or 993))
+        self._seen_uids.clear()
+        self._sync_timer()
+
+    def set_suspended(self, suspended: bool) -> None:
+        self._suspended = bool(suspended)
+        self._sync_timer()
+
+    def stop(self) -> None:
+        self._enabled = False
+        self._timer.stop()
+
+    def _sync_timer(self) -> None:
+        ready = bool(self._enabled and not self._suspended and self._host and self._email and self._password)
+        if ready:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _on_tick(self) -> None:
+        if self._busy or self._suspended or not self._enabled:
+            return
+        allowed_fg, _ = is_browser_or_login_foreground()
+        if not allowed_fg:
+            return
+        self._busy = True
+        threading.Thread(target=self._poll_worker, daemon=True).start()
+
+    def _poll_worker(self) -> None:
+        conn = None
+        try:
+            ctx = ssl.create_default_context()
+            conn = imaplib.IMAP4_SSL(self._host, self._port, ssl_context=ctx, timeout=6)
+            conn.login(self._email, self._password)
+            typ, _ = conn.select("INBOX", readonly=True)
+            if typ != "OK":
+                return
+            typ, data = conn.uid("SEARCH", None, "UNSEEN")
+            if typ != "OK" or not data or not data[0]:
+                return
+            uids = [u.decode("ascii", errors="ignore") for u in data[0].split()]
+            recent = uids[-3:]
+            now_utc = datetime.now(timezone.utc)
+            for uid in recent:
+                if not uid or uid in self._seen_uids:
+                    continue
+                self._seen_uids.append(uid)
+                if len(self._seen_uids) > 64:
+                    self._seen_uids.pop(0)
+                ftyp, fdata = conn.uid("FETCH", uid, "(BODY.PEEK[])")
+                if ftyp != "OK" or not fdata:
+                    continue
+                raw_bytes = b""
+                for item in fdata:
+                    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+                        raw_bytes = bytes(item[1])
+                        break
+                if not raw_bytes:
+                    continue
+                msg = email.message_from_bytes(raw_bytes)
+                date_hdr = msg.get("Date", "")
+                if date_hdr:
+                    try:
+                        dt = email.utils.parsedate_to_datetime(date_hdr)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        age_sec = (now_utc - dt.astimezone(timezone.utc)).total_seconds()
+                        if age_sec > 600:
+                            continue
+                    except Exception:
+                        pass
+                subject = _decode_mime_header(msg.get("Subject", ""))
+                sender = _decode_mime_header(msg.get("From", ""))
+                body = _extract_email_body(msg)
+                if extract_otp_code(subject, body):
+                    label = "Correo"
+                    if "uveg" in f"{sender} {subject}".lower():
+                        label = "Correo UVEG"
+                    elif "gmail" in self._host.lower():
+                        label = "Gmail"
+                    elif "office365" in self._host.lower() or "outlook" in self._host.lower():
+                        label = "Outlook"
+                    self.otp_email_arrived.emit(label, subject, body)
+        except Exception as exc:
+            log.debug("ImapOtpWatcher poll omitido: %s", exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+            self._busy = False

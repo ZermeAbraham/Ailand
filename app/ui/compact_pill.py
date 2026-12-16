@@ -115,6 +115,7 @@ def paint_orb_content(
     clip.addEllipse(orb_rect)
     painter.setClipPath(clip)
 
+    is_pure_oled = bool(not theme.is_translucent and theme.is_album_aura)
     if drag_hover:
         pulse = 0.72 + 0.28 * math.sin(anim_phase * 2.6)
         painter.fillRect(orb_rect, QColor(c1.red(), c1.green(), c1.blue(), int(205 + 35 * pulse)))
@@ -123,7 +124,7 @@ def paint_orb_content(
         painter.drawPixmap(int(orb_rect.center().x() - 9), int(orb_rect.center().y() - 9 + dy), px)
     elif media.source != "none":
         # Base oscura de disco de vinilo
-        painter.fillRect(orb_rect, QColor(11, 13, 19, 246))
+        painter.fillRect(orb_rect, QColor(0, 0, 0, 255) if is_pure_oled else QColor(11, 13, 19, 246))
 
         center = orb_rect.center()
         inner = orb_rect.adjusted(2.2, 2.2, -2.2, -2.2)
@@ -143,7 +144,7 @@ def paint_orb_content(
             disc_bg = QRadialGradient(center, inner.width() * 0.65)
             disc_bg.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), 190))
             disc_bg.setColorAt(0.58, QColor(c2.red(), c2.green(), c2.blue(), 120))
-            disc_bg.setColorAt(1.0, QColor(14, 17, 25, 245))
+            disc_bg.setColorAt(1.0, QColor(0, 0, 0, 255) if is_pure_oled else QColor(14, 17, 25, 245))
             painter.fillRect(inner, disc_bg)
             px = draw_icon_pixmap("music", size=15, color="#FFFFFF")
             painter.drawPixmap(int(center.x() - 7.5), int(center.y() - 7.5), px)
@@ -175,10 +176,13 @@ def paint_orb_content(
         painter.setBrush(QColor(10, 12, 18, 245))
         painter.drawEllipse(spindle)
     else:
-        bg = QRadialGradient(orb_rect.center(), orb_rect.width() * 0.65)
-        bg.setColorAt(0.0, QColor(28, 32, 48, 242))
-        bg.setColorAt(1.0, QColor(8, 10, 16, 248))
-        painter.fillRect(orb_rect, bg)
+        if is_pure_oled:
+            painter.fillRect(orb_rect, QColor(0, 0, 0, 255))
+        else:
+            bg = QRadialGradient(orb_rect.center(), orb_rect.width() * 0.65)
+            bg.setColorAt(0.0, QColor(28, 32, 48, 242))
+            bg.setColorAt(1.0, QColor(8, 10, 16, 248))
+            painter.fillRect(orb_rect, bg)
         px = draw_icon_pixmap("gemini", size=16, color=c1.name())
         painter.drawPixmap(int(orb_rect.center().x() - 8), int(orb_rect.center().y() - 8), px)
 

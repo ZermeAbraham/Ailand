@@ -449,6 +449,22 @@ class LiquidGlassRenderer:
             painter.restore()
             return
 
+        # OLED Dinámico: negro puro absoluto (#000000, 100% opaco) con solo borde reactivo del álbum
+        if not theme.is_translucent and theme.is_album_aura:
+            painter.fillPath(clip_path, QColor(0, 0, 0, 255))
+            edge = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            c1 = QColor(self._aura_primary).lighter(138)
+            c1.setAlpha(170 if aura_strength >= 0.4 else 88)
+            c2 = QColor(self._aura_secondary).lighter(132)
+            c2.setAlpha(135 if aura_strength >= 0.4 else 68)
+            edge.setColorAt(0.0, c1)
+            edge.setColorAt(1.0, c2)
+            painter.setPen(QPen(edge, 1.3))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+            painter.restore()
+            return
+
         # Sombra externa ligera
         shadow_alpha = 22 if (theme.is_dark or oled_mix > 0.25) else 14
         for i in range(1, 5):
