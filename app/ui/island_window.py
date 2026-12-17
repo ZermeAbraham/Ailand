@@ -324,6 +324,7 @@ class IslandWindow(QWidget):
         self._show_lyrics = bool(storage.get_setting("show_lyrics", True))
         self._snow_effect = bool(storage.get_setting("snow_effect", False))
         self._audio_reactive_waves = bool(storage.get_setting("audio_reactive_waves", True))
+        self._music_aura_intensity = max(0, min(100, int(storage.get_setting("music_aura_intensity", 35))))
         self._fullscreen_behavior = str(storage.get_setting("fullscreen_behavior", "micro"))
         self._game_mode_action = str(storage.get_setting("game_mode_action", "suspend_hide"))
         self._gamepad_haptics = bool(storage.get_setting("gamepad_haptics", True))
@@ -711,8 +712,6 @@ class IslandWindow(QWidget):
     def _on_lyric_fade_tick(self, val: float) -> None:
         self._lyric_fade = float(val)
         if self._state == "compact":
-            self._refresh_compact_geometry()
-            self._update_eyes_timer_state()
             self.update()
 
     # ── Construcción Lazy de Hubs (Completo, Minimalista, Quick Ask) ─────────
@@ -1247,6 +1246,8 @@ class IslandWindow(QWidget):
                 on_auto_close_launchers=self.set_auto_close_launchers,
                 robot_name=self._robot_name,
                 on_robot_name=self.set_robot_name,
+                music_aura_intensity=self._music_aura_intensity,
+                on_music_aura_intensity=self.set_music_aura_intensity,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -2241,6 +2242,11 @@ class IslandWindow(QWidget):
             self._aura_high = 0.0
             self.audio_meter.release()
 
+    def set_music_aura_intensity(self, pct: int) -> None:
+        self._music_aura_intensity = max(0, min(100, int(pct)))
+        self.storage.set_setting("music_aura_intensity", self._music_aura_intensity)
+        self.update()
+
     def set_gamepad_haptics(self, enabled: bool) -> None:
         self._gamepad_haptics = bool(enabled)
         self.storage.set_setting("gamepad_haptics", self._gamepad_haptics)
@@ -2708,28 +2714,30 @@ class IslandWindow(QWidget):
     def _compact_pill_width(self) -> int:
         if self._drag_hover_visual:
             return 300
+        snap = self.media.snapshot
+        if snap.source != "none":
+            if not self._show_lyrics:
+                if self._active_download is not None and self._active_download.active:
+                    return 320
+                return COMPACT_PILL_MINI_W
+            sample_txt = resolve_compact_lyric_text(snap, self._active_lyric_line)
+            f = QFont("Segoe UI", 13)
+            f.setPixelSize(max(10, int(round(13 * self._font_scale))))
+            f.setWeight(QFont.Weight.DemiBold)
+            fm = QFontMetricsF(f, self)
+            txt_w = math.ceil(max(fm.horizontalAdvance(sample_txt), fm.boundingRect(sample_txt).width())) + 8
+            extra = 24 if self.notifications.unread_count > 0 else 16
+            raw_w = 8 + 26 + 10 + txt_w + extra
+            bucket_w = ((raw_w + 3) // 4) * 4
+            return max(COMPACT_PILL_MIN_W, min(COMPACT_PILL_MAX_W, bucket_w))
         if self._active_download is not None and self._active_download.active:
             return 320
-        snap = self.media.snapshot
-        if snap.source == "none":
-            if self._modules["pomodoro"] and self.pomodoro.is_running:
-                return 210
-            has_weather = bool(
-                self._modules["weather"] and self.weather.current_weather and "temp" in self.weather.current_weather
-            )
-            return COMPACT_IDLE_W if has_weather else 110
-        if not self._show_lyrics:
-            return COMPACT_PILL_MINI_W
-        sample_txt = resolve_compact_lyric_text(snap, self._active_lyric_line)
-        f = QFont("Segoe UI", 13)
-        f.setPixelSize(max(10, int(round(13 * self._font_scale))))
-        f.setWeight(QFont.Weight.DemiBold)
-        fm = QFontMetricsF(f, self)
-        txt_w = math.ceil(max(fm.horizontalAdvance(sample_txt), fm.boundingRect(sample_txt).width())) + 8
-        extra = 24 if self.notifications.unread_count > 0 else 16
-        raw_w = 8 + 26 + 10 + txt_w + extra
-        bucket_w = ((raw_w + 7) // 8) * 8
-        return max(COMPACT_PILL_MIN_W, min(COMPACT_PILL_MAX_W, bucket_w))
+        if self._modules["pomodoro"] and self.pomodoro.is_running:
+            return 210
+        has_weather = bool(
+            self._modules["weather"] and self.weather.current_weather and "temp" in self.weather.current_weather
+        )
+        return COMPACT_IDLE_W if has_weather else 110
 
     def _stage_size(self) -> tuple[int, int]:
         """Tamaño fijo del HWND escenario por modo UI; evita resize DWM al expandir/contraer."""
@@ -2936,7 +2944,7 @@ class IslandWindow(QWidget):
             return
         hwnd_rect, new_pill = self._window_geometry_for_state("compact")
         cur_target_w = self._target_rect.width() if self._compact_resizing else self._current_rect.width()
-        if abs(new_pill.width() - cur_target_w) >= 4.0 or abs(new_pill.height() - self._current_rect.height()) > 1.5:
+        if abs(new_pill.width() - cur_target_w) >= 2.0 or abs(new_pill.height() - self._current_rect.height()) > 1.5:
             start_rect = QRectF(self._current_rect)
             self._morph_anim.stop()
             self._compact_resizing = True
@@ -3233,7 +3241,7 @@ class IslandWindow(QWidget):
                 self._last_collapse_mono = time.monotonic()
             self._animate_oled_mix()
             _cur_hwnd, cur_pill = self._window_geometry_for_state("compact")
-            if abs(cur_pill.width() - self._current_rect.width()) >= 4.0 or abs(cur_pill.height() - self._current_rect.height()) > 1.5:
+            if abs(cur_pill.width() - self._current_rect.width()) >= 2.0 or abs(cur_pill.height() - self._current_rect.height()) > 1.5:
                 QTimer.singleShot(0, self._refresh_compact_geometry)
             QTimer.singleShot(1500, self._trim_if_compact)
         self._overlap_fade_started = False
@@ -4616,6 +4624,7 @@ class IslandWindow(QWidget):
                 download_info=self._active_download,
                 audio_bands=self._audio_bands,
                 beat_energy=self._audio_beat,
+                audio_intensity=self._music_aura_intensity / 100.0,
             )
             p.restore()
 
@@ -4817,7 +4826,7 @@ class IslandWindow(QWidget):
         )
         aura_reactive = bool(
             is_compact_like
-            and not is_animating
+            and (not is_animating or self._compact_resizing)
             and self.media.snapshot.source != "none"
             and self._audio_reactive_waves
             and (
@@ -4845,6 +4854,7 @@ class IslandWindow(QWidget):
             audio_high=self._aura_high,
             audio_phase=self._aura_drift_phase,
             audio_reactive=aura_reactive,
+            audio_intensity=self._music_aura_intensity / 100.0,
         )
 
         # Efecto Nieve opcional (solo cuando está activo y expandido)

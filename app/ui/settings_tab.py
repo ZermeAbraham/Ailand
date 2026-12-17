@@ -272,6 +272,8 @@ class SettingsTab(QWidget):
         on_auto_close_launchers: Optional[Callable[[bool], None]] = None,
         robot_name: str = "Ailo",
         on_robot_name: Optional[Callable[[str], None]] = None,
+        music_aura_intensity: int = 35,
+        on_music_aura_intensity: Optional[Callable[[int], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -300,6 +302,8 @@ class SettingsTab(QWidget):
         self._on_auto_close_launchers = on_auto_close_launchers
         self._robot_name = (robot_name or "").strip() or "Ailo"
         self._on_robot_name = on_robot_name
+        self._music_aura_intensity = max(0, min(100, int(music_aura_intensity)))
+        self._on_music_aura_intensity = on_music_aura_intensity
         _ = (otp_imap_config, on_otp_imap_changed)
         self._theme: Optional[ThemeSpec] = None
         self._current_section = "general"
@@ -641,6 +645,32 @@ class SettingsTab(QWidget):
 
         self._waves_sw = self._make_switch(audio_reactive_waves, on_audio_waves)
         g_fx.add_row("Ondas reactivas al audio", self._waves_sw, "Pulso WASAPI en tiempo real mientras suena música")
+
+        aura_box = QWidget()
+        aul = QHBoxLayout(aura_box)
+        aul.setContentsMargins(0, 0, 0, 0)
+        aul.setSpacing(8)
+        self.music_intensity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.music_intensity_slider.setRange(0, 100)
+        self.music_intensity_slider.setFixedWidth(160)
+        self.music_intensity_slider.setValue(self._music_aura_intensity)
+        self.music_intensity_lbl = QLabel(f"{self._music_aura_intensity}%")
+        self.music_intensity_lbl.setObjectName("MacRowSub")
+        self.music_intensity_lbl.setFixedWidth(34)
+        self.music_intensity_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.music_intensity_slider.valueChanged.connect(
+            lambda v: (
+                self.music_intensity_lbl.setText(f"{v}%"),
+                self._on_music_aura_intensity(v) if self._on_music_aura_intensity else None,
+            )
+        )
+        aul.addWidget(self.music_intensity_slider)
+        aul.addWidget(self.music_intensity_lbl)
+        g_fx.add_row(
+            "Intensidad del efecto musical",
+            aura_box,
+            "Controla el brillo difuminado y las ondas inferiores (35% = discreto)",
+        )
 
         self._snow_sw = self._make_switch(snow_effect, on_snow_effect)
         g_fx.add_row("Efecto nieve en panel abierto", self._snow_sw, "Desactivado = 0% CPU extra")

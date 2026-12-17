@@ -41,8 +41,13 @@ def _paint_bottom_waves(
     audio_peak: float = 0.0,
     audio_bands: Optional[tuple[float, ...] | list[float]] = None,
     beat_energy: float = 0.0,
+    intensity: float = 0.35,
 ) -> None:
-    """Dibuja dos ondas senoidales bajas y sutiles del color del álbum en el borde inferior."""
+    """Dibuja dos ondas senoidales muy bajas y discretas del color del álbum en el borde inferior."""
+    eff_int = max(0.0, min(1.0, float(intensity)))
+    if eff_int <= 0.01 or level <= 0.005:
+        return
+
     painter.save()
     clip = QPainterPath()
     clip.addRoundedRect(pill_rect, radius, radius)
@@ -52,10 +57,11 @@ def _paint_bottom_waves(
     width = pill_rect.width()
     bottom = pill_rect.bottom()
     steps = 48
+    int_scale = 0.45 + 0.95 * eff_int
 
     layers = (
-        (c2, 1.8, 1.6, 0.85, 68, 3.0),
-        (c1, 2.2, 2.2, -1.10, 92, 1.8),
+        (c2, 1.15 * int_scale, 1.6, 0.85, min(92, int(44 * int_scale)), 1.7),
+        (c1, 1.45 * int_scale, 2.2, -1.10, min(116, int(60 * int_scale)), 1.0),
     )
     for col, amp, freq, speed, alpha, offset in layers:
         path = QPainterPath()
@@ -300,6 +306,7 @@ def paint_compact_pill_content(
     download_info: Optional[object] = None,
     audio_bands: Optional[tuple[float, ...] | list[float]] = None,
     beat_energy: float = 0.0,
+    audio_intensity: float = 0.35,
 ) -> None:
     """Dibuja el contenido nítido dentro de la píldora compacta, letras estilo Nusa o Toast Peek."""
     painter.save()
@@ -430,10 +437,11 @@ def paint_compact_pill_content(
 
     is_lyric_style = bool(show_lyrics and media.source != "none")
 
-    # Ondas inferiores sutiles y bajas (el protagonismo rítmico vive en el difuminado de fondo)
-    if media.source != "none" and wave_level > 0.01:
+    # Ondas inferiores ultra-discretas (el protagonismo rítmico vive en el difuminado inferior)
+    eff_int = max(0.0, min(1.0, float(audio_intensity)))
+    if media.source != "none" and wave_level > 0.01 and eff_int > 0.01:
         c1, c2 = wave_colors if wave_colors is not None else (accent, accent.darker(135))
-        eff_level = wave_level * 0.28
+        eff_level = wave_level * (0.18 + 0.38 * eff_int)
         _paint_bottom_waves(
             painter,
             pill_rect,
@@ -445,6 +453,7 @@ def paint_compact_pill_content(
             audio_peak=audio_peak,
             audio_bands=audio_bands,
             beat_energy=beat_energy,
+            intensity=eff_int,
         )
 
     # ── Modo Letras estilo Nusa (siempre consistente al reproducir con letras activas) ──

@@ -31,13 +31,14 @@ AURA_ATTACK_MID = 0.40           # Ataque orgánico para voces/guitarras/sinteti
 AURA_DECAY_MID = 0.11            # Decaimiento lento de medios
 AURA_ATTACK_HIGH = 0.34          # Ataque delicado de agudos (evita efecto estrobo)
 AURA_DECAY_HIGH = 0.13           # Decaimiento suave de agudos
-AURA_MIN_OPACITY = 0.30          # Presencia ambiental serena en pausa/silencio
-AURA_MAX_OPACITY = 0.92          # Tope de opacidad para proteger contraste del texto blanco
-AURA_RADIUS_BASE = 0.46          # Radio base del foco principal (fracción del ancho)
-AURA_RADIUS_EXPANSION = 0.38     # Expansión máxima del radio al pulso de graves
-AURA_DRIFT_SPEED = 0.55          # Velocidad base de deriva horizontal orgánica
-AURA_DRIFT_SPAN = 0.22           # Desplazamiento horizontal máximo de focos secundarios
-AURA_BORDER_BASS_BOOST = 0.55    # Modulación sutil del brillo del borde fino con graves/agudos
+AURA_MIN_OPACITY = 0.22          # Presencia ambiental serena en pausa/silencio
+AURA_MAX_OPACITY = 0.82          # Tope de opacidad para proteger contraste del texto blanco
+AURA_RADIUS_BASE = 0.38          # Radio base del foco principal (fracción del ancho)
+AURA_RADIUS_EXPANSION = 0.24     # Expansión máxima del radio al pulso de graves
+AURA_DRIFT_SPEED = 0.42          # Velocidad base de deriva horizontal orgánica
+AURA_DRIFT_SPAN = 0.16           # Desplazamiento horizontal máximo de focos secundarios
+AURA_BORDER_BASS_BOOST = 0.38    # Modulación sutil del brillo del borde fino con graves/agudos
+DEFAULT_MUSIC_AURA_INTENSITY = 0.35
 
 
 @dataclass
@@ -353,53 +354,71 @@ class LiquidGlassRenderer:
         phase: float,
         strength: float,
         is_oled_music: bool,
+        intensity: float = DEFAULT_MUSIC_AURA_INTENSITY,
     ) -> None:
-        """Pinta focos radiales ultrasuaves sincronizados a graves, medios y agudos (sin desenfoque por software)."""
+        """Pinta focos radiales discretos en la franja inferior manteniendo la mitad superior oscura."""
+        eff_int = max(0.0, min(1.0, float(intensity)))
+        if eff_int <= 0.005:
+            return
+
         w = max(20.0, rect.width())
         h = max(12.0, rect.height())
         b = max(0.0, min(1.0, bass * AURA_BASS_WEIGHT))
         m = max(0.0, min(1.0, mid * AURA_MID_WEIGHT))
         hi = max(0.0, min(1.0, high * AURA_HIGH_WEIGHT))
 
-        drive = min(1.0, b * 0.65 + m * 0.32 + hi * 0.16)
-        glow_scale = (AURA_MIN_OPACITY + (AURA_MAX_OPACITY - AURA_MIN_OPACITY) * drive) * max(0.0, min(1.0, strength))
-        tone_gain = 1.0 if is_oled_music else 0.92
+        # Curva suave: 0.35 (por defecto) resulta discreto y legible; 1.0 amplifica sin saturar
+        int_gain = 0.18 + 1.05 * (eff_int ** 0.85)
+        drive = min(1.0, b * 0.62 + m * 0.30 + hi * 0.14)
+        glow_scale = (
+            (AURA_MIN_OPACITY + (AURA_MAX_OPACITY - AURA_MIN_OPACITY) * drive)
+            * max(0.0, min(1.0, strength))
+            * int_gain
+        )
+        tone_gain = 1.0 if is_oled_music else 0.88
 
         c_main = self._aura_primary
         c_left = self._aura_secondary
         c_mid = self._aura_tertiary
 
-        # 1) Foco principal derecho (respira y expande con graves ~20-200 Hz)
-        main_cx = rect.left() + w * (0.79 - 0.05 * math.sin(phase * 0.65) - m * 0.04)
-        main_cy = rect.top() + h * (0.56 + 0.08 * math.cos(phase * 0.45))
-        main_r = w * (AURA_RADIUS_BASE + b * AURA_RADIUS_EXPANSION)
-        main_alpha = min(158, int((82 + 108 * b) * glow_scale * tone_gain))
+        # 1) Foco derecho cálido/primario concentrado en la parte inferior derecha
+        main_cx = rect.left() + w * (0.82 - 0.04 * math.sin(phase * 0.65) - m * 0.03)
+        main_cy = rect.top() + h * (0.88 + 0.05 * math.cos(phase * 0.45))
+        main_r = w * (AURA_RADIUS_BASE + b * AURA_RADIUS_EXPANSION * (0.5 + 0.5 * eff_int))
+        main_alpha = min(132, int((46 + 74 * b) * glow_scale * tone_gain))
         self._fill_soft_spot(painter, rect, QPointF(main_cx, main_cy), main_r, c_main, main_alpha)
 
-        # 2) Foco izquierdo frío/ambiente junto a la carátula
-        left_drift = math.sin(phase * 0.55) * (AURA_DRIFT_SPAN * 0.35 * (0.35 + m))
-        left_cx = rect.left() + w * (0.17 + left_drift)
-        left_cy = rect.top() + h * 0.58
-        left_r = w * (0.46 + m * 0.12 + hi * 0.06)
-        left_alpha = min(142, int((76 + 78 * m + 42 * hi) * glow_scale * tone_gain))
+        # 2) Foco izquierdo frío/ambiente bajo la carátula y borde inferior izquierdo
+        left_drift = math.sin(phase * 0.55) * (AURA_DRIFT_SPAN * 0.30 * (0.30 + m))
+        left_cx = rect.left() + w * (0.16 + left_drift)
+        left_cy = rect.top() + h * 0.90
+        left_r = w * (0.36 + m * 0.10 + hi * 0.05)
+        left_alpha = min(118, int((44 + 54 * m + 28 * hi) * glow_scale * tone_gain))
         self._fill_soft_spot(painter, rect, QPointF(left_cx, left_cy), left_r, c_left, left_alpha)
 
-        # 3) Foco secundario central con deriva horizontal lenta ligada a medios (~200-2000 Hz)
-        drift_x = 0.50 + math.sin(phase * 0.90) * (AURA_DRIFT_SPAN * (0.35 + 0.65 * m))
+        # 3) Foco secundario central muy bajo con deriva lenta ligada a medios
+        drift_x = 0.50 + math.sin(phase * 0.85) * (AURA_DRIFT_SPAN * (0.30 + 0.60 * m))
         mid_cx = rect.left() + w * drift_x
-        mid_cy = rect.top() + h * (0.66 - 0.10 * math.cos(phase * 0.70))
-        mid_r = w * (0.38 + m * 0.16)
-        mid_alpha = min(96, int((24 + 88 * m) * glow_scale * tone_gain))
+        mid_cy = rect.top() + h * (0.96 - 0.06 * math.cos(phase * 0.70))
+        mid_r = w * (0.32 + m * 0.12)
+        mid_alpha = min(76, int((16 + 56 * m) * glow_scale * tone_gain))
         self._fill_soft_spot(painter, rect, QPointF(mid_cx, mid_cy), mid_r, c_mid, mid_alpha)
 
-        # 4) Matiz sutil de agudos (~2000-8000 Hz) cerca de carátula y contorno superior (sin estrobo)
-        if hi > 0.03:
-            hi_col = lerp_color(c_left.lighter(132), c_main.lighter(136), 0.35)
-            hi_cx = rect.left() + w * (0.13 + 0.06 * math.sin(phase * 1.1))
-            hi_cy = rect.top() + h * 0.24
-            hi_r = w * 0.30
-            hi_alpha = min(74, int(78 * hi * glow_scale * tone_gain))
+        # 4) Matiz sutil de agudos en la franja baja cerca de la carátula (sin iluminar arriba)
+        if hi > 0.04:
+            hi_col = lerp_color(c_left.lighter(128), c_main.lighter(132), 0.35)
+            hi_cx = rect.left() + w * (0.14 + 0.05 * math.sin(phase * 1.05))
+            hi_cy = rect.top() + h * 0.72
+            hi_r = w * 0.24
+            hi_alpha = min(56, int(54 * hi * glow_scale * tone_gain))
             self._fill_soft_spot(painter, rect, QPointF(hi_cx, hi_cy), hi_r, hi_col, hi_alpha)
+
+        # Velo superior oscuro para preservar el contraste limpio estilo Dynamic Island
+        top_veil = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + h * 0.58))
+        top_veil.setColorAt(0.0, QColor(7, 9, 14, 155))
+        top_veil.setColorAt(0.65, QColor(8, 10, 16, 68))
+        top_veil.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(rect, top_veil)
 
     def paint_island_shell(
         self,
@@ -420,6 +439,7 @@ class LiquidGlassRenderer:
         audio_high: float = 0.0,
         audio_phase: float = 0.0,
         audio_reactive: bool = False,
+        audio_intensity: float = DEFAULT_MUSIC_AURA_INTENSITY,
     ) -> None:
         """Dibuja el cuerpo redondeado de la isla con caché en estado estable y efectos activos."""
         painter.save()
@@ -428,6 +448,7 @@ class LiquidGlassRenderer:
 
         oled_mix = max(0.0, min(1.0, float(oled_mix)))
         aura_strength = max(0.0, min(1.0, float(aura_strength)))
+        audio_intensity = max(0.0, min(1.0, float(audio_intensity)))
         can_cache = (
             self._hover_glow <= 0.01
             and drop_burst <= 0.005
@@ -454,6 +475,7 @@ class LiquidGlassRenderer:
                 round(glass_opacity, 2),
                 round(aura_strength, 2),
                 round(oled_mix, 2),
+                round(audio_intensity, 2),
                 bool(gaming_oled),
                 round(dpr, 2),
             )
@@ -480,6 +502,7 @@ class LiquidGlassRenderer:
                     aura_strength=aura_strength,
                     oled_mix=oled_mix,
                     gaming_oled=gaming_oled,
+                    audio_intensity=audio_intensity,
                 )
                 cp.end()
                 if len(self._shell_cache) >= 3:
@@ -499,6 +522,7 @@ class LiquidGlassRenderer:
                     aura_strength=aura_strength,
                     oled_mix=oled_mix,
                     gaming_oled=gaming_oled,
+                    audio_intensity=audio_intensity,
                 )
             painter.restore()
             return
@@ -518,6 +542,7 @@ class LiquidGlassRenderer:
             audio_high=audio_high,
             audio_phase=audio_phase,
             audio_reactive=audio_reactive,
+            audio_intensity=audio_intensity,
         )
 
         # Overlay dinámico de hover sobre cuerpo completo
@@ -587,6 +612,7 @@ class LiquidGlassRenderer:
         audio_high: float = 0.0,
         audio_phase: float = 0.0,
         audio_reactive: bool = False,
+        audio_intensity: float = DEFAULT_MUSIC_AURA_INTENSITY,
     ) -> None:
         """Dibuja la capa base del cuerpo de la isla (sombra, cristal/sólido, OLED y borde)."""
         painter.save()
@@ -595,7 +621,12 @@ class LiquidGlassRenderer:
 
         b_drv = max(0.0, min(1.0, float(audio_bass)))
         h_drv = max(0.0, min(1.0, float(audio_high)))
-        edge_boost = 1.0 + (AURA_BORDER_BASS_BOOST * (b_drv * 0.75 + h_drv * 0.25) if audio_reactive else 0.0)
+        audio_intensity = max(0.0, min(1.0, float(audio_intensity)))
+        edge_boost = 1.0 + (
+            AURA_BORDER_BASS_BOOST * (b_drv * 0.75 + h_drv * 0.25) * (0.25 + 0.75 * audio_intensity)
+            if audio_reactive and audio_intensity > 0.005
+            else 0.0
+        )
 
         clip_path = QPainterPath()
         clip_path.addRoundedRect(rect, radius, radius)
@@ -682,6 +713,7 @@ class LiquidGlassRenderer:
                                 audio_phase,
                                 strength=aura_strength,
                                 is_oled_music=False,
+                                intensity=audio_intensity,
                             )
                         else:
                             g1 = QRadialGradient(
@@ -752,15 +784,26 @@ class LiquidGlassRenderer:
                     painter.setPen(QPen(border_col, 1.15))
                     painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
 
-        # Capa OLED/translúcida musical con focos radiales difuminados reactivos al audio
+        # Capa OLED/translúcida musical con parte superior oscura y aura discreta inferior
         if oled_mix > 0.001 and is_compact and not (not theme.is_translucent and theme.is_album_aura):
             painter.save()
             painter.setOpacity(oled_mix)
             painter.setClipPath(clip_path)
             p_col = QColor(self._aura_primary)
+            s_col = QColor(self._aura_secondary)
             bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            bg_grad.setColorAt(0.0, QColor(7, 8, 12, 242))
-            bg_grad.setColorAt(1.0, QColor(10, 10, 15, 244))
+            bg_grad.setColorAt(0.0, QColor(6, 7, 11, 246))
+            bg_grad.setColorAt(0.48, QColor(9, 10, 16, 245))
+            tint_mix = 0.08 + 0.14 * audio_intensity
+            bg_grad.setColorAt(
+                1.0,
+                QColor(
+                    min(78, int(10 + (p_col.red() * 0.18 + s_col.red() * 0.10) * tint_mix * 2.2)),
+                    min(78, int(11 + (p_col.green() * 0.18 + s_col.green() * 0.10) * tint_mix * 2.2)),
+                    min(84, int(16 + (p_col.blue() * 0.18 + s_col.blue() * 0.10) * tint_mix * 2.2)),
+                    246,
+                ),
+            )
             painter.fillRect(rect, bg_grad)
 
             self._paint_reactive_aura_spots(
@@ -772,11 +815,16 @@ class LiquidGlassRenderer:
                 audio_phase if audio_reactive else 0.0,
                 strength=1.0,
                 is_oled_music=True,
+                intensity=audio_intensity,
             )
 
             painter.setClipping(False)
-            top_sheen_alpha = min(64, 34 + (int(22 * h_drv) if audio_reactive else 0))
-            bot_tint_alpha = min(155, 78 + (int(68 * AURA_BORDER_BASS_BOOST * (b_drv * 0.8 + h_drv * 0.2)) if audio_reactive else 0))
+            top_sheen_alpha = min(54, 30 + (int(14 * h_drv * audio_intensity) if audio_reactive else 0))
+            bot_tint_alpha = min(
+                128,
+                int(48 + 38 * audio_intensity)
+                + (int(44 * AURA_BORDER_BASS_BOOST * (b_drv * 0.8 + h_drv * 0.2) * audio_intensity) if audio_reactive else 0),
+            )
             edge_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
             edge_grad.setColorAt(0.0, QColor(255, 255, 255, top_sheen_alpha))
             edge_grad.setColorAt(

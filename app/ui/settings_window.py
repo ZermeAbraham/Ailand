@@ -250,6 +250,8 @@ class SettingsWindow(QWidget):
         on_auto_close_launchers: Optional[Callable[[bool], None]] = None,
         robot_name: str = "Ailo",
         on_robot_name: Optional[Callable[[str], None]] = None,
+        music_aura_intensity: int = 35,
+        on_music_aura_intensity: Optional[Callable[[int], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -316,6 +318,8 @@ class SettingsWindow(QWidget):
             on_auto_close_launchers=on_auto_close_launchers,
             robot_name=robot_name,
             on_robot_name=on_robot_name,
+            music_aura_intensity=music_aura_intensity,
+            on_music_aura_intensity=on_music_aura_intensity,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)
