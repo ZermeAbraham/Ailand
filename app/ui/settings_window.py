@@ -257,6 +257,10 @@ class SettingsWindow(QWidget):
         on_apply_display_profile: Optional[Callable[[str], None]] = None,
         default_currency: Optional[str] = None,
         on_default_currency: Optional[Callable[[str], None]] = None,
+        notif_listener_enabled: bool = False,
+        on_notif_listener_enabled: Optional[Callable[[bool], None]] = None,
+        otp_reader_enabled: bool = False,
+        on_otp_reader_enabled: Optional[Callable[[bool], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -329,6 +333,10 @@ class SettingsWindow(QWidget):
             on_apply_display_profile=on_apply_display_profile,
             default_currency=default_currency,
             on_default_currency=on_default_currency,
+            notif_listener_enabled=notif_listener_enabled,
+            on_notif_listener_enabled=on_notif_listener_enabled,
+            otp_reader_enabled=otp_reader_enabled,
+            on_otp_reader_enabled=on_otp_reader_enabled,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)

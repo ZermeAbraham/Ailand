@@ -56,7 +56,12 @@ class NotificationService(QObject):
         self.items: list[NotificationItem] = []
         self.dnd_enabled = bool(storage.get_setting("notif_dnd", False))
         self.notify_track_change = bool(storage.get_setting("notif_track_change", True))
-        self.listener_status_text = "Iniciando monitor de notificaciones..."
+        self.listener_enabled = bool(storage.get_setting("notif_listener_enabled", False))
+        self.listener_status_text = (
+            "Iniciando monitor de notificaciones..."
+            if self.listener_enabled
+            else "Lector de notificaciones desactivado (actívalo en Configuración → Integraciones)"
+        )
         self.listener_connected = False
 
         self._last_ac_status: Optional[int] = None
@@ -65,6 +70,7 @@ class NotificationService(QObject):
         self._game_suspended = False
         self._listener_loop: Optional[asyncio.AbstractEventLoop] = None
         self._listener_wake: Optional[asyncio.Event] = None
+        self._listener_thread: Optional[threading.Thread] = None
 
         # Señal interna para cruzar del hilo WinRT al hilo principal Qt de forma segura
         self._raw_system_toast.connect(self._on_system_toast_ui)
@@ -77,12 +83,34 @@ class NotificationService(QObject):
         if self._has_system_battery():
             self._power_timer.start()
 
-        self._listener_thread = threading.Thread(target=self._run_winrt_listener, daemon=True)
-        self._listener_thread.start()
+        if self.listener_enabled:
+            self._start_listener_thread()
 
     _raw_system_toast = Signal(str, str, str)  # source_app, title, body
     _raw_listener_status = Signal(str, bool)
     raw_toast_with_aumid = Signal(str, str, str, str)  # aumid, app_name, title, body
+
+    def _start_listener_thread(self) -> None:
+        if self._listener_thread is not None and self._listener_thread.is_alive():
+            return
+        self._stop_flag = False
+        self._listener_thread = threading.Thread(target=self._run_winrt_listener, daemon=True)
+        self._listener_thread.start()
+
+    def set_listener_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.listener_enabled = enabled
+        self.storage.set_setting("notif_listener_enabled", enabled)
+        if enabled:
+            self._on_listener_status_ui("Iniciando monitor de notificaciones...", False)
+            self._start_listener_thread()
+        else:
+            self._stop_flag = True
+            self._wake_listener()
+            self._on_listener_status_ui(
+                "Lector de notificaciones desactivado (actívalo en Configuración → Integraciones)",
+                False,
+            )
 
     def shutdown(self) -> None:
         self._stop_flag = True
@@ -350,7 +378,7 @@ class NotificationService(QObject):
         try:
             if notif_token is not None:
                 # 100% orientado a eventos (0 polling)
-                while not self._stop_flag:
+                while not self._stop_flag and self.listener_enabled:
                     wake_ev.clear()
                     while not pending_ids.empty():
                         nid = pending_ids.get_nowait()

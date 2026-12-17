@@ -2273,20 +2273,50 @@ def test_fase3_unrestricted_and_onboarding(tmp_dir: Path) -> None:
     assert st_skip.get_setting("onboarding_done", False) is True
 
     st_save = StorageManager(db_path=tmp_dir / "fase3_save.db")
-    ws = WeatherService(st_save)
-    conv2 = SmartConverterService(st_save)
-    gem2 = GeminiService(st_save)
-    da2 = DisplayAudioManager(profiles_path=tmp_dir / "ob_profiles.json")
-    dlg_ok = OnboardingDialog(st_save, weather=ws, converter=conv2, gemini=gem2, display_audio=da2)
-    idx_eur = dlg_ok.currency_combo.findData("EUR")
-    if idx_eur >= 0:
-        dlg_ok.currency_combo.setCurrentIndex(idx_eur)
-    dlg_ok.ob_prof_name_in.setText("Inicial")
-    dlg_ok._save_first_profile()
-    assert len(da2.list_profile_entries()) == 1
-    dlg_ok._on_confirm()
-    assert conv2.get_default_currency() == "EUR"
-    assert st_save.get_setting("onboarding_done", False) is True
+    island_ob = IslandWindow(st_save)
+    island_ob.show()
+    QApplication.processEvents()
+    try:
+        # Por defecto, listener de Windows y OTP arrancan desactivados (opt-in)
+        assert not island_ob.notifications.listener_enabled
+        assert not island_ob._otp_reader_enabled
+        island_ob._on_raw_toast_for_otp("Chrome", "Google Chrome", "Acceso", "Tu código OTP es 918273")
+        assert not island_ob.otp_reader.has_active_otp
+
+        sw_int = island_ob.open_settings_window(open_integrations=True)
+        QApplication.processEvents()
+        assert hasattr(sw_int.settings_tab, "_notif_listener_sw")
+        assert hasattr(sw_int.settings_tab, "_otp_reader_sw")
+        assert not sw_int.settings_tab._notif_listener_sw.isChecked()
+        assert not sw_int.settings_tab._otp_reader_sw.isChecked()
+        sw_int.close()
+        QApplication.processEvents()
+
+        dlg_ok = OnboardingDialog(
+            st_save,
+            weather=island_ob.weather,
+            converter=island_ob.converter,
+            gemini=island_ob.gemini,
+            display_audio=island_ob.display_audio,
+            on_privacy_changed=island_ob.apply_privacy_preferences,
+        )
+        idx_eur = dlg_ok.currency_combo.findData("EUR")
+        if idx_eur >= 0:
+            dlg_ok.currency_combo.setCurrentIndex(idx_eur)
+        dlg_ok.ob_prof_name_in.setText("Inicial")
+        dlg_ok._save_first_profile()
+        assert len(island_ob.display_audio.list_profile_entries()) >= 1
+        dlg_ok.chk_notif_optin.setChecked(True)
+        dlg_ok.chk_otp_optin.setChecked(True)
+        dlg_ok._on_confirm()
+        assert island_ob.converter.get_default_currency() == "EUR"
+        assert island_ob.notifications.listener_enabled is True
+        assert island_ob._otp_reader_enabled is True
+        assert st_save.get_setting("onboarding_done", False) is True
+    finally:
+        island_ob.shutdown()
+        island_ob.close()
+        QApplication.processEvents()
 
     st.close()
     st_skip.close()

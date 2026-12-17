@@ -283,6 +283,10 @@ class SettingsTab(QWidget):
         on_apply_display_profile: Optional[Callable[[str], None]] = None,
         default_currency: Optional[str] = None,
         on_default_currency: Optional[Callable[[str], None]] = None,
+        notif_listener_enabled: bool = False,
+        on_notif_listener_enabled: Optional[Callable[[bool], None]] = None,
+        otp_reader_enabled: bool = False,
+        on_otp_reader_enabled: Optional[Callable[[bool], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -317,6 +321,10 @@ class SettingsTab(QWidget):
         self._on_apply_display_profile = on_apply_display_profile
         self._default_currency = (default_currency or "").strip().upper() or detect_system_currency()
         self._on_default_currency = on_default_currency
+        self._notif_listener_enabled = bool(notif_listener_enabled)
+        self._on_notif_listener_enabled = on_notif_listener_enabled
+        self._otp_reader_enabled = bool(otp_reader_enabled)
+        self._on_otp_reader_enabled = on_otp_reader_enabled
         _ = (otp_imap_config, on_otp_imap_changed)
         self._theme: Optional[ThemeSpec] = None
         self._current_section = "general"
@@ -1084,14 +1092,34 @@ class SettingsTab(QWidget):
 
         vl.addWidget(gi)
 
-        vl.addWidget(self._section_label("Autocompletado de Códigos OTP (2FA)"))
+        vl.addWidget(self._section_label("Privacidad: Notificaciones y Códigos OTP (2FA)"))
         go = MacSettingsGroup()
-        self.otp_win_badge = QLabel("Activo")
+        self._notif_listener_sw = self._make_switch(
+            self._notif_listener_enabled,
+            self._handle_notif_listener_toggle,
+        )
+        go.add_row(
+            "Leer notificaciones de Windows",
+            self._notif_listener_sw,
+            "Desactivado por defecto. Lee avisos de Windows en tiempo real en RAM para mostrarlos en la isla (requiere permiso de Windows).",
+        )
+
+        self._otp_reader_sw = self._make_switch(
+            self._otp_reader_enabled,
+            self._handle_otp_reader_toggle,
+        )
+        go.add_row(
+            "Detectar códigos OTP (2FA) en RAM",
+            self._otp_reader_sw,
+            "Desactivado por defecto. Extrae códigos de verificación en RAM por 30s sin guardarlos en BD ni en el historial Win+V.",
+        )
+
+        self.otp_win_badge = QLabel("Activo" if self._otp_reader_enabled else "Desactivado")
         self.otp_win_badge.setObjectName("Badge")
         go.add_row(
-            "Lectura desde notificaciones de Windows",
+            "Estado del lector OTP",
             self.otp_win_badge,
-            "Detecta códigos de SMS (Enlace Móvil), apps de correo y navegador en tiempo real sin guardarlos en el historial del portapapeles (Win+V).",
+            "Qué sale de tu equipo: nada de notificaciones/OTP; solo salen consultas explícitas a Gemini, Clima, Divisas, Letras y GitHub Releases.",
         )
         vl.addWidget(go)
         vl.addStretch()
@@ -1263,6 +1291,27 @@ class SettingsTab(QWidget):
         self._robot_name = clean
         if self._on_robot_name is not None:
             self._on_robot_name(clean)
+
+    def _handle_notif_listener_toggle(self, enabled: bool) -> None:
+        self._notif_listener_enabled = bool(enabled)
+        if self._on_notif_listener_enabled is not None:
+            self._on_notif_listener_enabled(self._notif_listener_enabled)
+
+    def _handle_otp_reader_toggle(self, enabled: bool) -> None:
+        self._otp_reader_enabled = bool(enabled)
+        self.otp_win_badge.setText("Activo" if self._otp_reader_enabled else "Desactivado")
+        if self._on_otp_reader_enabled is not None:
+            self._on_otp_reader_enabled(self._otp_reader_enabled)
+
+    def sync_privacy_switches(self, notif_enabled: bool, otp_enabled: bool) -> None:
+        self._notif_listener_enabled = bool(notif_enabled)
+        self._otp_reader_enabled = bool(otp_enabled)
+        if hasattr(self, "_notif_listener_sw"):
+            self._notif_listener_sw.set_checked_silent(self._notif_listener_enabled)
+        if hasattr(self, "_otp_reader_sw"):
+            self._otp_reader_sw.set_checked_silent(self._otp_reader_enabled)
+        if hasattr(self, "otp_win_badge"):
+            self.otp_win_badge.setText("Activo" if self._otp_reader_enabled else "Desactivado")
 
     def _on_currency_changed(self, code: str) -> None:
         clean = (code or "").strip().upper()

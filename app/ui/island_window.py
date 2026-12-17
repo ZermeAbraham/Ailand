@@ -323,6 +323,7 @@ class IslandWindow(QWidget):
         self._game_mode_action = str(storage.get_setting("game_mode_action", "suspend_hide"))
         self._gamepad_haptics = bool(storage.get_setting("gamepad_haptics", True))
         self._auto_close_launchers = bool(storage.get_setting("auto_close_launchers", True))
+        self._otp_reader_enabled = bool(storage.get_setting("otp_reader_enabled", False))
         self._robot_name = str(storage.get_setting("robot_name", "Ailo") or "Ailo").strip()[:24] or "Ailo"
         self._x_offset = int(storage.get_setting("x_offset", 0))
         self._modules: dict[str, bool] = {
@@ -524,6 +525,10 @@ class IslandWindow(QWidget):
         self.converter = SmartConverterService(storage, self)
         self.shelf_ocr = ShelfOcrService(self)
         self.notifications = NotificationService(storage, self)
+        self._last_listener_status = (
+            self.notifications.listener_status_text,
+            self.notifications.listener_connected,
+        )
         self.audio_meter = AudioMeterService()
         self.sys_monitor = SystemMonitorService(self)
         self.telemetry = ProcessTelemetry()
@@ -1253,6 +1258,10 @@ class IslandWindow(QWidget):
                 on_apply_display_profile=self.switch_display_profile,
                 default_currency=self.converter.get_default_currency(),
                 on_default_currency=self.set_default_currency,
+                notif_listener_enabled=self.notifications.listener_enabled,
+                on_notif_listener_enabled=self.set_notif_listener_enabled,
+                otp_reader_enabled=self._otp_reader_enabled,
+                on_otp_reader_enabled=self.set_otp_reader_enabled,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -1340,7 +1349,7 @@ class IslandWindow(QWidget):
         self.shelf_ocr.shelf_changed.connect(self._on_shelf_changed)
 
         self.notifications.notification_arrived.connect(self._on_realtime_notification)
-        self.notifications.raw_toast_with_aumid.connect(self.otp_reader.on_notification)
+        self.notifications.raw_toast_with_aumid.connect(self._on_raw_toast_for_otp)
         self.notifications.notifications_changed.connect(self._on_notifications_count_changed)
         self.notifications.listener_status_changed.connect(self._on_listener_status_changed)
         self.otp_reader.otp_detected.connect(self._on_otp_detected)
@@ -2260,15 +2269,37 @@ class IslandWindow(QWidget):
         clean = self.converter.set_default_currency(code)
         self.show_toast("Moneda predeterminada", clean, duration_ms=2200, category="info")
 
+    def _on_raw_toast_for_otp(self, aumid: str, app_name: str, title: str, body: str) -> None:
+        if not self._otp_reader_enabled:
+            return
+        self.otp_reader.on_notification(aumid, app_name, title, body)
+
+    def set_notif_listener_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.notifications.set_listener_enabled(enabled)
+        if self._settings_window is not None:
+            self._settings_window.settings_tab.sync_privacy_switches(
+                self.notifications.listener_enabled,
+                self._otp_reader_enabled,
+            )
+
+    def set_otp_reader_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self._otp_reader_enabled = enabled
+        self.storage.set_setting("otp_reader_enabled", enabled)
+        if enabled and not self.notifications.listener_enabled:
+            self.notifications.set_listener_enabled(True)
+        if not enabled:
+            self.otp_reader.expire_and_wipe()
+        if self._settings_window is not None:
+            self._settings_window.settings_tab.sync_privacy_switches(
+                self.notifications.listener_enabled,
+                self._otp_reader_enabled,
+            )
+
     def apply_privacy_preferences(self, notif_enabled: bool, otp_enabled: bool) -> None:
-        if hasattr(self, "set_notif_listener_enabled"):
-            self.set_notif_listener_enabled(bool(notif_enabled))
-        else:
-            self.storage.set_setting("notif_listener_enabled", bool(notif_enabled))
-        if hasattr(self, "set_otp_reader_enabled"):
-            self.set_otp_reader_enabled(bool(otp_enabled))
-        else:
-            self.storage.set_setting("otp_reader_enabled", bool(otp_enabled))
+        self.set_notif_listener_enabled(bool(notif_enabled))
+        self.set_otp_reader_enabled(bool(otp_enabled))
 
     def set_gamepad_haptics(self, enabled: bool) -> None:
         self._gamepad_haptics = bool(enabled)
