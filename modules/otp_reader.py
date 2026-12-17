@@ -700,6 +700,77 @@ def test_imap_connection(
                 pass
 
 
+class _PeekableSockFile:
+    """Reemplaza conn.file con buffer explícito sin lock bloqueante para IDLE + FETCH."""
+
+    def __init__(self, sock) -> None:
+        self._sock = sock
+        self._buf = bytearray()
+
+    def has_pending(self) -> bool:
+        if self._buf:
+            return True
+        pending_fn = getattr(self._sock, "pending", None)
+        if callable(pending_fn):
+            try:
+                return int(pending_fn()) > 0
+            except Exception:
+                return False
+        return False
+
+    def _fill(self, min_bytes: int = 1) -> bool:
+        while len(self._buf) < min_bytes:
+            chunk = self._sock.recv(8192)
+            if not chunk:
+                return False
+            self._buf.extend(chunk)
+        return True
+
+    def readline(self, limit: int = -1) -> bytes:
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl >= 0:
+                end = nl + 1 if limit < 0 else min(nl + 1, limit)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if limit >= 0 and len(self._buf) >= limit:
+                out = bytes(self._buf[:limit])
+                del self._buf[:limit]
+                return out
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+            self._buf.extend(chunk)
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if size < 0:
+            while True:
+                chunk = self._sock.recv(8192)
+                if not chunk:
+                    break
+                self._buf.extend(chunk)
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        while len(self._buf) < size:
+            chunk = self._sock.recv(max(4096, size - len(self._buf)))
+            if not chunk:
+                break
+            self._buf.extend(chunk)
+        take = min(size, len(self._buf))
+        out = bytes(self._buf[:take])
+        del self._buf[:take]
+        return out
+
+    def close(self) -> None:
+        self._buf.clear()
+
+
 class ImapOtpWatcher(QObject):
     """Cliente IMAP IDLE (RFC 2177) persistente en un hilo único; 0 conexiones sin cuenta."""
 
@@ -731,14 +802,14 @@ class ImapOtpWatcher(QObject):
         self._uid_validity = ""
         self._seen_uids: list[int] = []
         self._thread: Optional[threading.Thread] = None
+        self._worker_active = False
         self._active_conn: Optional[imaplib.IMAP4_SSL] = None
         self._connected = False
         self._status_text = "Sin cuenta configurada"
 
     @property
     def is_running(self) -> bool:
-        th = self._thread
-        return bool(th is not None and th.is_alive())
+        return bool(self._worker_active or (self._thread is not None and self._thread.is_alive()))
 
     @property
     def is_connected(self) -> bool:
@@ -772,13 +843,25 @@ class ImapOtpWatcher(QObject):
     def _ensure_worker_locked(self) -> None:
         if not self._is_ready_locked():
             return
-        if self._thread is None or not self._thread.is_alive():
+        if not self._worker_active:
+            self._worker_active = True
             self._thread = threading.Thread(
                 target=self._worker_loop,
                 name="AilandImapIdle",
                 daemon=True,
             )
             self._thread.start()
+
+    def _abort_conn_socket(self, conn: Optional[imaplib.IMAP4_SSL]) -> None:
+        """Despierta un recv/select bloqueante sin tocar BufferedReader desde otro hilo."""
+        if conn is None:
+            return
+        raw_sock = getattr(conn, "sock", None)
+        if raw_sock is not None:
+            try:
+                raw_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _close_conn_quiet(self, conn: Optional[imaplib.IMAP4_SSL], send_logout: bool = False) -> None:
         if conn is None:
@@ -788,7 +871,8 @@ class ImapOtpWatcher(QObject):
                 conn.logout()
             except Exception:
                 pass
-        for attr in ("sock", "file"):
+        self._abort_conn_socket(conn)
+        for attr in ("file", "sock"):
             obj = getattr(conn, attr, None)
             if obj is not None:
                 try:
@@ -826,7 +910,7 @@ class ImapOtpWatcher(QObject):
                 self._password = ""
                 self._stop_flag = False
                 self._wake_event.set()
-                self._close_conn_quiet(self._active_conn)
+                self._abort_conn_socket(self._active_conn)
                 self._set_status(prov_err, False)
                 return
 
@@ -840,10 +924,11 @@ class ImapOtpWatcher(QObject):
             self._wake_event.set()
 
             if self._is_ready_locked():
+                self._abort_conn_socket(self._active_conn)
                 self._set_status(f"Conectando a {self._host}...", False)
                 self._ensure_worker_locked()
             else:
-                self._close_conn_quiet(self._active_conn)
+                self._abort_conn_socket(self._active_conn)
                 if self._enabled and self._suspended:
                     self._set_status("Pausado (Modo Juego)", False)
                 elif self._enabled:
@@ -859,7 +944,7 @@ class ImapOtpWatcher(QObject):
             self._suspended = sus
             self._wake_event.set()
             if sus:
-                self._close_conn_quiet(self._active_conn)
+                self._abort_conn_socket(self._active_conn)
                 if self._enabled and self._host:
                     self._set_status("Pausado (Modo Juego)", False)
             elif self._is_ready_locked():
@@ -875,7 +960,7 @@ class ImapOtpWatcher(QObject):
             self._force_reconnect = True
             self._reset_backoff = True
             self._wake_event.set()
-            self._close_conn_quiet(self._active_conn)
+            self._abort_conn_socket(self._active_conn)
             self._ensure_worker_locked()
 
     def stop(self) -> None:
@@ -887,7 +972,7 @@ class ImapOtpWatcher(QObject):
             self._wake_event.set()
             conn = self._active_conn
             th = self._thread
-        self._close_conn_quiet(conn)
+        self._abort_conn_socket(conn)
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=0.8)
         self._set_status("Desconectado", False)
@@ -895,17 +980,28 @@ class ImapOtpWatcher(QObject):
     def _connect_and_login(self, host: str, port: int, user: str, pwd: str) -> imaplib.IMAP4_SSL:
         ctx = ssl.create_default_context()
         conn = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=15)
-        raw_sock = getattr(conn, "sock", None)
-        if raw_sock is not None:
-            try:
-                raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            except OSError:
-                pass
-        conn.login(user, pwd)
-        typ, _ = conn.select("INBOX", readonly=True)
-        if typ != "OK":
-            raise imaplib.IMAP4.error("No se pudo abrir INBOX en modo solo lectura")
-        return conn
+        try:
+            raw_sock = getattr(conn, "sock", None)
+            if raw_sock is not None:
+                try:
+                    raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                except OSError:
+                    pass
+                old_file = getattr(conn, "file", None)
+                if old_file is not None:
+                    try:
+                        old_file.close()
+                    except Exception:
+                        pass
+                conn.file = _PeekableSockFile(raw_sock)
+            conn.login(user, pwd)
+            typ, _ = conn.select("INBOX", readonly=True)
+            if typ != "OK":
+                raise imaplib.IMAP4.error("No se pudo abrir INBOX en modo solo lectura")
+            return conn
+        except Exception:
+            self._close_conn_quiet(conn, send_logout=False)
+            raise
 
     def _read_uidvalidity_and_uidnext(self, conn: imaplib.IMAP4_SSL) -> tuple[str, int]:
         uidv = ""
@@ -1034,11 +1130,18 @@ class ImapOtpWatcher(QObject):
         tag = conn._new_tag()
         conn.send(tag + b" IDLE\r\n")
 
+        def _has_stream_data() -> bool:
+            fobj = getattr(conn, "file", None)
+            has_pend = getattr(fobj, "has_pending", None)
+            if callable(has_pend) and has_pend():
+                return True
+            return getattr(raw_sock, "pending", lambda: 0)() > 0
+
         # Esperar confirmación '+' del servidor antes de entrar en espera pasiva
         ack_deadline = time.monotonic() + 8.0
+        got_ack = False
         while time.monotonic() < ack_deadline:
-            pending = getattr(raw_sock, "pending", lambda: 0)()
-            if pending <= 0:
+            if not _has_stream_data():
                 readable, _, _ = select.select([raw_sock], [], [], 1.0)
                 if not readable:
                     with self._lock:
@@ -1059,9 +1162,12 @@ class ImapOtpWatcher(QObject):
             if not line:
                 raise EOFError("Conexión IMAP cerrada durante IDLE")
             if line.startswith(b"+"):
+                got_ack = True
                 break
             if line.startswith(tag):
                 raise imaplib.IMAP4.error("El servidor rechazó IDLE")
+        if not got_ack:
+            raise TimeoutError("Timeout esperando confirmación IDLE del servidor")
 
         idle_deadline = time.monotonic() + self._IDLE_RENEW_SEC
         reason = "renew"
@@ -1076,8 +1182,7 @@ class ImapOtpWatcher(QObject):
                 ):
                     reason = "wake"
                     break
-            pending = getattr(raw_sock, "pending", lambda: 0)()
-            if pending <= 0:
+            if not _has_stream_data():
                 readable, _, _ = select.select([raw_sock], [], [], 1.0)
                 if not readable:
                     continue
@@ -1093,86 +1198,103 @@ class ImapOtpWatcher(QObject):
 
         conn.send(b"DONE\r\n")
         done_deadline = time.monotonic() + 8.0
+        got_done = False
         while time.monotonic() < done_deadline:
+            if not _has_stream_data():
+                readable, _, _ = select.select([raw_sock], [], [], 1.0)
+                if not readable:
+                    continue
             line = conn.readline()
             if not line:
                 raise EOFError("Conexión IMAP cerrada tras DONE")
             if line.startswith(tag):
+                got_done = True
                 break
+        if not got_done:
+            raise TimeoutError("Timeout esperando cierre de IDLE (DONE)")
         return reason
 
     def _worker_loop(self) -> None:
         backoff_idx = 0
-        while True:
-            with self._lock:
-                if not self._is_ready_locked():
-                    self._active_conn = None
-                    return
-                gen = self._config_gen
-                host = self._host
-                port = self._port
-                user = self._email
-                pwd = self._password
-                self._force_reconnect = False
-                if self._reset_backoff:
-                    backoff_idx = 0
-                    self._reset_backoff = False
-                self._wake_event.clear()
-
-            conn: Optional[imaplib.IMAP4_SSL] = None
-            auth_failed = False
-            try:
-                conn = self._connect_and_login(host, port, user, pwd)
+        try:
+            while True:
                 with self._lock:
-                    if self._stop_flag or not self._enabled or self._suspended or self._config_gen != gen:
-                        self._close_conn_quiet(conn, send_logout=True)
-                        continue
-                    self._active_conn = conn
-                backoff_idx = 0
-                self._set_status(f"Conectado (IDLE) • {host}", True)
-                self._sync_mailbox_baseline(conn, host)
-
-                while True:
-                    with self._lock:
-                        if (
-                            self._stop_flag
-                            or not self._enabled
-                            or self._suspended
-                            or self._force_reconnect
-                            or self._config_gen != gen
-                        ):
-                            break
-                    outcome = self._idle_step(conn, gen)
-                    if outcome == "wake":
-                        break
-                    self._fetch_new_uids(conn, host)
-            except imaplib.IMAP4.error as exc:
-                safe_err = _sanitize_imap_error(exc, pwd)
-                log.info("IMAP OTP error: %s", safe_err)
-                auth_failed = "AUTH" in safe_err.upper() or "LOGIN" in safe_err.upper() or "CRED" in safe_err.upper()
-                self._set_status(
-                    "Credenciales rechazadas en IMAP" if auth_failed else f"Error IMAP: {safe_err[:80]}",
-                    False,
-                )
-            except Exception as exc:
-                safe_err = _sanitize_imap_error(exc, pwd)
-                log.debug("IMAP OTP reconectando: %s", safe_err)
-                with self._lock:
-                    if self._is_ready_locked():
-                        self._set_status("Reconectando IMAP...", False)
-            finally:
-                with self._lock:
-                    if self._active_conn is conn:
+                    if not self._is_ready_locked():
                         self._active_conn = None
-                self._close_conn_quiet(conn, send_logout=False)
+                        self._worker_active = False
+                        self._thread = None
+                        return
+                    gen = self._config_gen
+                    host = self._host
+                    port = self._port
+                    user = self._email
+                    pwd = self._password
+                    self._force_reconnect = False
+                    if self._reset_backoff:
+                        backoff_idx = 0
+                        self._reset_backoff = False
+                    self._wake_event.clear()
 
+                conn: Optional[imaplib.IMAP4_SSL] = None
+                auth_failed = False
+                try:
+                    conn = self._connect_and_login(host, port, user, pwd)
+                    with self._lock:
+                        if self._stop_flag or not self._enabled or self._suspended or self._config_gen != gen:
+                            self._close_conn_quiet(conn, send_logout=True)
+                            continue
+                        self._active_conn = conn
+                    backoff_idx = 0
+                    self._set_status(f"Conectado (IDLE) • {host}", True)
+                    self._sync_mailbox_baseline(conn, host)
+
+                    while True:
+                        with self._lock:
+                            if (
+                                self._stop_flag
+                                or not self._enabled
+                                or self._suspended
+                                or self._force_reconnect
+                                or self._config_gen != gen
+                            ):
+                                break
+                        outcome = self._idle_step(conn, gen)
+                        if outcome == "wake":
+                            break
+                        self._fetch_new_uids(conn, host)
+                except imaplib.IMAP4.error as exc:
+                    safe_err = _sanitize_imap_error(exc, pwd)
+                    log.info("IMAP OTP error: %s", safe_err)
+                    auth_failed = "AUTH" in safe_err.upper() or "LOGIN" in safe_err.upper() or "CRED" in safe_err.upper()
+                    self._set_status(
+                        "Credenciales rechazadas en IMAP" if auth_failed else f"Error IMAP: {safe_err[:80]}",
+                        False,
+                    )
+                except Exception as exc:
+                    safe_err = _sanitize_imap_error(exc, pwd)
+                    log.debug("IMAP OTP reconectando: %s", safe_err)
+                    with self._lock:
+                        if self._is_ready_locked():
+                            self._set_status("Reconectando IMAP...", False)
+                finally:
+                    with self._lock:
+                        if self._active_conn is conn:
+                            self._active_conn = None
+                    self._close_conn_quiet(conn, send_logout=False)
+
+                with self._lock:
+                    if not self._is_ready_locked():
+                        self._worker_active = False
+                        self._thread = None
+                        return
+                    if self._force_reconnect or self._config_gen != gen:
+                        continue
+
+                wait_s = 60 if auth_failed else self._BACKOFF_STEPS[min(backoff_idx, len(self._BACKOFF_STEPS) - 1)]
+                backoff_idx = min(backoff_idx + 1, len(self._BACKOFF_STEPS) - 1)
+                self._wake_event.wait(timeout=wait_s)
+                self._wake_event.clear()
+        finally:
             with self._lock:
-                if not self._is_ready_locked():
-                    return
-                if self._force_reconnect or self._config_gen != gen:
-                    continue
-
-            wait_s = 60 if auth_failed else self._BACKOFF_STEPS[min(backoff_idx, len(self._BACKOFF_STEPS) - 1)]
-            backoff_idx = min(backoff_idx + 1, len(self._BACKOFF_STEPS) - 1)
-            self._wake_event.wait(timeout=wait_s)
-            self._wake_event.clear()
+                self._worker_active = False
+                self._thread = None

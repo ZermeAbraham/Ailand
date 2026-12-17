@@ -2545,6 +2545,23 @@ def test_otp_fase1_imap_idle(tmp_dir: Path) -> None:
     fetch_specs = [str(c[2]) for c in fake_conn.calls if c[0] == "FETCH"]
     assert all("BODY.PEEK" in s for s in fetch_specs)
     assert not any("UNSEEN" in str(c) for c in fake_conn.calls)
+
+    # 3b) _PeekableSockFile detecta líneas pendientes en buffer sin depender de select()
+    import socket as _sock_mod
+    from modules.otp_reader import _PeekableSockFile
+
+    s_a, s_b = _sock_mod.socketpair()
+    try:
+        s_a.sendall(b"+ idling\r\n* 12 EXISTS\r\n")
+        pf = _PeekableSockFile(s_b)
+        assert pf.readline() == b"+ idling\r\n"
+        assert pf.has_pending() is True
+        assert pf.readline() == b"* 12 EXISTS\r\n"
+        assert pf.has_pending() is False
+        pf.close()
+    finally:
+        s_a.close()
+        s_b.close()
     reader.shutdown()
 
     # 4) Persistencia DPAPI en IslandWindow, UI en Ajustes/Onboarding y limpieza de cuenta (sin red real)

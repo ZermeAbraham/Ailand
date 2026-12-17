@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import APP_VERSION, resource_path
-from app.crypto import dpapi_encrypt_b64
+from app.crypto import dpapi_decrypt_b64, dpapi_encrypt_b64
 from app.icons import draw_icon_pixmap
 from app.services.converter_service import SUPPORTED_CURRENCIES, detect_system_currency
 from app.services.system_monitor import is_startup_enabled, set_startup_enabled
@@ -532,6 +532,7 @@ class OnboardingDialog(QDialog):
         self.ob_imap_email = QLineEdit(imap_box)
         self.ob_imap_email.setPlaceholderText("Correo electrónico (opcional)")
         self.ob_imap_email.setText(str(self.storage.get_setting("otp_imap_email", "") or ""))
+        self.ob_imap_email.textChanged.connect(lambda _t: setattr(self, "_imap_cleared", False))
         il.addWidget(self.ob_imap_email)
 
         pw_row = QHBoxLayout()
@@ -544,6 +545,7 @@ class OnboardingDialog(QDialog):
             if self._ob_has_saved_pwd
             else "Contraseña de aplicación (opcional)"
         )
+        self.ob_imap_pass.textChanged.connect(lambda _t: setattr(self, "_imap_cleared", False))
         btn_ob_eye = QPushButton("Ver", imap_box)
         btn_ob_eye.setObjectName("BtnSec")
         btn_ob_eye.clicked.connect(
@@ -696,6 +698,9 @@ class OnboardingDialog(QDialog):
             return
         email_addr = self.ob_imap_email.text().strip()
         pwd = self.ob_imap_pass.text().strip()
+        if not pwd and self._ob_has_saved_pwd:
+            blob = str(self.storage.get_setting("otp_imap_password_dpapi", "") or "")
+            pwd = dpapi_decrypt_b64(blob) if blob else ""
         if not host or not email_addr or not pwd:
             self.ob_imap_status.setText("Escribe correo y contraseña de aplicación para probar.")
             return
@@ -705,7 +710,10 @@ class OnboardingDialog(QDialog):
 
         def _worker() -> None:
             ok, msg = test_imap_connection(host, email_addr, pwd, port=port, provider=prov)
-            self._imap_test_done.emit(bool(ok), str(msg))
+            try:
+                self._imap_test_done.emit(bool(ok), str(msg))
+            except RuntimeError:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 

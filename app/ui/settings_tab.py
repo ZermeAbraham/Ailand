@@ -1516,7 +1516,10 @@ class SettingsTab(QWidget):
                 ok, msg = self._on_otp_imap_test(prov, host, port, email_addr, pwd)
             else:
                 ok, msg = test_imap_connection(host, email_addr, pwd, port=port, provider=prov)
-            self._imap_test_done.emit(bool(ok), str(msg))
+            try:
+                self._imap_test_done.emit(bool(ok), str(msg))
+            except RuntimeError:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
