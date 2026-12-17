@@ -247,7 +247,7 @@ class SettingsWindow(QWidget):
         on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
         gamepad_haptics: bool = True,
         on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
-        auto_close_launchers: bool = True,
+        auto_close_launchers: bool = False,
         on_auto_close_launchers: Optional[Callable[[bool], None]] = None,
         robot_name: str = "Ailo",
         on_robot_name: Optional[Callable[[str], None]] = None,

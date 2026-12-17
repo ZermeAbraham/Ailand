@@ -322,7 +322,7 @@ class IslandWindow(QWidget):
         self._fullscreen_behavior = str(storage.get_setting("fullscreen_behavior", "micro"))
         self._game_mode_action = str(storage.get_setting("game_mode_action", "suspend_hide"))
         self._gamepad_haptics = bool(storage.get_setting("gamepad_haptics", True))
-        self._auto_close_launchers = bool(storage.get_setting("auto_close_launchers", True))
+        self._auto_close_launchers = bool(storage.get_setting("auto_close_launchers", False))
         self._otp_reader_enabled = bool(storage.get_setting("otp_reader_enabled", False))
         self._robot_name = str(storage.get_setting("robot_name", "Ailo") or "Ailo").strip()[:24] or "Ailo"
         self._x_offset = int(storage.get_setting("x_offset", 0))

@@ -273,7 +273,7 @@ class SettingsTab(QWidget):
         on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
         gamepad_haptics: bool = True,
         on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
-        auto_close_launchers: bool = True,
+        auto_close_launchers: bool = False,
         on_auto_close_launchers: Optional[Callable[[bool], None]] = None,
         robot_name: str = "Ailo",
         on_robot_name: Optional[Callable[[str], None]] = None,
@@ -527,7 +527,11 @@ class SettingsTab(QWidget):
         g1.add_row("Modo de apertura", self._hover_seg, "Expandir al pasar el cursor o solo al hacer clic")
 
         self._leave_sw = self._make_switch(auto_close_on_leave, on_leave_close_mode)
-        g1.add_row("Cerrar al retirar el cursor", self._leave_sw, "Contrae automáticamente al salir del panel")
+        g1.add_row(
+            "Contraer panel al retirar el cursor",
+            self._leave_sw,
+            "Solo contrae la cápsula de Ailand al salir con el cursor (no cierra programas externos)",
+        )
 
         self._startup_sw = self._make_switch(is_startup_enabled(), self._on_toggle_startup)
         g1.add_row("Iniciar con Windows", self._startup_sw, "Arranque automático en segundo plano")
@@ -579,7 +583,7 @@ class SettingsTab(QWidget):
         g2.add_row(
             "Cerrar launchers al abrir juegos",
             self._launchers_sw,
-            "Cierra ventanas de Steam y finaliza Epic Games / Playnite tras iniciar un juego",
+            "Desactivado por defecto. Cierra ventanas de Steam (steam.exe/steamwebhelper.exe) y Playnite (playnite.desktopapp.exe), y finaliza Epic Games (epicgameslauncher.exe/epicwebhelper.exe).",
         )
         vl.addWidget(g2)
 
@@ -1063,7 +1067,7 @@ class SettingsTab(QWidget):
         gi.add_row(
             "Estado de la clave",
             self.int_status_badge,
-            "Se guarda únicamente en la base de datos local de tu PC",
+            "Se guarda cifrada localmente con Windows DPAPI en tu PC",
         )
 
         key_wrap = QWidget()

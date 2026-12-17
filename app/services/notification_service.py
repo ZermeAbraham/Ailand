@@ -92,7 +92,10 @@ class NotificationService(QObject):
 
     def _start_listener_thread(self) -> None:
         if self._listener_thread is not None and self._listener_thread.is_alive():
-            return
+            self._listener_thread.join(timeout=0.35)
+            if self._listener_thread.is_alive():
+                self._stop_flag = False
+                return
         self._stop_flag = False
         self._listener_thread = threading.Thread(target=self._run_winrt_listener, daemon=True)
         self._listener_thread.start()

@@ -355,7 +355,7 @@ class OnboardingDialog(QDialog):
         t.setStyleSheet("font-size: 13px; font-weight: 600;")
         d = QLabel(
             "Si tienes una API key gratuita de Google AI Studio, pégala aquí. "
-            "Se guardará únicamente de forma local en tu PC. Sin clave, el conversor y calculadora locales siguen funcionando.",
+            "Se guardará cifrada localmente con Windows DPAPI en tu PC. Sin clave, el conversor y calculadora locales siguen funcionando.",
             box,
         )
         d.setWordWrap(True)

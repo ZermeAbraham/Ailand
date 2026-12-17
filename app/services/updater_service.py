@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -60,12 +61,16 @@ def select_release_asset(
         return None, ""
     valid = [a for a in assets if isinstance(a, dict) and a.get("browser_download_url")]
     sha_map: dict[str, str] = {}
+    sums_url = ""
     for a in valid:
         name = str(a.get("name") or "")
-        if name.lower().endswith(".sha256"):
-            base = name[:-7].lower()
+        nl = name.lower()
+        if nl.endswith(".sha256"):
+            base = nl[:-7]
             sha_map[base] = str(a["browser_download_url"])
-            sha_map[name.lower()] = str(a["browser_download_url"])
+            sha_map[nl] = str(a["browser_download_url"])
+        elif nl in ("sha256sums.txt", "sha256sums"):
+            sums_url = str(a["browser_download_url"])
 
     exe_candidates: list[dict] = []
     zip_candidates: list[dict] = []
@@ -88,17 +93,45 @@ def select_release_asset(
     if chosen is None:
         return None, ""
     cname_l = str(chosen.get("name") or "").lower()
-    sha_url = sha_map.get(cname_l) or sha_map.get(f"{cname_l}.sha256") or ""
-    if not sha_url and sha_map:
-        sha_url = next(iter(sha_map.values()))
+    sha_url = sha_map.get(cname_l) or sha_map.get(f"{cname_l}.sha256") or sums_url
     return chosen, sha_url
 
 
-def _verify_sha256_text(file_path: Path, sha_text: str) -> bool:
-    tokens = re.findall(r"\b[a-fA-F0-9]{64}\b", sha_text or "")
-    if not tokens:
-        return True
-    expected = tokens[0].lower()
+def _verify_sha256_text(file_path: Path, sha_text: str, expected_filename: str = "") -> bool:
+    """Verifica estrictamente que exista un SHA-256 válido y coincida con el archivo exacto."""
+    entries: list[tuple[str, str]] = []
+    for line in (sha_text or "").splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        m = re.match(r"^([a-fA-F0-9]{64})(?:\s+\*?(.+?))?$", clean)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        fname_raw = (m.group(2) or "").strip()
+        fname_base = fname_raw.replace("\\", "/").split("/")[-1].lower() if fname_raw else ""
+        entries.append((digest, fname_base))
+
+    if not entries:
+        return False
+
+    target_base = (expected_filename or "").replace("\\", "/").split("/")[-1].strip().lower()
+    expected = ""
+    has_any_filename = any(fn for _dig, fn in entries)
+    if target_base and has_any_filename:
+        for dig, fn in entries:
+            if fn == target_base:
+                expected = dig
+                break
+        if not expected:
+            return False
+    elif has_any_filename and not target_base:
+        return False
+    elif len(entries) == 1:
+        expected = entries[0][0]
+    else:
+        return False
+
     h = hashlib.sha256()
     with open(file_path, "rb") as f:
         while True:
@@ -106,7 +139,7 @@ def _verify_sha256_text(file_path: Path, sha_text: str) -> bool:
             if not chunk:
                 break
             h.update(chunk)
-    return h.hexdigest().lower() == expected
+    return hmac.compare_digest(h.hexdigest().lower(), expected)
 
 
 def _is_frozen_onefile() -> bool:
@@ -260,7 +293,11 @@ class UpdaterService(QObject):
         ).start()
 
     def _download_worker(self, info: UpdateInfo) -> None:
+        tmp_dest: Optional[Path] = None
         try:
+            if not info.sha256_url:
+                raise RuntimeError("El release no incluye archivo SHA-256; actualización cancelada.")
+
             UPDATES_DIR.mkdir(parents=True, exist_ok=True)
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", info.asset_name or "Ailand.exe")
             dest = UPDATES_DIR / f"update_{info.version}_{safe_name}"
@@ -288,17 +325,19 @@ class UpdaterService(QObject):
                                 last_pct = pct
                                 self.download_progress.emit(pct)
 
-            if info.sha256_url:
-                try:
-                    sc, raw_sha = http_get_bytes(
-                        info.sha256_url, headers={"User-Agent": USER_AGENT}, timeout=10.0
-                    )
-                    if sc == 200:
-                        sha_txt = raw_sha.decode("utf-8", errors="ignore")
-                        if not _verify_sha256_text(tmp_dest, sha_txt):
-                            raise RuntimeError("Error de integridad SHA-256 en la descarga.")
-                except HttpClientError:
-                    pass
+            try:
+                sc, raw_sha = http_get_bytes(
+                    info.sha256_url, headers={"User-Agent": USER_AGENT}, timeout=10.0
+                )
+            except Exception as exc:
+                raise RuntimeError(f"No se pudo descargar SHA-256; instalación cancelada ({exc}).") from exc
+
+            if sc != 200:
+                raise RuntimeError(f"SHA-256 no disponible (HTTP {sc}); instalación cancelada.")
+
+            sha_txt = raw_sha.decode("utf-8", errors="ignore")
+            if not _verify_sha256_text(tmp_dest, sha_txt, expected_filename=info.asset_name):
+                raise RuntimeError("El SHA-256 no corresponde al archivo exacto; instalación cancelada.")
 
             if dest.exists():
                 dest.unlink()
@@ -307,8 +346,13 @@ class UpdaterService(QObject):
             self.download_progress.emit(100)
             self.download_ready.emit(str(dest))
         except Exception as exc:
+            if tmp_dest is not None:
+                try:
+                    tmp_dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
             log.warning("Fallo descargando actualización: %s", exc)
-            self.download_failed.emit(str(exc)[:120])
+            self.download_failed.emit(str(exc)[:140])
         finally:
             self._downloading = False
 

@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 from PySide6.QtCore import QObject, Signal
 
+from app.crypto import dpapi_decrypt_b64, dpapi_encrypt_b64
 from app.http_client import HttpClientError, http_get_json, http_post_json, http_post_sse
 from app.storage import StorageManager
 
@@ -149,13 +150,29 @@ class GeminiService(QObject):
         return " ".join(part.capitalize() for part in pretty.split("-") if part) or clean
 
     def get_api_key(self) -> str:
-        saved = str(self.storage.get_setting("gemini_api_key", "") or "").strip()
-        if saved:
-            return saved
+        enc = str(self.storage.get_setting("gemini_api_key_dpapi", "") or "").strip()
+        if enc:
+            dec = dpapi_decrypt_b64(enc).strip()
+            if dec:
+                return dec
+        legacy = str(self.storage.get_setting("gemini_api_key", "") or "").strip()
+        if legacy:
+            self.set_api_key(legacy)
+            return legacy
         return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
 
     def set_api_key(self, key: str) -> None:
-        self.storage.set_setting("gemini_api_key", key.strip())
+        clean = (key or "").strip()
+        if not clean:
+            self.storage.set_setting("gemini_api_key_dpapi", "")
+            self.storage.set_setting("gemini_api_key", "")
+            return
+        enc = dpapi_encrypt_b64(clean, description="AilandGeminiKey")
+        if not enc:
+            log.warning("No se pudo cifrar la clave de Gemini con DPAPI.")
+            return
+        self.storage.set_setting("gemini_api_key_dpapi", enc)
+        self.storage.set_setting("gemini_api_key", "")
 
     def get_model(self) -> str:
         raw = str(self.storage.get_setting("gemini_model", self.DEFAULT_MODEL) or "")
