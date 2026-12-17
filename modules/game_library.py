@@ -1,7 +1,8 @@
-"""Escáner local de biblioteca Steam para listar los juegos más jugados con carátula."""
+"""Escáner local de biblioteca Steam y Epic Games para listar los juegos con carátula."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -10,6 +11,7 @@ import winreg
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 log = logging.getLogger("ailand.game_library")
 
@@ -34,6 +36,7 @@ class GameEntry:
     last_played: int
     cover_path: str
     launch_uri: str
+    store: str = "steam"
 
     @property
     def playtime_label(self) -> str:
@@ -44,6 +47,8 @@ class GameEntry:
             return f"{hrs:.1f} h"
         if self.playtime_minutes > 0:
             return f"{self.playtime_minutes} min"
+        if self.store == "epic":
+            return "Epic Games"
         return "Reciente" if self.last_played > 0 else "Instalado"
 
 
@@ -180,8 +185,64 @@ def _find_cover_art(steam_root: Path, appid: str) -> str:
     return ""
 
 
+def _scan_epic_games() -> list[GameEntry]:
+    """Escanea juegos instalados de Epic Games Launcher desde ProgramData\\Manifests."""
+    prog_data = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+    manifests_dir = prog_data / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+    if not manifests_dir.is_dir():
+        return []
+
+    entries: list[GameEntry] = []
+    seen: set[str] = set()
+    try:
+        item_files = sorted(manifests_dir.glob("*.item"))
+    except OSError:
+        return []
+
+    for mf in item_files:
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("bIsIncompleteInstall"):
+            continue
+        app_name = str(data.get("AppName") or "").strip()
+        main_app = str(data.get("MainGameAppName") or app_name).strip()
+        title = str(data.get("DisplayName") or "").strip()
+        ns = str(data.get("CatalogNamespace") or "").strip()
+        item_id = str(data.get("CatalogItemId") or "").strip()
+        if not app_name or not title or app_name != main_app:
+            continue
+        if any(marker in title.lower() for marker in _IGNORED_NAME_MARKERS):
+            continue
+        if app_name in seen:
+            continue
+        seen.add(app_name)
+        if ns and item_id:
+            uri = (
+                f"com.epicgames.launcher://apps/{quote(ns)}%3A{quote(item_id)}%3A{quote(app_name)}"
+                "?action=launch&silent=true"
+            )
+        else:
+            uri = f"com.epicgames.launcher://apps/{quote(app_name)}?action=launch&silent=true"
+        entries.append(
+            GameEntry(
+                appid=f"epic:{app_name}",
+                title=title,
+                playtime_minutes=0,
+                last_played=0,
+                cover_path="",
+                launch_uri=uri,
+                store="epic",
+            )
+        )
+    return entries
+
+
 class GameLibraryScanner:
-    """Obtiene los juegos instalados más jugados en Steam (con caché en memoria de 5 min)."""
+    """Obtiene los juegos instalados más jugados en Steam y Epic Games (caché en memoria de 5 min)."""
 
     def __init__(self, cache_ttl_sec: float = 300.0) -> None:
         self._cache_ttl_sec = max(10.0, float(cache_ttl_sec))
@@ -193,63 +254,63 @@ class GameLibraryScanner:
         if not force_refresh and self._cached_games and (now - self._cached_at) < self._cache_ttl_sec:
             return self._cached_games[:limit]
 
-        steam_root = _get_steam_root()
-        if steam_root is None:
-            return []
-
-        playtimes: dict[str, tuple[int, int]] = {}
-        try:
-            cfgs = sorted(
-                (steam_root / "userdata").glob("*/config/localconfig.vdf"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if cfgs:
-                raw_cfg = cfgs[0].read_text(encoding="utf-8", errors="ignore")
-                playtimes = parse_steam_localconfig_playtimes(raw_cfg)
-        except OSError:
-            pass
-
         entries: list[GameEntry] = []
-        seen_ids: set[str] = set()
-        for sdir in _get_steam_libraries(steam_root):
+        steam_root = _get_steam_root()
+        if steam_root is not None:
+            playtimes: dict[str, tuple[int, int]] = {}
             try:
-                manifests = sorted(sdir.glob("appmanifest_*.acf"))
+                cfgs = sorted(
+                    (steam_root / "userdata").glob("*/config/localconfig.vdf"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if cfgs:
+                    raw_cfg = cfgs[0].read_text(encoding="utf-8", errors="ignore")
+                    playtimes = parse_steam_localconfig_playtimes(raw_cfg)
             except OSError:
-                continue
-            for mf in manifests:
+                pass
+
+            seen_ids: set[str] = set()
+            for sdir in _get_steam_libraries(steam_root):
                 try:
-                    raw = mf.read_text(encoding="utf-8", errors="ignore")
+                    manifests = sorted(sdir.glob("appmanifest_*.acf"))
                 except OSError:
                     continue
-                kv = dict(_KV_RE.findall(raw))
-                appid = kv.get("appid", "").strip()
-                title = kv.get("name", "").strip()
-                if not appid or not title or appid in seen_ids or appid in _IGNORED_APPIDS:
-                    continue
-                low_title = title.lower()
-                if any(marker in low_title for marker in _IGNORED_NAME_MARKERS):
-                    continue
-                seen_ids.add(appid)
+                for mf in manifests:
+                    try:
+                        raw = mf.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    kv = dict(_KV_RE.findall(raw))
+                    appid = kv.get("appid", "").strip()
+                    title = kv.get("name", "").strip()
+                    if not appid or not title or appid in seen_ids or appid in _IGNORED_APPIDS:
+                        continue
+                    low_title = title.lower()
+                    if any(marker in low_title for marker in _IGNORED_NAME_MARKERS):
+                        continue
+                    seen_ids.add(appid)
 
-                pt_min, cfg_lp = playtimes.get(appid, (0, 0))
-                try:
-                    mf_lp = int(kv.get("LastPlayed", "0") or 0)
-                except ValueError:
-                    mf_lp = 0
-                last_played = max(cfg_lp, mf_lp)
-                cover = _find_cover_art(steam_root, appid)
-                entries.append(
-                    GameEntry(
-                        appid=appid,
-                        title=title,
-                        playtime_minutes=pt_min,
-                        last_played=last_played,
-                        cover_path=cover,
-                        launch_uri=f"steam://rungameid/{appid}",
+                    pt_min, cfg_lp = playtimes.get(appid, (0, 0))
+                    try:
+                        mf_lp = int(kv.get("LastPlayed", "0") or 0)
+                    except ValueError:
+                        mf_lp = 0
+                    last_played = max(cfg_lp, mf_lp)
+                    cover = _find_cover_art(steam_root, appid)
+                    entries.append(
+                        GameEntry(
+                            appid=appid,
+                            title=title,
+                            playtime_minutes=pt_min,
+                            last_played=last_played,
+                            cover_path=cover,
+                            launch_uri=f"steam://rungameid/{appid}",
+                            store="steam",
+                        )
                     )
-                )
 
+        entries.extend(_scan_epic_games())
         entries.sort(key=lambda g: (g.playtime_minutes, g.last_played, g.title.lower()), reverse=True)
         self._cached_games = entries
         self._cached_at = now

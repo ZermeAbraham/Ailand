@@ -39,8 +39,10 @@ def _paint_bottom_waves(
     phase: float,
     level: float,
     audio_peak: float = 0.0,
+    audio_bands: Optional[tuple[float, ...] | list[float]] = None,
+    beat_energy: float = 0.0,
 ) -> None:
-    """Dibuja dos ondas senoidales suaves del color del álbum, moduladas por el pico de audio."""
+    """Dibuja dos ondas fluidas con los colores del álbum, sincronizadas en tiempo real al espectro WASAPI."""
     painter.save()
     clip = QPainterPath()
     clip.addRoundedRect(pill_rect, radius, radius)
@@ -49,35 +51,104 @@ def _paint_bottom_waves(
     left = pill_rect.left()
     width = pill_rect.width()
     bottom = pill_rect.bottom()
+    pill_h = max(24.0, pill_rect.height())
     steps = 48
-    dyn_boost = 1.0 + max(0.0, min(1.0, audio_peak)) * 1.45
 
-    layers = (
-        (c2, 3.0 * dyn_boost, 1.6, 1.0, min(160, int(92 + audio_peak * 45)), 5.0),
-        (c1, 4.0 * dyn_boost, 2.4, -1.35, min(200, int(132 + audio_peak * 52)), 3.0),
+    peak = max(0.0, min(1.0, float(audio_peak)))
+    beat = max(0.0, min(1.0, float(beat_energy)))
+    bands: list[float] = (
+        [max(0.0, min(1.0, float(v))) for v in audio_bands]
+        if audio_bands and len(audio_bands) >= 4
+        else [peak * w for w in (0.95, 1.0, 0.88, 0.78, 0.72, 0.66, 0.58, 0.50)]
     )
-    for col, amp, freq, speed, alpha, offset in layers:
-        path = QPainterPath()
-        path.moveTo(left, bottom)
-        min_y = bottom
-        for i in range(steps + 1):
-            t = i / steps
-            x = left + width * t
-            env = math.sin(math.pi * t) ** 0.6
-            wave = 0.55 + 0.45 * math.sin(phase * speed + t * freq * 2.0 * math.pi)
-            y = bottom - offset * level - amp * level * env * wave
-            if y < min_y:
-                min_y = y
-            path.lineTo(QPointF(x, y))
-        path.lineTo(pill_rect.right(), bottom)
-        path.closeSubpath()
+    band_max = max(bands) if bands else 0.0
+    energy = max(peak, band_max)
 
-        grad = QLinearGradient(QPointF(left, min_y), QPointF(left, bottom))
-        top_c = QColor(col.red(), col.green(), col.blue(), int(alpha * 0.45))
-        bot_c = QColor(col.red(), col.green(), col.blue(), alpha)
-        grad.setColorAt(0.0, top_c)
-        grad.setColorAt(1.0, bot_c)
-        painter.fillPath(path, grad)
+    def _sample_band(pos: float) -> float:
+        u = max(0.0, min(1.0, pos)) * (len(bands) - 1)
+        idx = int(u)
+        frac = u - idx
+        b0 = bands[idx]
+        b1 = bands[min(len(bands) - 1, idx + 1)]
+        # Interpolación coseno suave sin escalones
+        mu = (1.0 - math.cos(frac * math.pi)) * 0.5
+        return b0 + (b1 - b0) * mu
+
+    # Silencio real -> línea calma mínima ~1.5px; con música -> sube hasta ~54% de la píldora
+    bass_energy = (bands[0] + bands[1]) * 0.5 if len(bands) >= 2 else energy
+    back_amp = pill_h * (0.04 + 0.34 * energy + 0.14 * beat + 0.08 * bass_energy)
+    front_amp = pill_h * (0.03 + 0.30 * energy + 0.10 * beat)
+
+    back_alpha = min(200, int(68 + energy * 92 + beat * 40))
+    front_alpha = min(230, int(88 + energy * 105 + beat * 35))
+
+    # Capa 1 (trasera): graves + pulso de beat
+    back_pts: list[QPointF] = []
+    back_min_y = bottom
+    for i in range(steps + 1):
+        t = i / steps
+        x = left + width * t
+        env = math.sin(math.pi * t) ** 0.45
+        # Banda invertida suavemente (graves al centro/izquierda, agudos hacia derecha)
+        spec_val = _sample_band(abs(t * 2.0 - 1.0) * 0.65)
+        ripple = 0.72 + 0.28 * math.sin(phase * 0.85 + t * 2.2 * math.pi)
+        h_px = (1.4 + back_amp * (0.25 + 0.75 * spec_val) * ripple) * level * env
+        y = bottom - h_px
+        if y < back_min_y:
+            back_min_y = y
+        back_pts.append(QPointF(x, y))
+
+    p_back = QPainterPath()
+    p_back.moveTo(left, bottom)
+    for pt in back_pts:
+        p_back.lineTo(pt)
+    p_back.lineTo(pill_rect.right(), bottom)
+    p_back.closeSubpath()
+
+    grad_back = QLinearGradient(QPointF(left, back_min_y), QPointF(left, bottom))
+    grad_back.setColorAt(0.0, QColor(c2.red(), c2.green(), c2.blue(), int(back_alpha * 0.35)))
+    grad_back.setColorAt(1.0, QColor(c2.red(), c2.green(), c2.blue(), back_alpha))
+    painter.fillPath(p_back, grad_back)
+
+    # Capa 2 (frontal): espectro completo 8 bandas + línea luminosa superior reactiva al beat
+    front_pts: list[QPointF] = []
+    front_min_y = bottom
+    for i in range(steps + 1):
+        t = i / steps
+        x = left + width * t
+        env = math.sin(math.pi * t) ** 0.42
+        spec_val = _sample_band(t)
+        ripple = 0.76 + 0.24 * math.sin(-phase * 1.15 + t * 3.1 * math.pi)
+        h_px = (1.1 + front_amp * (0.22 + 0.78 * spec_val) * ripple) * level * env
+        y = bottom - h_px
+        if y < front_min_y:
+            front_min_y = y
+        front_pts.append(QPointF(x, y))
+
+    p_front = QPainterPath()
+    p_front.moveTo(left, bottom)
+    for pt in front_pts:
+        p_front.lineTo(pt)
+    p_front.lineTo(pill_rect.right(), bottom)
+    p_front.closeSubpath()
+
+    grad_front = QLinearGradient(QPointF(left, front_min_y), QPointF(left, bottom))
+    grad_front.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), int(front_alpha * 0.42)))
+    grad_front.setColorAt(1.0, QColor(c1.red(), c1.green(), c1.blue(), front_alpha))
+    painter.fillPath(p_front, grad_front)
+
+    # Cresta luminosa sutil que brilla con la música/beat y desaparece en silencio
+    crest_alpha = min(210, int((energy * 135 + beat * 75) * level))
+    if crest_alpha > 8:
+        crest_path = QPainterPath()
+        crest_path.moveTo(front_pts[0])
+        for pt in front_pts[1:]:
+            crest_path.lineTo(pt)
+        glow_col = c1.lighter(150)
+        glow_col.setAlpha(crest_alpha)
+        painter.setPen(QPen(glow_col, 1.25))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(crest_path)
 
     painter.restore()
 
@@ -299,6 +370,8 @@ def paint_compact_pill_content(
     toast_badge: str = "",
     toast_progress: float = 1.0,
     download_info: Optional[object] = None,
+    audio_bands: Optional[tuple[float, ...] | list[float]] = None,
+    beat_energy: float = 0.0,
 ) -> None:
     """Dibuja el contenido nítido dentro de la píldora compacta, letras estilo Nusa o Toast Peek."""
     painter.save()
@@ -429,12 +502,21 @@ def paint_compact_pill_content(
 
     is_lyric_style = bool(show_lyrics and media.source != "none")
 
-    # Ondas inferiores reactivas al audio (sutiles y suaves en modo letras para igualar la captura OLED)
+    # Ondas inferiores reactivas al audio (visibles en ambos modos manteniendo legibilidad de letra)
     if media.source != "none" and wave_level > 0.01:
         c1, c2 = wave_colors if wave_colors is not None else (accent, accent.darker(135))
-        eff_level = wave_level * (0.28 if is_lyric_style else 1.0)
+        eff_level = wave_level * (0.85 if is_lyric_style else 1.0)
         _paint_bottom_waves(
-            painter, pill_rect, radius, c1, c2, anim_phase, eff_level, audio_peak=audio_peak
+            painter,
+            pill_rect,
+            radius,
+            c1,
+            c2,
+            anim_phase,
+            eff_level,
+            audio_peak=audio_peak,
+            audio_bands=audio_bands,
+            beat_energy=beat_energy,
         )
 
     # ── Modo Letras estilo Nusa (siempre consistente al reproducir con letras activas) ──

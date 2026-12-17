@@ -244,6 +244,12 @@ class SettingsWindow(QWidget):
         on_install_update: Optional[Callable[[], None]] = None,
         otp_imap_config: Optional[dict] = None,
         on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
+        gamepad_haptics: bool = True,
+        on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
+        auto_close_launchers: bool = True,
+        on_auto_close_launchers: Optional[Callable[[bool], None]] = None,
+        robot_name: str = "Ailo",
+        on_robot_name: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -304,6 +310,12 @@ class SettingsWindow(QWidget):
             on_install_update=on_install_update,
             otp_imap_config=otp_imap_config,
             on_otp_imap_changed=on_otp_imap_changed,
+            gamepad_haptics=gamepad_haptics,
+            on_gamepad_haptics=on_gamepad_haptics,
+            auto_close_launchers=auto_close_launchers,
+            on_auto_close_launchers=on_auto_close_launchers,
+            robot_name=robot_name,
+            on_robot_name=on_robot_name,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)

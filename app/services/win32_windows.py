@@ -15,6 +15,8 @@ log = logging.getLogger("ailand.win32_windows")
 
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 _GW_OWNER = 4
 _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
@@ -127,6 +129,29 @@ _kernel32.QueryFullProcessImageNameW.argtypes = [
 _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 _kernel32.TerminateProcess.restype = wintypes.BOOL
+_kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+_kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+_kernel32.Process32FirstW.restype = wintypes.BOOL
+_kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+_kernel32.Process32NextW.restype = wintypes.BOOL
 
 if _dwmapi is not None:
     _dwmapi.DwmGetWindowAttribute.argtypes = [
@@ -416,3 +441,118 @@ def launch_or_focus_playnite(hint_path: str = "") -> tuple[bool, str]:
     except Exception as exc:
         log.warning("No se pudo iniciar Playnite (%s): %s", exe, exc)
         return False, "Error al iniciar Playnite."
+
+
+def _find_pids_for_exe(exe_name: str) -> list[int]:
+    target = (exe_name or "").strip().lower()
+    if not target or target in _CRITICAL_PROCESS_NAMES:
+        return []
+    snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return []
+    pids: list[int] = []
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if not _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return pids
+        while True:
+            if entry.szExeFile.lower() == target and entry.th32ProcessID > 4:
+                pids.append(int(entry.th32ProcessID))
+            if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                break
+    finally:
+        _kernel32.CloseHandle(snap)
+    return pids
+
+
+def close_windows_for_exe(exe_name: str) -> int:
+    """Cierra ventanas visibles de un ejecutable con WM_CLOSE sin matar el proceso base."""
+    target = (exe_name or "").strip().lower()
+    if not target:
+        return 0
+    pids = set(_find_pids_for_exe(target))
+    if not pids:
+        return 0
+
+    closed = 0
+
+    @_WNDENUMPROC
+    def _enum_cb(hwnd, _lparam):
+        nonlocal closed
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        pid_dw = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dw))
+        if int(pid_dw.value) in pids and _user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0):
+            closed += 1
+        return True
+
+    _user32.EnumWindows(_enum_cb, 0)
+    return closed
+
+
+def terminate_exe_cleanly(exe_name: str) -> int:
+    """Cierra ventanas y finaliza procesos no críticos por nombre de ejecutable."""
+    target = (exe_name or "").strip().lower()
+    if not target or target in _CRITICAL_PROCESS_NAMES:
+        return 0
+    pids = _find_pids_for_exe(target)
+    if not pids:
+        return 0
+
+    pid_set = set(pids)
+
+    @_WNDENUMPROC
+    def _enum_cb(hwnd, _lparam):
+        pid_dw = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dw))
+        if int(pid_dw.value) in pid_set and _user32.IsWindow(hwnd):
+            _user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+        return True
+
+    _user32.EnumWindows(_enum_cb, 0)
+    closed = 0
+    for pid in pids:
+        if pid == os.getpid():
+            continue
+        h_proc = _kernel32.OpenProcess(_PROCESS_TERMINATE, False, int(pid))
+        if not h_proc:
+            continue
+        try:
+            if _kernel32.TerminateProcess(h_proc, 0):
+                closed += 1
+        finally:
+            _kernel32.CloseHandle(h_proc)
+    return closed
+
+
+def close_launchers_for_game(game_exe: str, game_path: str = "") -> list[str]:
+    """Cierra ventanas de Steam (sin matar DRM) y finaliza Epic/Playnite al abrir un juego."""
+    low_exe = (game_exe or "").strip().lower()
+    low_path = (game_path or "").strip().lower()
+    if low_exe in {
+        "steam.exe",
+        "steamwebhelper.exe",
+        "epicgameslauncher.exe",
+        "epicwebhelper.exe",
+        "playnite.desktopapp.exe",
+    }:
+        return []
+
+    closed: list[str] = []
+    # Steam: cerrar solo ventanas visibles (steam.exe / steamwebhelper.exe) para no romper DRM/Steam Input.
+    steam_wins = close_windows_for_exe("steam.exe") + close_windows_for_exe("steamwebhelper.exe")
+    if steam_wins > 0:
+        closed.append("Steam UI")
+
+    # Epic Games Launcher: cerrar launcher y webhelper salvo que el propio launcher esté en foco.
+    epic_closed = terminate_exe_cleanly("epicwebhelper.exe") + terminate_exe_cleanly("epicgameslauncher.exe")
+    if epic_closed > 0 or ("epic games" in low_path and epic_closed > 0):
+        closed.append("Epic Games")
+
+    # Playnite Desktop (si quedó abierto detrás del juego)
+    if close_windows_for_exe("playnite.desktopapp.exe") > 0:
+        closed.append("Playnite")
+
+    return closed

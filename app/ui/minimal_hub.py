@@ -351,6 +351,7 @@ class MinimalHubWidget(QWidget):
         on_dismiss_recent_clip: Optional[Callable[[], None]] = None,
         on_clip_to_shelf: Optional[Callable[[], None]] = None,
         on_focus_media_app: Optional[Callable[[], None]] = None,
+        on_toast: Optional[Callable[[str, str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -366,6 +367,8 @@ class MinimalHubWidget(QWidget):
         self._on_dismiss_recent_clip = on_dismiss_recent_clip
         self._on_clip_to_shelf = on_clip_to_shelf
         self._on_focus_media_app = on_focus_media_app
+        self._on_toast = on_toast
+        self._robot_name = "Ailo"
         self._theme: Optional[ThemeSpec] = None
         self._current_subtab = "home"
         self._duration_ms = 0
@@ -591,7 +594,8 @@ class MinimalHubWidget(QWidget):
         idle_mid = QHBoxLayout()
         idle_mid.setContentsMargins(0, 0, 0, 0)
         idle_mid.setSpacing(6)
-        self.mascot = MascotWidget(next(iter(THEMES.values())), size=48, parent=c_card)
+        self.mascot = MascotWidget(next(iter(THEMES.values())), size=48, robot_name=self._robot_name, parent=c_card)
+        self.mascot.clicked.connect(self._on_mascot_clicked)
         idle_mid.addWidget(self.mascot)
         idle_mid.addWidget(self.i_tasks_lbl, 1)
         cl.addLayout(idle_mid)
@@ -799,6 +803,15 @@ class MinimalHubWidget(QWidget):
         if self._shelf_enabled and (has_items or self._drag_active or self._current_subtab == "shelf"):
             return self.SUBTABS
         return ("home", "music", "todos")
+
+    def set_robot_name(self, name: str) -> None:
+        clean = (name or "").strip()[:24] or "Ailo"
+        self._robot_name = clean
+        self.mascot.set_name(clean)
+
+    def _on_mascot_clicked(self) -> None:
+        if self._on_toast is not None:
+            self._on_toast(self._robot_name, "¡Listo para ayudarte!")
 
     def set_modules_state(self, gemini: bool, pomodoro: bool, shelf: bool, weather: bool) -> None:
         self._gemini_enabled = bool(gemini)

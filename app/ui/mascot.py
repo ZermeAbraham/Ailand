@@ -431,12 +431,14 @@ class MascotWidget(QWidget):
         theme: ThemeSpec,
         size: int = 86,
         idle_sleep_sec: float = IDLE_SLEEP_SEC,
+        robot_name: str = "Ailo",
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._theme = theme
         self._size = max(44, int(size))
         self._idle_sleep_sec = max(5.0, float(idle_sleep_sec))
+        self._name = (robot_name or "").strip() or "Ailo"
         self._mood = "idle"
         self._manual_mood: Optional[str] = None
         self._is_playing = False
@@ -450,7 +452,7 @@ class MascotWidget(QWidget):
         self.setFixedSize(self._size, self._size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
-        self.setToolTip("Compañero Ailand • Clic para saludar")
+        self.setToolTip(f"{self._name} • Clic para saludar")
 
         self._timer = QTimer(self)
         self._timer.setInterval(42)
@@ -459,6 +461,15 @@ class MascotWidget(QWidget):
     @property
     def is_sleeping(self) -> bool:
         return (self._manual_mood or self._mood) == "sleep"
+
+    @property
+    def robot_name(self) -> str:
+        return self._name
+
+    def set_name(self, name: str) -> None:
+        clean = (name or "").strip()[:24] or "Ailo"
+        self._name = clean
+        self.setToolTip(f"{self._name} • Clic para saludar")
 
     def set_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme

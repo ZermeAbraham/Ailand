@@ -60,6 +60,11 @@ def spring_orb_bounce(t: float) -> float:
     return eval_spring(t, stiffness=245.0, damping=18.0)
 
 
+def spring_game_open(t: float) -> float:
+    """Rebote fluido y táctil (~7% overshoot) al abrir la isla con control o Hub Gamer."""
+    return eval_spring(t, stiffness=255.0, damping=18.5)
+
+
 def spring_micro(t: float) -> float:
     """Deslizamiento exponencial sedoso sin rebotes bruscos para micro-barra y ajustes de píldora."""
     if t <= 0.0:

@@ -17,6 +17,7 @@ import signal
 import sys
 import threading
 import time
+import zlib
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -82,6 +83,7 @@ _ERROR_IO_PENDING = 997
 _WAIT_OBJECT_0 = 0x00000000
 
 _GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
 _FILE_SHARE_READ = 0x00000001
 _FILE_SHARE_WRITE = 0x00000002
 _OPEN_EXISTING = 3
@@ -378,6 +380,15 @@ _kernel32.ReadFile.argtypes = [
 ]
 _kernel32.ReadFile.restype = wintypes.BOOL
 
+_kernel32.WriteFile.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    ctypes.POINTER(_OVERLAPPED),
+]
+_kernel32.WriteFile.restype = wintypes.BOOL
+
 _kernel32.GetOverlappedResult.argtypes = [
     wintypes.HANDLE,
     ctypes.POINTER(_OVERLAPPED),
@@ -535,6 +546,13 @@ class _XINPUT_BATTERY_INFORMATION(ctypes.Structure):
     ]
 
 
+class _XINPUT_VIBRATION(ctypes.Structure):
+    _fields_ = [
+        ("wLeftMotorSpeed", wintypes.WORD),
+        ("wRightMotorSpeed", wintypes.WORD),
+    ]
+
+
 _xinput_get_state_ex = None
 
 
@@ -548,6 +566,9 @@ def _load_xinput_dll() -> Optional[ctypes.WinDLL]:
         if hasattr(dll, "XInputGetState"):
             dll.XInputGetState.argtypes = [wintypes.DWORD, ctypes.POINTER(_XINPUT_STATE)]
             dll.XInputGetState.restype = wintypes.DWORD
+        if hasattr(dll, "XInputSetState"):
+            dll.XInputSetState.argtypes = [wintypes.DWORD, ctypes.POINTER(_XINPUT_VIBRATION)]
+            dll.XInputSetState.restype = wintypes.DWORD
         if dll_name in ("xinput1_4", "xinput1_3"):
             try:
                 fn_proto = ctypes.WINFUNCTYPE(wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_XINPUT_STATE))
@@ -712,6 +733,56 @@ def parse_dualshock4_report(report: bytes, is_bluetooth: bool) -> Optional[_Unif
 # ---------------------------------------------------------------------------
 
 
+def _clamp_motor(val: float) -> float:
+    return max(0.0, min(1.0, float(val)))
+
+
+def build_dualsense_rumble_report(left: float, right: float, is_bluetooth: bool) -> bytes:
+    """Construye el paquete HID de vibración para DualSense (USB 48B o BT 0x31 78B + CRC32)."""
+    l_byte = max(0, min(255, int(round(_clamp_motor(left) * 255.0))))
+    r_byte = max(0, min(255, int(round(_clamp_motor(right) * 255.0))))
+    if is_bluetooth:
+        buf = bytearray(78)
+        buf[0] = 0x31
+        buf[1] = 0x02
+        buf[2] = 0x03
+        buf[3] = 0x00
+        buf[4] = r_byte
+        buf[5] = l_byte
+        crc = zlib.crc32(b"\xa2" + bytes(buf[:74])) & 0xFFFFFFFF
+        buf[74:78] = crc.to_bytes(4, "little")
+        return bytes(buf)
+    buf = bytearray(48)
+    buf[0] = 0x02
+    buf[1] = 0x03
+    buf[2] = 0x00
+    buf[3] = r_byte
+    buf[4] = l_byte
+    return bytes(buf)
+
+
+def build_dualshock4_rumble_report(left: float, right: float, is_bluetooth: bool) -> bytes:
+    """Construye el paquete HID de vibración para DualShock 4 (USB 32B o BT 0x11 78B + CRC32)."""
+    l_byte = max(0, min(255, int(round(_clamp_motor(left) * 255.0))))
+    r_byte = max(0, min(255, int(round(_clamp_motor(right) * 255.0))))
+    if is_bluetooth:
+        buf = bytearray(78)
+        buf[0] = 0x11
+        buf[1] = 0xC0
+        buf[3] = 0x01
+        buf[6] = r_byte
+        buf[7] = l_byte
+        crc = zlib.crc32(b"\xa2" + bytes(buf[:74])) & 0xFFFFFFFF
+        buf[74:78] = crc.to_bytes(4, "little")
+        return bytes(buf)
+    buf = bytearray(32)
+    buf[0] = 0x05
+    buf[1] = 0x01
+    buf[4] = r_byte
+    buf[5] = l_byte
+    return bytes(buf)
+
+
 class _SonyHidDevice:
     """Dispositivo HID Sony (DualSense / DualShock 4) en modo compartido."""
 
@@ -723,6 +794,8 @@ class _SonyHidDevice:
         family: str,
         is_bluetooth: bool,
         input_len: int,
+        output_len: int = 0,
+        can_write: bool = False,
     ) -> None:
         self._h_dev = h_dev
         self.path = path
@@ -734,9 +807,14 @@ class _SonyHidDevice:
         self.display_name = f"{name} ({self.transport})"
         self._buf_len = max(64, input_len)
         self._buf = (ctypes.c_ubyte * self._buf_len)()
+        self._output_len = max(0, int(output_len))
+        self._can_write = bool(can_write)
         self._h_event = _kernel32.CreateEventW(None, True, False, None)
         self._ov = _OVERLAPPED()
         self._ov.hEvent = self._h_event
+        self._w_event = _kernel32.CreateEventW(None, True, False, None)
+        self._w_ov = _OVERLAPPED()
+        self._w_ov.hEvent = self._w_event
         self._read_pending = False
         self.disconnected = not _is_valid_handle(self._h_event)
         self.last_input: Optional[_UnifiedInput] = None
@@ -819,7 +897,50 @@ class _SonyHidDevice:
             return False
         return True
 
+    def set_vibration(self, left: float, right: float) -> bool:
+        """Envía paquete HID de vibración no bloqueante (USB/Bluetooth) sin frenar la UI."""
+        if not self._can_write or self.disconnected or not _is_valid_handle(self._h_dev):
+            return False
+        if not _is_valid_handle(self._w_event):
+            return False
+        if self.family == "ds4":
+            pkt = build_dualshock4_rumble_report(left, right, self.is_bluetooth)
+        else:
+            pkt = build_dualsense_rumble_report(left, right, self.is_bluetooth)
+        if self._output_len > len(pkt):
+            pkt = pkt + b"\x00" * (self._output_len - len(pkt))
+
+        buf = (ctypes.c_ubyte * len(pkt)).from_buffer_copy(pkt)
+        self._w_ov.Internal = 0
+        self._w_ov.InternalHigh = 0
+        self._w_ov.Offset = 0
+        self._w_ov.OffsetHigh = 0
+        self._w_ov.hEvent = self._w_event
+        written = wintypes.DWORD(0)
+        ctypes.set_last_error(0)
+        ok = _kernel32.WriteFile(
+            self._h_dev,
+            buf,
+            len(pkt),
+            ctypes.byref(written),
+            ctypes.byref(self._w_ov),
+        )
+        if ok:
+            return True
+        if ctypes.get_last_error() != _ERROR_IO_PENDING:
+            return False
+        wait_res = int(_kernel32.WaitForSingleObject(self._w_event, 12))
+        if wait_res == _WAIT_OBJECT_0:
+            return bool(_kernel32.GetOverlappedResult(self._h_dev, ctypes.byref(self._w_ov), ctypes.byref(written), False))
+        _kernel32.CancelIoEx(self._h_dev, ctypes.byref(self._w_ov))
+        return False
+
     def close(self) -> None:
+        if self._can_write and not self.disconnected and _is_valid_handle(self._h_dev):
+            try:
+                self.set_vibration(0.0, 0.0)
+            except Exception:
+                pass
         if _is_valid_handle(self._h_dev):
             if self._read_pending:
                 _kernel32.CancelIoEx(self._h_dev, ctypes.byref(self._ov))
@@ -831,6 +952,9 @@ class _SonyHidDevice:
         if _is_valid_handle(self._h_event):
             _kernel32.CloseHandle(self._h_event)
             self._h_event = 0
+        if _is_valid_handle(self._w_event):
+            _kernel32.CloseHandle(self._w_event)
+            self._w_event = 0
         self.disconnected = True
 
 
@@ -953,7 +1077,50 @@ class _GenericHidDevice:
             )
         return self.last_input
 
+    def set_vibration(self, left: float, right: float) -> bool:
+        """Envía paquete HID de vibración no bloqueante (USB/Bluetooth) sin frenar la UI."""
+        if not self._can_write or self.disconnected or not _is_valid_handle(self._h_dev):
+            return False
+        if not _is_valid_handle(self._w_event):
+            return False
+        if self.family == "ds4":
+            pkt = build_dualshock4_rumble_report(left, right, self.is_bluetooth)
+        else:
+            pkt = build_dualsense_rumble_report(left, right, self.is_bluetooth)
+        if self._output_len > len(pkt):
+            pkt = pkt + b"\x00" * (self._output_len - len(pkt))
+
+        buf = (ctypes.c_ubyte * len(pkt)).from_buffer_copy(pkt)
+        self._w_ov.Internal = 0
+        self._w_ov.InternalHigh = 0
+        self._w_ov.Offset = 0
+        self._w_ov.OffsetHigh = 0
+        self._w_ov.hEvent = self._w_event
+        written = wintypes.DWORD(0)
+        ctypes.set_last_error(0)
+        ok = _kernel32.WriteFile(
+            self._h_dev,
+            buf,
+            len(pkt),
+            ctypes.byref(written),
+            ctypes.byref(self._w_ov),
+        )
+        if ok:
+            return True
+        if ctypes.get_last_error() != _ERROR_IO_PENDING:
+            return False
+        wait_res = int(_kernel32.WaitForSingleObject(self._w_event, 12))
+        if wait_res == _WAIT_OBJECT_0:
+            return bool(_kernel32.GetOverlappedResult(self._h_dev, ctypes.byref(self._w_ov), ctypes.byref(written), False))
+        _kernel32.CancelIoEx(self._h_dev, ctypes.byref(self._w_ov))
+        return False
+
     def close(self) -> None:
+        if self._can_write and not self.disconnected and _is_valid_handle(self._h_dev):
+            try:
+                self.set_vibration(0.0, 0.0)
+            except Exception:
+                pass
         if _is_valid_handle(self._h_dev):
             if self._read_pending:
                 _kernel32.CancelIoEx(self._h_dev, ctypes.byref(self._ov))
@@ -965,6 +1132,9 @@ class _GenericHidDevice:
         if _is_valid_handle(self._h_event):
             _kernel32.CloseHandle(self._h_event)
             self._h_event = 0
+        if _is_valid_handle(self._w_event):
+            _kernel32.CloseHandle(self._w_event)
+            self._w_event = 0
         self.disconnected = True
 
 
@@ -1105,15 +1275,39 @@ def _enumerate_hid_controllers(
             if "ig_" in path_lower or "synthetic" in path_lower:
                 continue
 
-            h_dev = _kernel32.CreateFileW(
-                path,
-                _GENERIC_READ,
-                _FILE_SHARE_READ | _FILE_SHARE_WRITE,
-                None,
-                _OPEN_EXISTING,
-                _FILE_FLAG_OVERLAPPED,
-                None,
-            )
+            can_write = False
+            if is_sony_candidate:
+                h_dev = _kernel32.CreateFileW(
+                    path,
+                    _GENERIC_READ | _GENERIC_WRITE,
+                    _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+                    None,
+                    _OPEN_EXISTING,
+                    _FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+                if _is_valid_handle(h_dev):
+                    can_write = True
+                else:
+                    h_dev = _kernel32.CreateFileW(
+                        path,
+                        _GENERIC_READ,
+                        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+                        None,
+                        _OPEN_EXISTING,
+                        _FILE_FLAG_OVERLAPPED,
+                        None,
+                    )
+            else:
+                h_dev = _kernel32.CreateFileW(
+                    path,
+                    _GENERIC_READ,
+                    _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+                    None,
+                    _OPEN_EXISTING,
+                    _FILE_FLAG_OVERLAPPED,
+                    None,
+                )
             if not _is_valid_handle(h_dev):
                 continue
 
@@ -1170,6 +1364,8 @@ def _enumerate_hid_controllers(
                         family=family,
                         is_bluetooth=is_bluetooth,
                         input_len=input_len,
+                        output_len=int(caps.OutputReportByteLength),
+                        can_write=can_write,
                     )
                 )
                 continue
@@ -1813,6 +2009,16 @@ def _read_xinput_battery(slot: int) -> tuple[Optional[int], bool]:
     return pct, False
 
 
+def _xinput_set_vibration(slot: int, left: float, right: float) -> bool:
+    if _xinput is None or not hasattr(_xinput, "XInputSetState"):
+        return False
+    vib = _XINPUT_VIBRATION(
+        wLeftMotorSpeed=max(0, min(65535, int(round(_clamp_motor(left) * 65535.0)))),
+        wRightMotorSpeed=max(0, min(65535, int(round(_clamp_motor(right) * 65535.0)))),
+    )
+    return int(_xinput.XInputSetState(slot, ctypes.byref(vib))) == _ERROR_SUCCESS
+
+
 def _parse_xinput_state(gp: _XINPUT_GAMEPAD, bat_pct: Optional[int], charging: bool) -> _UnifiedInput:
     buttons = int(gp.wButtons)
     direction: Optional[str] = None
@@ -1903,6 +2109,8 @@ class GamepadMonitor(QObject):
 
         self._navigation_mode = False
         self._idle_mode = False
+        self._haptics_enabled = True
+        self._haptic_seq_id = 0
         self._sony_devices: dict[str, _SonyHidDevice] = {}
         self._generic_hid_devices: dict[str, _GenericHidDevice] = {}
         self._xinput_slots: dict[int, dict[str, object]] = {}
@@ -2001,6 +2209,8 @@ class GamepadMonitor(QObject):
     @Slot()
     def stop(self) -> None:
         """Cierra handles HID, ventana WM_DEVICECHANGE y temporizadores."""
+        self._haptic_seq_id += 1
+        self.set_rumble(0.0, 0.0)
         self._poll_timer.stop()
         self._bt_audio_timer.stop()
         self._hotplug_debounce.stop()
@@ -2016,6 +2226,64 @@ class GamepadMonitor(QObject):
         self._primary_controller_key = None
         self._last_guide_trigger_mono = 0.0
         self._hotplug_listener.stop()
+
+    @property
+    def haptics_enabled(self) -> bool:
+        return self._haptics_enabled
+
+    def set_haptics_enabled(self, enabled: bool) -> None:
+        self._haptics_enabled = bool(enabled)
+        if not self._haptics_enabled:
+            self._haptic_seq_id += 1
+            self.set_rumble(0.0, 0.0)
+
+    def set_rumble(self, left: float, right: float) -> None:
+        """Aplica vibración directa (0.0..1.0) a todos los controles XInput y Sony HID activos."""
+        lv = _clamp_motor(left)
+        rv = _clamp_motor(right)
+        for slot in list(self._xinput_slots.keys()):
+            _xinput_set_vibration(slot, lv, rv)
+        for dev in list(self._sony_devices.values()):
+            dev.set_vibration(lv, rv)
+
+    def trigger_haptic(self, pattern: str = "nav") -> None:
+        """Dispara pulsos hápticos breves (0% CPU en reposo) sin bloquear la interfaz."""
+        if not self._haptics_enabled or not self._has_active_controller():
+            return
+        pat = (pattern or "nav").strip().lower()
+        steps_map: dict[str, tuple[tuple[int, float, float], ...]] = {
+            "open": (
+                (0, 0.44, 0.60),
+                (55, 0.0, 0.0),
+                (80, 0.18, 0.32),
+                (120, 0.0, 0.0),
+            ),
+            "close": ((0, 0.22, 0.14), (40, 0.0, 0.0)),
+            "nav": ((0, 0.0, 0.24), (22, 0.0, 0.0)),
+            "tab": ((0, 0.14, 0.36), (32, 0.0, 0.0)),
+            "confirm": ((0, 0.32, 0.48), (48, 0.0, 0.0)),
+            "toggle": ((0, 0.26, 0.54), (42, 0.0, 0.0)),
+            "alert": (
+                (0, 0.45, 0.45),
+                (55, 0.0, 0.0),
+                (105, 0.45, 0.45),
+                (160, 0.0, 0.0),
+            ),
+        }
+        steps = steps_map.get(pat, steps_map["nav"])
+        self._haptic_seq_id += 1
+        seq_id = self._haptic_seq_id
+        for delay_ms, l_val, r_val in steps:
+            if delay_ms <= 0:
+                self.set_rumble(l_val, r_val)
+            else:
+                QTimer.singleShot(
+                    delay_ms,
+                    self,
+                    lambda sid=seq_id, lv=l_val, rv=r_val: (
+                        self.set_rumble(lv, rv) if sid == self._haptic_seq_id else None
+                    ),
+                )
 
     def _on_raw_guide_pressed(self) -> None:
         now = time.monotonic()

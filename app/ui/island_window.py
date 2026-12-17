@@ -100,6 +100,7 @@ from app.config import (
     HOTKEY_ID_DISP_4,
     HOTKEY_ID_DISP_5,
     HOTKEY_ID_GEMINI_QUICK,
+    HOTKEY_ID_HDR_TOGGLE,
     HOTKEY_ID_ORB_MODE,
     HOTKEY_ID_PERF_OVERLAY,
     HOTKEY_ID_SCREENSHOT,
@@ -149,7 +150,12 @@ from app.services.system_monitor import SystemMonitorService
 from app.services.telemetry_service import ProcessTelemetry
 from app.services.updater_service import UpdateInfo, UpdaterService
 from app.services.weather_service import WeatherService
-from app.services.win32_windows import close_process_cleanly, focus_app_by_aumid, launch_or_focus_playnite
+from app.services.win32_windows import (
+    close_launchers_for_game,
+    close_process_cleanly,
+    focus_app_by_aumid,
+    launch_or_focus_playnite,
+)
 from app.storage import StorageManager
 from app.themes import FONT_SCALES, ThemeSpec, build_stylesheet, get_theme, make_oled_gaming_theme
 from app.ui.compact_pill import (
@@ -165,6 +171,7 @@ from app.ui.motion import (
     lerp_rect_clamped,
     spring_collapse,
     spring_expand,
+    spring_game_open,
     spring_micro,
     spring_orb_bounce,
 )
@@ -186,7 +193,7 @@ from modules.display_audio import (
 from modules.game_library import GameLibraryScanner, launch_game
 from modules.game_tracker import GameTracker
 from modules.gamepad_monitor import GamepadMonitor
-from modules.otp_reader import OTP_TTL_MS, OtpReader, dpapi_decrypt_b64, dpapi_encrypt_b64
+from modules.otp_reader import OTP_TTL_MS, OtpReader
 from modules.vram_guard import VramGuard
 
 log = logging.getLogger("ailand.island")
@@ -233,6 +240,7 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         on_toggle_orb=None,
         on_switch_display_profile=None,
         on_toggle_perf_overlay=None,
+        on_toggle_hdr=None,
     ) -> None:
         super().__init__()
         self._on_shot = on_screenshot_hotkey
@@ -241,6 +249,7 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         self._on_toggle_orb = on_toggle_orb
         self._on_switch_display_profile = on_switch_display_profile
         self._on_toggle_perf_overlay = on_toggle_perf_overlay
+        self._on_toggle_hdr = on_toggle_hdr
 
     def nativeEventFilter(self, eventType, message):
         if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
@@ -260,6 +269,9 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
                     return True, 0
                 if msg.wParam == HOTKEY_ID_PERF_OVERLAY and self._on_toggle_perf_overlay is not None:
                     QTimer.singleShot(0, self._on_toggle_perf_overlay)
+                    return True, 0
+                if msg.wParam == HOTKEY_ID_HDR_TOGGLE and self._on_toggle_hdr is not None:
+                    QTimer.singleShot(0, lambda: self._on_toggle_hdr(None))
                     return True, 0
                 prof = _HOTKEY_TO_DISPLAY_PROFILE.get(int(msg.wParam))
                 if prof and self._on_switch_display_profile is not None:
@@ -307,6 +319,9 @@ class IslandWindow(QWidget):
         self._audio_reactive_waves = bool(storage.get_setting("audio_reactive_waves", True))
         self._fullscreen_behavior = str(storage.get_setting("fullscreen_behavior", "micro"))
         self._game_mode_action = str(storage.get_setting("game_mode_action", "suspend_hide"))
+        self._gamepad_haptics = bool(storage.get_setting("gamepad_haptics", True))
+        self._auto_close_launchers = bool(storage.get_setting("auto_close_launchers", True))
+        self._robot_name = str(storage.get_setting("robot_name", "Ailo") or "Ailo").strip()[:24] or "Ailo"
         self._x_offset = int(storage.get_setting("x_offset", 0))
         self._modules: dict[str, bool] = {
             "gemini": bool(storage.get_setting("module_gemini", True)),
@@ -474,6 +489,8 @@ class IslandWindow(QWidget):
         self._anim_phase = 0.0
         self._wave_level = 0.0
         self._audio_peak = 0.0
+        self._audio_bands: list[float] = [0.0] * 8
+        self._audio_beat = 0.0
         self._orb_spin_angle = 0.0
         self._orb_spin_vel = 0.0
         self._orb_spin_last_mono = time.monotonic()
@@ -510,9 +527,15 @@ class IslandWindow(QWidget):
         # Módulos gaming integrados (0% CPU en reposo)
         self.game_tracker = GameTracker(parent=self)
         self.gamepad_monitor = GamepadMonitor(parent=self)
+        self.gamepad_monitor.set_haptics_enabled(self._gamepad_haptics)
         self.vram_guard = VramGuard(parent=self)
         self.display_audio = DisplayAudioManager(parent=self)
         self.otp_reader = OtpReader(parent=self)
+        self._pending_launcher_game = ""
+        self._launcher_close_timer = QTimer(self)
+        self._launcher_close_timer.setSingleShot(True)
+        self._launcher_close_timer.setInterval(4500)
+        self._launcher_close_timer.timeout.connect(self._close_pending_launchers)
         self._perf_overlay: Optional[PerfOverlayWindow] = None
         self._perf_overlay_enabled: bool = False
         self._gamer_isolated: bool = False
@@ -804,6 +827,7 @@ class IslandWindow(QWidget):
             shelf=self._modules["shelf"],
             weather=self._modules["weather"],
         )
+        self.home_tab.set_robot_name(self._robot_name)
         self.music_tab = MusicTab(
             on_play_pause=self.media.toggle_play_pause,
             on_prev=self.media.prev_track,
@@ -916,10 +940,12 @@ class IslandWindow(QWidget):
             on_dismiss_recent_clip=self._dismiss_recent_clip,
             on_clip_to_shelf=self._send_recent_clip_to_shelf,
             on_focus_media_app=self.focus_media_app,
+            on_toast=self.show_toast,
             parent=self._pill_clip_host,
         )
         self._minimal_hub.hide()
         self._minimal_hub.nav_capsule.installEventFilter(self)
+        self._minimal_hub.set_robot_name(self._robot_name)
         self._minimal_hub.set_modules_state(
             gemini=self._modules["gemini"],
             pomodoro=self._modules["pomodoro"],
@@ -972,6 +998,7 @@ class IslandWindow(QWidget):
             on_open_desktop_hub=self.switch_to_desktop_mode,
             on_launch_game=self._on_launch_game,
             on_toggle_perf_overlay=self.toggle_perf_overlay,
+            on_toggle_hdr=self.toggle_monitor_hdr,
             parent=self._pill_clip_host,
         )
         self._game_bar_widget.hide()
@@ -979,6 +1006,7 @@ class IslandWindow(QWidget):
         self._game_bar_widget.set_game_context(self._gaming_mode_active, self._active_game_name)
         self._game_bar_widget.set_perf_overlay_active(self._perf_overlay_enabled)
         self._game_bar_widget.set_games(self.game_library.get_top_games(limit=8))
+        self._game_bar_widget.set_hdr_monitors(self.display_audio.list_monitors_hdr())
         self._game_bar_widget.update_media(self.media.snapshot, self.media.artwork, self._media_theme())
         if self._last_batteries:
             self._game_bar_widget.update_batteries(self._last_batteries)
@@ -1200,8 +1228,12 @@ class IslandWindow(QWidget):
                 on_toast=self.show_toast,
                 on_check_updates=lambda: self.check_for_updates(silent=False),
                 on_install_update=self.install_pending_update,
-                otp_imap_config=self._get_otp_imap_config(),
-                on_otp_imap_changed=self._on_otp_imap_changed,
+                gamepad_haptics=self._gamepad_haptics,
+                on_gamepad_haptics=self.set_gamepad_haptics,
+                auto_close_launchers=self._auto_close_launchers,
+                on_auto_close_launchers=self.set_auto_close_launchers,
+                robot_name=self._robot_name,
+                on_robot_name=self.set_robot_name,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -1291,7 +1323,6 @@ class IslandWindow(QWidget):
         self.notifications.listener_status_changed.connect(self._on_listener_status_changed)
         self.otp_reader.otp_detected.connect(self._on_otp_detected)
         self.otp_reader.otp_expired.connect(self._on_otp_expired)
-        self._apply_saved_otp_imap_config()
 
         self.sys_monitor.fullscreen_changed.connect(self._on_fullscreen_changed)
         self.sys_monitor.heavy_game_changed.connect(self._on_heavy_game_changed)
@@ -2187,7 +2218,30 @@ class IslandWindow(QWidget):
         self.storage.set_setting("audio_reactive_waves", self._audio_reactive_waves)
         if not self._audio_reactive_waves:
             self._audio_peak = 0.0
+            self._audio_bands = [0.0] * 8
+            self._audio_beat = 0.0
             self.audio_meter.release()
+
+    def set_gamepad_haptics(self, enabled: bool) -> None:
+        self._gamepad_haptics = bool(enabled)
+        self.storage.set_setting("gamepad_haptics", self._gamepad_haptics)
+        self.gamepad_monitor.set_haptics_enabled(self._gamepad_haptics)
+
+    def set_auto_close_launchers(self, enabled: bool) -> None:
+        self._auto_close_launchers = bool(enabled)
+        self.storage.set_setting("auto_close_launchers", self._auto_close_launchers)
+        if not self._auto_close_launchers:
+            self._launcher_close_timer.stop()
+
+    def set_robot_name(self, name: str) -> None:
+        clean = (name or "").strip()[:24] or "Ailo"
+        self._robot_name = clean
+        self.storage.set_setting("robot_name", clean)
+        if self.home_tab is not None:
+            self.home_tab.set_robot_name(clean)
+        if self._minimal_hub is not None:
+            self._minimal_hub.set_robot_name(clean)
+        self.show_toast(clean, "¡Hola! Nuevo nombre guardado")
 
     def set_fullscreen_behavior(self, mode: str) -> None:
         self._fullscreen_behavior = mode if mode in ("micro", "hide", "off") else "micro"
@@ -2428,7 +2482,24 @@ class IslandWindow(QWidget):
             self._oled_pixel_shift = (0, 0)
         self._sync_gaming_opacity()
 
+    def _schedule_launcher_close(self, exe_name: str) -> None:
+        if not self._auto_close_launchers:
+            return
+        self._pending_launcher_game = (exe_name or "").strip()
+        self._launcher_close_timer.start()
+
+    def _close_pending_launchers(self) -> None:
+        if not self._auto_close_launchers:
+            return
+        if not (self._paused_for_game or self._gaming_mode_active):
+            return
+        close_launchers_for_game(self._pending_launcher_game, self.sys_monitor.active_game_path)
+
     def _on_heavy_game_changed(self, active: bool, exe_name: str) -> None:
+        if active:
+            self._schedule_launcher_close(exe_name)
+        elif not self._gaming_mode_active:
+            self._launcher_close_timer.stop()
         if self._game_mode_action == "off":
             return
         if active:
@@ -3066,6 +3137,15 @@ class IslandWindow(QWidget):
         kind = self._morph_kind
         if kind == "to_orb":
             k = spring_orb_bounce(t)
+        elif kind == "game_bar":
+            k = spring_game_open(t)
+        elif kind == "expand":
+            if self._morph_anim.state() == QPropertyAnimation.State.Running:
+                dur = max(1, self._morph_anim.duration())
+                raw_t = min(1.0, float(self._morph_anim.currentTime()) / float(dur))
+                k = spring_expand(raw_t)
+            else:
+                k = t
         elif kind in ("to_micro", "from_micro"):
             k = spring_micro(t)
         else:
@@ -3257,6 +3337,7 @@ class IslandWindow(QWidget):
             and self._state == "compact"
             and (self._morph_anim.state() != QPropertyAnimation.State.Running or self._compact_resizing)
             and (time.monotonic() - self._last_collapse_mono) >= 0.15
+            and self._visible_global_rect().adjusted(-8, -8, 8, 8).contains(QCursor.pos())
         ):
             self.expand()
 
@@ -3313,8 +3394,11 @@ class IslandWindow(QWidget):
                 desired = 40
             snap = self.media.snapshot
             target = 1.0 if snap.is_playing else (0.18 if snap.source != "none" else 0.0)
-            if snap.is_playing or abs(self._wave_level - target) > 0.01 or self._audio_peak > 0.01:
-                desired = 40
+            has_energy = snap.source != "none" and (
+                self._audio_peak > 0.01 or self._audio_beat > 0.01 or any(b > 0.01 for b in self._audio_bands)
+            )
+            if snap.is_playing or abs(self._wave_level - target) > 0.01 or has_energy:
+                desired = 33 if (snap.is_playing and self._audio_reactive_waves) else 40
 
         if desired is None:
             if self._compact_pulse_timer.isActive():
@@ -3329,7 +3413,6 @@ class IslandWindow(QWidget):
         if self._paused_for_game:
             return
         now_mono = time.monotonic()
-        self._anim_phase = now_mono * 2.4
         snap = self.media.snapshot
         target = 1.0 if snap.is_playing else (0.18 if snap.source != "none" else 0.0)
         self._wave_level += (target - self._wave_level) * 0.18
@@ -3351,16 +3434,39 @@ class IslandWindow(QWidget):
             orb_spinning = self._state == "orb"
 
         if self._state == "compact" and self._audio_reactive_waves and snap.is_playing:
-            raw_peak = self.audio_meter.sample_peak()
-            # Ataque rápido y caída suave para que las ondas sigan el ritmo con fluidez
+            raw_peak, raw_bands, raw_beat = self.audio_meter.sample_spectrum()
             if raw_peak > self._audio_peak:
-                self._audio_peak += (raw_peak - self._audio_peak) * 0.65
+                self._audio_peak += (raw_peak - self._audio_peak) * 0.72
             else:
                 self._audio_peak += (raw_peak - self._audio_peak) * 0.22
+
+            for idx in range(8):
+                rb = raw_bands[idx] if idx < len(raw_bands) else 0.0
+                cur = self._audio_bands[idx]
+                k_atk = 0.74 if rb > cur else 0.24
+                self._audio_bands[idx] = cur + (rb - cur) * k_atk
+
+            if raw_beat > self._audio_beat:
+                self._audio_beat += (raw_beat - self._audio_beat) * 0.78
+            else:
+                self._audio_beat += (raw_beat - self._audio_beat) * 0.18
         else:
-            self._audio_peak *= 0.75
+            self._audio_peak *= 0.72
+            self._audio_beat *= 0.70
+            for idx in range(8):
+                self._audio_bands[idx] *= 0.72
+                if self._audio_bands[idx] < 0.01:
+                    self._audio_bands[idx] = 0.0
             if self._audio_peak < 0.01:
                 self._audio_peak = 0.0
+            if self._audio_beat < 0.01:
+                self._audio_beat = 0.0
+            if not snap.is_playing:
+                self.audio_meter.release()
+
+        # Velocidad de fase proporcional a la energía real de la música
+        phase_rate = (0.45 + self._audio_peak * 3.1 + self._audio_beat * 1.4) if snap.is_playing else 1.2
+        self._anim_phase += dt * phase_rate
 
         self._update_pulse_rate()
         if self._state in ("compact", "toast") or self._drag_hover_visual or orb_spinning:
@@ -3502,6 +3608,7 @@ class IslandWindow(QWidget):
         self._active_game_name = (game_name or "").strip() if active_bool else ""
 
         if active_bool:
+            self._schedule_launcher_close(game_name)
             self._eyes_tracking_enabled = False
             self._eyes_timer.stop()
             self._eye_gaze = (0.0, 0.0)
@@ -3523,6 +3630,8 @@ class IslandWindow(QWidget):
             if not self._pixel_shift_timer.isActive():
                 self._pixel_shift_timer.start()
         else:
+            if not self._paused_for_game:
+                self._launcher_close_timer.stop()
             self.vram_guard.set_active(False)
             if not self._oled_care_active:
                 self._pixel_shift_timer.stop()
@@ -3611,43 +3720,6 @@ class IslandWindow(QWidget):
         if self._game_bar_widget is not None:
             self._game_bar_widget.set_perf_overlay_active(self._perf_overlay_enabled)
 
-    def _get_otp_imap_config(self) -> dict:
-        enc_pw = str(self.storage.get_setting("otp_imap_pw_dpapi", "") or "")
-        return {
-            "enabled": bool(self.storage.get_setting("otp_imap_enabled", False)),
-            "provider": str(self.storage.get_setting("otp_imap_provider", "gmail") or "gmail"),
-            "host": str(self.storage.get_setting("otp_imap_host", "imap.gmail.com") or "imap.gmail.com"),
-            "email": str(self.storage.get_setting("otp_imap_email", "") or ""),
-            "password": dpapi_decrypt_b64(enc_pw) if enc_pw else "",
-            "port": int(self.storage.get_setting("otp_imap_port", 993) or 993),
-        }
-
-    def _apply_saved_otp_imap_config(self) -> None:
-        cfg = self._get_otp_imap_config()
-        self.otp_reader.configure_imap(
-            enabled=bool(cfg["enabled"]),
-            host=str(cfg["host"]),
-            email_addr=str(cfg["email"]),
-            password=str(cfg["password"]),
-            port=int(cfg["port"]),
-        )
-
-    def _on_otp_imap_changed(self, cfg: dict) -> None:
-        pw = str(cfg.get("password", "") or "")
-        self.storage.set_setting("otp_imap_enabled", bool(cfg.get("enabled", False)))
-        self.storage.set_setting("otp_imap_provider", str(cfg.get("provider", "gmail")))
-        self.storage.set_setting("otp_imap_host", str(cfg.get("host", "")))
-        self.storage.set_setting("otp_imap_email", str(cfg.get("email", "")))
-        self.storage.set_setting("otp_imap_port", int(cfg.get("port", 993)))
-        self.storage.set_setting("otp_imap_pw_dpapi", dpapi_encrypt_b64(pw) if pw else "")
-        self.otp_reader.configure_imap(
-            enabled=bool(cfg.get("enabled", False)),
-            host=str(cfg.get("host", "")),
-            email_addr=str(cfg.get("email", "")),
-            password=pw,
-            port=int(cfg.get("port", 993)),
-        )
-
     def _on_otp_detected(self, code: str, app_label: str, _target_hwnd: int = 0) -> None:
         if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
             return
@@ -3696,6 +3768,7 @@ class IslandWindow(QWidget):
         gb.apply_theme(self._effective_theme())
         gb.set_game_context(self._gaming_mode_active, self._active_game_name)
         gb.set_active_display_profile(self.display_audio.detect_active_profile())
+        gb.set_hdr_monitors(self.display_audio.list_monitors_hdr())
         gb.update_metrics(self.vram_guard.read_metrics())
         gb.update_media(self.media.snapshot, self.media.artwork, self._media_theme())
         if self._last_batteries:
@@ -3722,11 +3795,13 @@ class IslandWindow(QWidget):
         self._update_snow_state()
         self._update_pulse_rate()
         self._update_eyes_timer_state()
-        self._start_morph(ANIM_EXPAND_MS, QEasingCurve.Type.OutCubic)
+        self._start_morph(255, QEasingCurve.Type.Linear)
+        self.gamepad_monitor.trigger_haptic("open")
         self.activateWindow()
 
     def collapse_game_bar(self) -> None:
         if self._state == "game_bar":
+            self.gamepad_monitor.trigger_haptic("close")
             self.collapse()
 
     def _on_batteries_updated(self, payload: dict) -> None:
@@ -3735,12 +3810,23 @@ class IslandWindow(QWidget):
             self._game_bar_widget.update_batteries(self._last_batteries)
 
     def _on_dpad_action(self, action: str) -> None:
+        act = (action or "").strip().lower()
         if self._state == "game_bar" and self._game_bar_widget is not None:
+            if act in ("tab_prev", "tab_next"):
+                self.gamepad_monitor.trigger_haptic("tab")
+            elif act in ("up", "down", "left", "right"):
+                self.gamepad_monitor.trigger_haptic("nav")
+            elif act == "confirm":
+                self.gamepad_monitor.trigger_haptic("confirm")
+            elif act == "back":
+                self.gamepad_monitor.trigger_haptic("close")
             self._game_bar_widget.navigate(action)
         elif self._state == "vram_alert":
-            if action == "confirm":
+            if act == "confirm":
+                self.gamepad_monitor.trigger_haptic("confirm")
                 self._close_alert_bottleneck_process()
-            elif action == "back":
+            elif act == "back":
+                self.gamepad_monitor.trigger_haptic("close")
                 self._dismiss_vram_alert()
 
     def switch_to_desktop_mode(self) -> None:
@@ -3940,12 +4026,37 @@ class IslandWindow(QWidget):
             self._game_bar_widget.set_display_switching(True)
         self.display_audio.toggle_desktop_tv()
 
+    def toggle_monitor_hdr(self, target_id: Optional[int] = None) -> None:
+        if not self._modules.get("monitors", True):
+            self.show_toast(
+                "Monitores desactivado",
+                "Activa el módulo en Ajustes",
+                duration_ms=2600,
+                category="warning",
+                badge_text="OFF",
+            )
+            return
+        ok, msg, new_state = self.display_audio.toggle_monitor_hdr(target_id)
+        self.gamepad_monitor.trigger_haptic("toggle")
+        if self._game_bar_widget is not None:
+            self._game_bar_widget.set_hdr_monitors(self.display_audio.list_monitors_hdr())
+            self._game_bar_widget.set_status_text(msg)
+        if self._state not in ("game_bar", "vram_alert") and not self._gaming_mode_active:
+            self.show_toast(
+                "HDR Activado" if (ok and new_state) else ("HDR Desactivado" if ok else "HDR"),
+                msg,
+                duration_ms=2600,
+                category="display" if ok else "warning",
+                badge_text="HDR",
+            )
+
     def _on_display_profile_switched(self, ok: bool, info: str) -> None:
         QTimer.singleShot(400, self._refresh_oled_monitor_state)
         if self._game_bar_widget is not None:
             self._game_bar_widget.set_display_feedback(ok, info)
             if ok:
                 self._game_bar_widget.set_active_display_profile(self.display_audio.detect_active_profile())
+                self._game_bar_widget.set_hdr_monitors(self.display_audio.list_monitors_hdr())
         if self._state not in ("game_bar", "vram_alert") and not self._gaming_mode_active:
             is_tv = ok and info == PROFILE_TV
             cat = "tv" if is_tv else ("display" if ok else "alert")
@@ -4011,6 +4122,7 @@ class IslandWindow(QWidget):
         self._sync_gamer_isolation(force_trim=True)
         self._update_eyes_timer_state()
         self._start_morph(ANIM_EXPAND_MS, QEasingCurve.Type.OutCubic)
+        self.gamepad_monitor.trigger_haptic("alert")
         self._vram_alert_timer.start(VRAM_ALERT_DURATION_MS)
 
     def _close_alert_bottleneck_process(self) -> None:
@@ -4274,6 +4386,7 @@ class IslandWindow(QWidget):
                 self.toggle_orb_mode,
             )
             menu.addAction("Consulta rápida Gemini (Ctrl+Alt+Espacio)", self.open_gemini_quick)
+            menu.addAction("Alternar HDR Monitores (Ctrl+Alt+Shift+H)", lambda: self.toggle_monitor_hdr(None))
             menu.addAction(
                 "Cambiar a Completa" if self._ui_mode == "minimal" else "Cambiar a Minimalista",
                 self.toggle_ui_mode,
@@ -4456,6 +4569,8 @@ class IslandWindow(QWidget):
                 toast_badge=self._toast_badge if toast_t else "",
                 toast_progress=toast_prog,
                 download_info=self._active_download,
+                audio_bands=self._audio_bands,
+                beat_energy=self._audio_beat,
             )
             p.restore()
 
@@ -4709,6 +4824,7 @@ class IslandWindow(QWidget):
 
     def shutdown(self) -> None:
         self._collapse_snapshot = None
+        self._launcher_close_timer.stop()
         self._toast_phase_timer.stop()
         self._compact_pulse_timer.stop()
         self._eyes_timer.stop()

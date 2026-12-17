@@ -105,6 +105,11 @@ _NON_GAME_FULLSCREEN_EXES: set[str] = {
     "ailand.exe",
     "python.exe",
     "pythonw.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "epicgameslauncher.exe",
+    "epicwebhelper.exe",
+    "playnite.desktopapp.exe",
 }
 
 _GAME_PATH_MARKERS: tuple[str, ...] = (
@@ -329,12 +334,17 @@ class SystemMonitorService(QObject):
         self._custom_games: set[str] = set()
         self._is_fullscreen: bool = False
         self._active_game: str = ""
+        self._active_game_path: str = ""
         self._win_event_hook: int = 0
         self._win_event_cb = None
 
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._poll)
+
+    @property
+    def active_game_path(self) -> str:
+        return self._active_game_path
 
     def _install_foreground_hook(self) -> None:
         if self._win_event_hook:
@@ -403,6 +413,7 @@ class SystemMonitorService(QObject):
                 self.fullscreen_changed.emit(False)
             if self._active_game:
                 self._active_game = ""
+                self._active_game_path = ""
                 self.heavy_game_changed.emit(False, "")
 
     def stop(self) -> None:
@@ -425,7 +436,10 @@ class SystemMonitorService(QObject):
             new_game = (exe or "Juego Fullscreen") if is_game else ""
             if bool(new_game) != bool(self._active_game):
                 self._active_game = new_game
+                self._active_game_path = exe_path if new_game else ""
                 self.heavy_game_changed.emit(bool(new_game), new_game)
+            elif new_game and exe_path:
+                self._active_game_path = exe_path
         else:
             is_game = False
 

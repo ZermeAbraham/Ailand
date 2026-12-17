@@ -121,6 +121,8 @@ class HomeTab(QWidget):
         self._recent_clip: Optional[dict] = None
         self._clip_anim: Optional[QVariantAnimation] = None
         self._hero_fade_anim: Optional[QVariantAnimation] = None
+        self._robot_name = "Ailo"
+        self._greet_idx = 0
         self._gemini_enabled = True
         self._pomodoro_enabled = True
         self._shelf_enabled = True
@@ -233,8 +235,8 @@ class HomeTab(QWidget):
         self.btn_idle_music.setObjectName("ChipBtn")
         self.btn_idle_music.clicked.connect(lambda: on_switch_tab("music"))
 
-        self.mascot = MascotWidget(next(iter(THEMES.values())), size=74, parent=self.idle_hero_card)
-        self.mascot.clicked.connect(lambda: self._on_toast("Ailand", "¡Listo para ayudarte!"))
+        self.mascot = MascotWidget(next(iter(THEMES.values())), size=74, robot_name=self._robot_name, parent=self.idle_hero_card)
+        self.mascot.clicked.connect(self._on_mascot_clicked)
 
         top_idle.addWidget(self.idle_clock_lbl)
         top_idle.addLayout(date_col, 1)
@@ -569,6 +571,21 @@ class HomeTab(QWidget):
         )
         self.mini_arc.set_data(self.mini_arc._prog, theme.accent, theme.border_color)
         self.mascot.set_theme(theme)
+
+    def set_robot_name(self, name: str) -> None:
+        clean = (name or "").strip()[:24] or "Ailo"
+        self._robot_name = clean
+        self.mascot.set_name(clean)
+
+    def _on_mascot_clicked(self) -> None:
+        phrases = (
+            "¡Listo para ayudarte!",
+            "Todo en orden por aquí.",
+            "¿Abrimos música o revisamos pendientes?",
+        )
+        msg = phrases[self._greet_idx % len(phrases)]
+        self._greet_idx += 1
+        self._on_toast(self._robot_name, msg)
 
     def set_mascot_paused(self, paused: bool) -> None:
         self.mascot.set_paused(paused)

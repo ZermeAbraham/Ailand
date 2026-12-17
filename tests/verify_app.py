@@ -1375,7 +1375,13 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
 def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
     """Valida toasts en 2 fases, MascotWidget, juego sin bordes, idle dongle y Updater GitHub."""
     from app.services.system_monitor import is_borderless_game
-    from app.services.updater_service import is_newer_version, parse_version, select_release_asset
+    from app.http_client import HttpClientError
+    from app.services.updater_service import (
+        _format_updater_error,
+        is_newer_version,
+        parse_version,
+        select_release_asset,
+    )
     from app.themes import THEMES
     from app.ui.mascot import MascotWidget
     from modules.gamepad_monitor import GamepadMonitor
@@ -1426,8 +1432,15 @@ def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
 
     # 4) Updater version comparison y selección (.zip para --onedir y .exe para --onefile)
     assert parse_version("v3.3.0") == (3, 3, 0)
+    assert is_newer_version("v3.5.0", "3.4.1")
     assert is_newer_version("v3.4.0", "3.3.0")
     assert not is_newer_version("v3.3.0", "3.3.0")
+    err_404 = _format_updater_error(
+        HttpClientError(404, '{"message":"Not Found","documentation_url":"https://docs.github.com"}')
+    )
+    assert "público" in err_404 and "{" not in err_404 and "documentation_url" not in err_404, err_404
+    err_403 = _format_updater_error(HttpClientError(403, '{"message":"API rate limit exceeded"}'))
+    assert "Límite" in err_403, err_403
     zip_asset, zip_sha = select_release_asset(
         [
             {"name": "Ailand-Windows.zip", "browser_download_url": "https://example/Ailand-Windows.zip"},
@@ -1679,7 +1692,7 @@ def test_v341_fixes(tmp_dir: Path) -> None:
     from app.glass import LiquidGlassRenderer
     from app.services.download_monitor import compute_steam_live_metrics
     from modules.otp_reader import (
-        ImapOtpWatcher,
+        OtpReader,
         dpapi_decrypt_b64,
         dpapi_encrypt_b64,
         extract_otp_code,
@@ -1714,19 +1727,19 @@ def test_v341_fixes(tmp_dir: Path) -> None:
     prog_ind, dl_mb_ind, _ = compute_steam_live_metrics(0, 0, 0, 0, 64 * 1024 * 1024)
     assert prog_ind is None and dl_mb_ind >= 63.0
 
-    # 3) OTP Reader UVEG / WhatsApp / DPAPI + ImapOtpWatcher
+    # 3) OTP Reader solo notificaciones de Windows (sin IMAP en segundo plano)
     assert extract_otp_code("UVEG confirmación", "Tu código de acceso es 482-910") == "482910"
     assert is_allowed_otp_source("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "WhatsApp")
     assert is_allowed_otp_source("Microsoft.OutlookForWindows_8wekyb3d8bbwe!App", "Outlook")
+    assert is_allowed_otp_source("WinoMail", "Wino Mail")
+    assert is_allowed_otp_source("Mozilla.Thunderbird", "Thunderbird")
+    assert not is_allowed_otp_source("notepad.exe", "Notepad")
     enc = dpapi_encrypt_b64("clave-app-uveg-1234")
     assert enc and dpapi_decrypt_b64(enc) == "clave-app-uveg-1234"
 
-    watcher = ImapOtpWatcher()
-    watcher.configure(True, "imap.gmail.com", "test@uveg.edu.mx", "abcd-efgh")
-    assert watcher._timer.isActive()
-    watcher.set_suspended(True)
-    assert not watcher._timer.isActive()
-    watcher.stop()
+    otp_only = OtpReader()
+    assert otp_only.imap_watcher is None
+    otp_only.shutdown()
 
     # 4) IslandWindow con OLED Dinámico: oled_mix=0 y windowOpacity=1.0 aunque esté dormido en monitor OLED
     db_path = tmp_dir / "v341_test.db"
@@ -1744,7 +1757,128 @@ def test_v341_fixes(tmp_dir: Path) -> None:
         island.shutdown()
         island.close()
         QApplication.processEvents()
-    print("[PASS] v3.4.1: OLED Dinámico opaco #000000, Steam live IO, OTP UVEG/DPAPI/IMAP")
+    print("[PASS] v3.4.1: OLED Dinámico opaco #000000, Steam live IO, OTP Windows-only")
+
+
+def test_v35_final_touches(tmp_dir: Path) -> None:
+    import zlib
+    from app.services.audio_meter_service import AudioMeterService
+    from app.services.system_monitor import is_borderless_game
+    from app.services.win32_windows import close_launchers_for_game
+    from app.ui.compact_pill import _paint_bottom_waves
+    from app.ui.motion import spring_game_open
+    from modules.display_audio import list_monitors_hdr
+    from modules.gamepad_monitor import (
+        GamepadMonitor,
+        build_dualshock4_rumble_report,
+        build_dualsense_rumble_report,
+    )
+
+    # 1) Háptica DualSense / DS4 (paquetes USB + BT CRC32) y rebote de apertura
+    ds_usb = build_dualsense_rumble_report(0.5, 0.75, is_bluetooth=False)
+    assert len(ds_usb) == 48 and ds_usb[0] == 0x02 and ds_usb[1] == 0x03
+    ds_bt = build_dualsense_rumble_report(0.5, 0.75, is_bluetooth=True)
+    assert len(ds_bt) == 78 and ds_bt[0] == 0x31
+    assert int.from_bytes(ds_bt[74:78], "little") == (zlib.crc32(b"\xa2" + ds_bt[:74]) & 0xFFFFFFFF)
+
+    ds4_usb = build_dualshock4_rumble_report(0.4, 0.6, is_bluetooth=False)
+    assert len(ds4_usb) == 32 and ds4_usb[0] == 0x05
+    ds4_bt = build_dualshock4_rumble_report(0.4, 0.6, is_bluetooth=True)
+    assert len(ds4_bt) == 78 and ds4_bt[0] == 0x11
+    assert int.from_bytes(ds4_bt[74:78], "little") == (zlib.crc32(b"\xa2" + ds4_bt[:74]) & 0xFFFFFFFF)
+
+    gm = GamepadMonitor()
+    gm.trigger_haptic("open")
+    gm.stop()
+
+    assert spring_game_open(0.0) == 0.0 and abs(spring_game_open(1.0) - 1.0) < 1e-6
+    bounce_vals = [spring_game_open(i / 40.0) for i in range(41)]
+    assert 1.03 < max(bounce_vals) < 1.20, f"Rebote spring_game_open fuera de rango: {max(bounce_vals)}"
+
+    # 2) HDR por monitor (DisplayConfig)
+    hdr_list = list_monitors_hdr()
+    assert isinstance(hdr_list, list)
+    for item in hdr_list:
+        assert "target_id" in item and "hdr_supported" in item and "hdr_enabled" in item
+
+    # 3) AudioMeterService FFT 8 bandas + beat + renderizado de ondas reactivas
+    meter = AudioMeterService()
+    peak, bands, beat = meter.sample_spectrum()
+    assert isinstance(peak, float) and 0.0 <= peak <= 1.0
+    assert isinstance(bands, list) and len(bands) == 8
+    assert all(0.0 <= b <= 1.0 for b in bands)
+    assert isinstance(beat, float) and 0.0 <= beat <= 1.0
+    meter.release()
+
+    wave_img = QImage(320, 44, QImage.Format.Format_ARGB32_Premultiplied)
+    wave_img.fill(Qt.GlobalColor.transparent)
+    wp = QPainter(wave_img)
+    _paint_bottom_waves(
+        wp,
+        QRectF(0.0, 0.0, 320.0, 44.0),
+        20.0,
+        QColor("#C084FC"),
+        QColor("#06B6D4"),
+        phase=1.2,
+        level=1.0,
+        audio_peak=0.75,
+        audio_bands=[0.9, 0.8, 0.6, 0.5, 0.7, 0.4, 0.3, 0.2],
+        beat_energy=0.65,
+    )
+    wp.end()
+
+    # 4) Launchers excluidos como juegos + nombre del robot + Integraciones solo notificaciones Windows
+    for launcher_exe in ("steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe"):
+        assert not is_borderless_game(
+            exe_name=launcher_exe,
+            exe_path=rf"c:\program files (x86)\steam\{launcher_exe}",
+            cls_name="sdl_app",
+            is_fs=True,
+            has_caption=False,
+            d3d_fs=False,
+        )
+    assert close_launchers_for_game("steam.exe", "") == []
+
+    st = StorageManager(db_path=tmp_dir / "v35_test.db")
+    island = IslandWindow(st)
+    island.show()
+    QApplication.processEvents()
+    try:
+        island.set_robot_name("Nus")
+        assert island._robot_name == "Nus"
+        assert st.get_setting("robot_name", "") == "Nus"
+        island.expand("home")
+        _wait_morph(island)
+        assert island.home_tab.mascot.robot_name == "Nus"
+        assert "Nus" in island.home_tab.mascot.toolTip()
+        island.collapse()
+        _wait_morph(island)
+
+        # Verificar que el Hub Gamer tenga la barra HDR y los botones esperados en Pantallas
+        island.open_game_bar()
+        _wait_morph(island)
+        gb = island._game_bar_widget
+        assert gb is not None and hasattr(gb, "_hdr_container")
+        gb.switch_tab("display")
+        assert gb._nav_items[0] is gb.btn_tv_couch
+        island.collapse_game_bar()
+        _wait_morph(island)
+
+        # Configuración: Integraciones sin IMAP y General con háptica + launchers
+        sw = island.open_settings_window(open_integrations=True)
+        QApplication.processEvents()
+        assert not hasattr(sw.settings_tab, "otp_imap_status_lbl")
+        assert hasattr(sw.settings_tab, "otp_win_badge")
+        assert hasattr(sw.settings_tab, "_haptics_sw")
+        assert hasattr(sw.settings_tab, "_launchers_sw")
+        assert hasattr(sw.settings_tab, "robot_name_in")
+        sw.close()
+        QApplication.processEvents()
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+    print("[PASS] v3.5.0: Háptica, Rebote, HDR, Launchers, Ondas FFT, Robot y OTP Windows-only")
 
 
 def main() -> int:
@@ -1779,6 +1913,8 @@ def main() -> int:
         test_v34_features(tmp_dir)
         gc.collect()
         test_v341_fixes(tmp_dir)
+        gc.collect()
+        test_v35_final_touches(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

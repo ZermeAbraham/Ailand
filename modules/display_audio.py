@@ -97,12 +97,12 @@ def detect_screen_is_oled(screen_name: str = "", screen_model: str = "") -> tupl
     if is_oled_monitor_name(screen_model, screen_name):
         return True, label or "OLED Monitor"
     try:
-        monitors = query_monitors()
+        monitors = list_displays()
         for mon in monitors:
-            if not mon.is_active:
+            if not mon.get("active"):
                 continue
-            fname = mon.friendly_name or ""
-            hwid = mon.hw_id or ""
+            fname = str(mon.get("name") or "")
+            hwid = str(mon.get("hw_id") or "")
             if screen_name and screen_name.lower() in f"{fname} {hwid}".lower():
                 return is_oled_monitor_name(fname, hwid), fname or screen_name
             if screen_model and screen_model.lower() in f"{fname} {hwid}".lower():
@@ -139,6 +139,9 @@ _SDC_ALLOW_CHANGES = 0x00000400
 _SDC_ALLOW_PATH_ORDER_CHANGES = 0x00002000
 
 _DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2
+_DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9
+_DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE = 10
+_DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE = 16
 _DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE = 1
 _DISPLAYCONFIG_PIXELFORMAT_32BPP = 4
 _DISPLAYCONFIG_ROTATION_IDENTITY = 1
@@ -224,6 +227,22 @@ class _DISPLAYCONFIG_TARGET_DEVICE_NAME(ctypes.Structure):
     ]
 
 
+class _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("value", wintypes.UINT),
+        ("colorEncoding", wintypes.UINT),
+        ("bitsPerColorChannel", wintypes.UINT),
+    ]
+
+
+class _DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("value", wintypes.UINT),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Constantes y estructuras COM CoreAudio (ole32.dll + IPolicyConfig)
 # ---------------------------------------------------------------------------
@@ -303,6 +322,9 @@ _user32.QueryDisplayConfig.restype = ctypes.c_long
 
 _user32.DisplayConfigGetDeviceInfo.argtypes = [ctypes.c_void_p]
 _user32.DisplayConfigGetDeviceInfo.restype = ctypes.c_long
+
+_user32.DisplayConfigSetDeviceInfo.argtypes = [ctypes.c_void_p]
+_user32.DisplayConfigSetDeviceInfo.restype = ctypes.c_long
 
 _user32.SetDisplayConfig.argtypes = [
     wintypes.UINT,
@@ -784,6 +806,134 @@ def _apply_display_topology(
     return False, rc3, f"SetDisplayConfig falló (rc1={rc1}, rc2={rc2}, rc3={rc3})"
 
 
+def _query_hdr_state(adapter_id: _LUID, target_id: int) -> tuple[bool, bool, int]:
+    """Consulta soporte y estado actual de HDR (Advanced Color) en DisplayConfig."""
+    req = _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO()
+    req.header.type = _DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
+    req.header.size = ctypes.sizeof(_DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO)
+    req.header.adapterId = adapter_id
+    req.header.id = int(target_id)
+    if int(_user32.DisplayConfigGetDeviceInfo(ctypes.byref(req))) != 0:
+        return False, False, 8
+    val = int(req.value)
+    supported = bool(val & 0x1)
+    enabled = bool(val & 0x2)
+    bpc = int(req.bitsPerColorChannel or 8)
+    return supported, enabled, bpc
+
+
+def list_monitors_hdr() -> list[dict[str, object]]:
+    """Lista monitores activos con su estado y soporte HDR."""
+    ok, act_paths, act_modes, _ = _query_config(_QDC_ONLY_ACTIVE_PATHS)
+    if not ok or not act_paths:
+        return []
+
+    seen: set[tuple[int, int, int]] = set()
+    monitors: list[dict[str, object]] = []
+    for p in act_paths:
+        tid = int(p.targetInfo.id)
+        aid = p.targetInfo.adapterId
+        key = (int(aid.LowPart), int(aid.HighPart), tid)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        name, path = _try_get_target_name(aid, tid)
+        hw_id = _extract_hw_id(path)
+        supported, enabled, bpc = _query_hdr_state(aid, tid)
+
+        primary = False
+        midx = int(p.sourceInfo.modeInfoIdx)
+        if midx < len(act_modes):
+            unpacked = _unpack_source_mode(act_modes[midx])
+            if unpacked is not None and unpacked[2] == 0 and unpacked[3] == 0:
+                primary = True
+
+        monitors.append(
+            {
+                "target_id": tid,
+                "adapter_low": int(aid.LowPart),
+                "adapter_high": int(aid.HighPart),
+                "name": name or hw_id or f"Monitor {tid}",
+                "hw_id": hw_id,
+                "hdr_supported": supported,
+                "hdr_enabled": enabled,
+                "bpc": bpc,
+                "primary": primary,
+            }
+        )
+
+    monitors.sort(key=lambda m: (0 if m["primary"] else 1, str(m["name"]).lower()))
+    return monitors
+
+
+def set_monitor_hdr(target_id: int, enable: bool) -> tuple[bool, str]:
+    """Activa o desactiva HDR en un monitor activo por su target_id."""
+    ok, act_paths, _modes, rc_q = _query_config(_QDC_ONLY_ACTIVE_PATHS)
+    if not ok:
+        return False, f"No se pudo consultar DisplayConfig (rc={rc_q})"
+
+    target_path = next((p for p in act_paths if int(p.targetInfo.id) == int(target_id)), None)
+    if target_path is None:
+        return False, "Monitor no encontrado o inactivo."
+
+    aid = target_path.targetInfo.adapterId
+    name, path = _try_get_target_name(aid, int(target_id))
+    label = name or _extract_hw_id(path) or f"Monitor {target_id}"
+    supported, _cur, _bpc = _query_hdr_state(aid, int(target_id))
+    if not supported:
+        return False, f"{label} no soporta HDR en este modo."
+
+    req = _DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE()
+    req.header.type = _DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE
+    req.header.size = ctypes.sizeof(_DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE)
+    req.header.adapterId = aid
+    req.header.id = int(target_id)
+    req.value = 1 if enable else 0
+    rc = int(_user32.DisplayConfigSetDeviceInfo(ctypes.byref(req)))
+    if rc != 0:
+        req.header.type = _DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE
+        rc = int(_user32.DisplayConfigSetDeviceInfo(ctypes.byref(req)))
+    if rc != 0:
+        return False, f"No se pudo cambiar HDR en {label} (rc={rc})."
+
+    return True, f"{label}: HDR {'ON' if enable else 'OFF'}"
+
+
+def toggle_monitor_hdr(target_id: Optional[int] = None) -> tuple[bool, str, bool]:
+    """Alterna HDR en un monitor específico o en todos los monitores HDR activos."""
+    monitors = list_monitors_hdr()
+    hdr_mons = [m for m in monitors if bool(m.get("hdr_supported"))]
+    if not hdr_mons:
+        return False, "Ningún monitor activo soporta HDR.", False
+
+    if target_id is not None:
+        match = next((m for m in hdr_mons if int(m["target_id"]) == int(target_id)), None)
+        if match is None:
+            return False, "Monitor HDR no activo o incompatible.", False
+        new_state = not bool(match.get("hdr_enabled"))
+        ok, msg = set_monitor_hdr(int(target_id), new_state)
+        return ok, msg, new_state
+
+    any_on = any(bool(m.get("hdr_enabled")) for m in hdr_mons)
+    new_state = not any_on
+    results: list[str] = []
+    ok_all = True
+    for m in hdr_mons:
+        ok, msg = set_monitor_hdr(int(m["target_id"]), new_state)
+        if ok:
+            results.append(str(m["name"]))
+        else:
+            ok_all = False
+            results.append(msg)
+    if not results:
+        return False, "Sin cambios HDR.", any_on
+    if ok_all:
+        names = ", ".join(results[:2]) + ("…" if len(results) > 2 else "")
+        return True, f"HDR {'activado' if new_state else 'desactivado'} ({names})", new_state
+    return False, "; ".join(results), new_state
+
+
 # ---------------------------------------------------------------------------
 # Capa CoreAudio COM (IMMDeviceEnumerator + IPolicyConfig::SetDefaultEndpoint)
 # ---------------------------------------------------------------------------
@@ -1184,6 +1334,18 @@ class DisplayAudioManager(QObject):
             if prof and prof.get("monitors") and _is_topology_already_active(list(prof.get("monitors") or [])):
                 return name
         return ""
+
+    @staticmethod
+    def list_monitors_hdr() -> list[dict[str, object]]:
+        return list_monitors_hdr()
+
+    @staticmethod
+    def set_monitor_hdr(target_id: int, enable: bool) -> tuple[bool, str]:
+        return set_monitor_hdr(target_id, enable)
+
+    @staticmethod
+    def toggle_monitor_hdr(target_id: Optional[int] = None) -> tuple[bool, str, bool]:
+        return toggle_monitor_hdr(target_id)
 
     @Slot()
     def _execute_display_attempt(self) -> None:

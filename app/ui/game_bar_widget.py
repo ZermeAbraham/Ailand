@@ -89,6 +89,7 @@ class GamerHubWidget(QWidget):
         on_open_desktop_hub: Optional[Callable[[], None]] = None,
         on_launch_game: Optional[Callable[[object], None]] = None,
         on_toggle_perf_overlay: Optional[Callable[[], None]] = None,
+        on_toggle_hdr: Optional[Callable[[Optional[int]], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -103,7 +104,9 @@ class GamerHubWidget(QWidget):
         self._on_open_desktop_hub = on_open_desktop_hub
         self._on_launch_game = on_launch_game
         self._on_toggle_perf_overlay = on_toggle_perf_overlay
+        self._on_toggle_hdr = on_toggle_hdr
         self._games_entries: list = []
+        self._hdr_entries: list[tuple[QPushButton, Callable[[], None], bool]] = []
 
         self._theme: Optional[ThemeSpec] = None
         self._current_tab = "perf"
@@ -364,7 +367,7 @@ class GamerHubWidget(QWidget):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
-        t_lbl = QLabel("Tus juegos más jugados (Steam)", page)
+        t_lbl = QLabel("Tus juegos (Steam / Epic)", page)
         t_lbl.setObjectName("TitleMd")
         self.games_sub_lbl = QLabel("Selecciona para abrir al instante", page)
         self.games_sub_lbl.setObjectName("Muted")
@@ -475,8 +478,8 @@ class GamerHubWidget(QWidget):
         prof_card = QFrame(page)
         prof_card.setObjectName("Card")
         pl = QVBoxLayout(prof_card)
-        pl.setContentsMargins(12, 10, 12, 10)
-        pl.setSpacing(8)
+        pl.setContentsMargins(12, 8, 12, 8)
+        pl.setSpacing(6)
 
         hdr = QHBoxLayout()
         t_lbl = QLabel("Perfiles de Pantalla y Salida de Audio", prof_card)
@@ -490,7 +493,7 @@ class GamerHubWidget(QWidget):
 
         pgrid = QGridLayout()
         pgrid.setContentsMargins(0, 0, 0, 0)
-        pgrid.setSpacing(8)
+        pgrid.setSpacing(6)
 
         self.btn_tv_couch = QPushButton("Modo Sillón (TV 4K)", prof_card)
         self.btn_lg = QPushButton("Monitor LG 240Hz", prof_card)
@@ -500,7 +503,7 @@ class GamerHubWidget(QWidget):
 
         for b in (self.btn_tv_couch, self.btn_lg, self.btn_sam, self.btn_dual, self.btn_3mon):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setMinimumHeight(34)
+            b.setMinimumHeight(28)
 
         self.btn_tv_couch.clicked.connect(lambda: self._on_select_profile("tv_couch"))
         self.btn_lg.clicked.connect(lambda: self._on_select_profile("lg"))
@@ -516,10 +519,25 @@ class GamerHubWidget(QWidget):
         pl.addLayout(pgrid)
         vl.addWidget(prof_card, 1)
 
+        hdr_card = QFrame(page)
+        hdr_card.setObjectName("CardAlt")
+        hl = QHBoxLayout(hdr_card)
+        hl.setContentsMargins(12, 6, 12, 6)
+        hl.setSpacing(8)
+        h_lbl = QLabel("HDR", hdr_card)
+        h_lbl.setObjectName("Subtitle")
+        hl.addWidget(h_lbl)
+        self._hdr_container = hdr_card
+        self._hdr_btns_lay = QHBoxLayout()
+        self._hdr_btns_lay.setContentsMargins(0, 0, 0, 0)
+        self._hdr_btns_lay.setSpacing(6)
+        hl.addLayout(self._hdr_btns_lay, 1)
+        vl.addWidget(hdr_card)
+
         audio_card = QFrame(page)
         audio_card.setObjectName("CardAlt")
         al = QHBoxLayout(audio_card)
-        al.setContentsMargins(12, 8, 12, 8)
+        al.setContentsMargins(12, 6, 12, 6)
         al.setSpacing(8)
 
         a_lbl = QLabel("Audio rápido del sistema", audio_card)
@@ -529,7 +547,7 @@ class GamerHubWidget(QWidget):
         self.btn_disp_vol_up = QPushButton("Vol +", audio_card)
         for b in (self.btn_disp_vol_down, self.btn_disp_mute, self.btn_disp_vol_up):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setFixedHeight(28)
+            b.setFixedHeight(26)
         self.btn_disp_vol_down.clicked.connect(lambda: self._on_volume_action("down"))
         self.btn_disp_mute.clicked.connect(lambda: self._on_volume_action("mute"))
         self.btn_disp_vol_up.clicked.connect(lambda: self._on_volume_action("up"))
@@ -541,16 +559,68 @@ class GamerHubWidget(QWidget):
         vl.addWidget(audio_card)
 
         self._tab_indices["display"] = self.stack.addWidget(page)
-        self._tab_nav_entries["display"] = [
+        self._rebuild_display_nav_entries()
+        self.set_hdr_monitors([])
+
+    def _rebuild_display_nav_entries(self) -> None:
+        entries: list[tuple[QPushButton, Callable[[], None]]] = [
             (self.btn_tv_couch, lambda: self._on_select_profile("tv_couch")),
             (self.btn_lg, lambda: self._on_select_profile("lg")),
             (self.btn_sam, lambda: self._on_select_profile("samsung")),
             (self.btn_dual, lambda: self._on_select_profile("dual")),
             (self.btn_3mon, lambda: self._on_select_profile("desktop_3mon")),
-            (self.btn_disp_vol_down, lambda: self._on_volume_action("down")),
-            (self.btn_disp_mute, lambda: self._on_volume_action("mute")),
-            (self.btn_disp_vol_up, lambda: self._on_volume_action("up")),
         ]
+        for btn, cb, _on in self._hdr_entries:
+            entries.append((btn, cb))
+        entries.extend(
+            [
+                (self.btn_disp_vol_down, lambda: self._on_volume_action("down")),
+                (self.btn_disp_mute, lambda: self._on_volume_action("mute")),
+                (self.btn_disp_vol_up, lambda: self._on_volume_action("up")),
+            ]
+        )
+        self._tab_nav_entries["display"] = entries
+        if self._current_tab == "display":
+            self._nav_entries = entries
+            self._nav_items = [b for b, _ in entries]
+            if self._focus_idx >= len(entries):
+                self._focus_idx = 0
+            self._refresh_focus_styles()
+
+    def set_hdr_monitors(self, monitors: list[dict[str, object]]) -> None:
+        while self._hdr_btns_lay.count() > 0:
+            it = self._hdr_btns_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._hdr_entries.clear()
+
+        hdr_mons = [m for m in (monitors or []) if bool(m.get("hdr_supported"))]
+        if not hdr_mons:
+            empty = QLabel("Sin monitores HDR activos", self._hdr_container)
+            empty.setObjectName("Muted")
+            self._hdr_btns_lay.addWidget(empty, 1)
+        else:
+            for mon in hdr_mons[:3]:
+                tid = int(mon.get("target_id") or 0)
+                name = str(mon.get("name") or f"Mon {tid}")
+                short = name.replace("ULTRAGEAR+", "LG").strip()
+                if len(short) > 13:
+                    short = short[:12].rstrip() + "…"
+                is_on = bool(mon.get("hdr_enabled"))
+                btn = QPushButton(f"{short}: {'ON' if is_on else 'OFF'}", self._hdr_container)
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                btn.setFixedHeight(26)
+                btn.setProperty("hdr_on", is_on)
+                btn.setToolTip(f"Alternar HDR en {name}")
+                cb = lambda t=tid: (self._on_toggle_hdr(t) if self._on_toggle_hdr else None)
+                btn.clicked.connect(lambda _=False, f=cb: f())
+                self._hdr_btns_lay.addWidget(btn, 1)
+                self._hdr_entries.append((btn, cb, is_on))
+
+        self._rebuild_display_nav_entries()
 
     def _build_devices_page(self) -> None:
         page = QWidget(self.stack)
@@ -1264,6 +1334,7 @@ class GamerHubWidget(QWidget):
         for idx, (btn, _) in enumerate(self._nav_entries):
             focused = idx == self._focus_idx
             is_active_prof = bool(self._active_profile and prof_map.get(btn) == self._active_profile)
+            is_hdr_on = bool(btn.property("hdr_on"))
             is_tv = btn is self.btn_tv_couch
             if btn is self.btn_m_play:
                 bdr = f"2px solid #FFFFFF" if focused else "none"
@@ -1281,9 +1352,9 @@ class GamerHubWidget(QWidget):
                     f"font-weight: 700; padding: {pad}; }}"
                     f"QPushButton:hover {{ background-color: {surf_hover}; }}"
                 )
-            elif is_active_prof or is_tv:
+            elif is_active_prof or is_tv or is_hdr_on:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {surf}; color: {text_p}; "
+                    f"QPushButton {{ background-color: {accent_soft if is_hdr_on else surf}; color: {text_p}; "
                     f"border: 1px solid {accent}; border-radius: 9px; "
                     f"font-weight: 700; padding: {pad}; }}"
                     f"QPushButton:hover {{ background-color: {surf_hover}; }}"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -16,7 +17,7 @@ from typing import Optional
 
 from PySide6.QtCore import QObject, Signal
 
-from app.config import APP_VERSION, GITHUB_RELEASES_API, UPDATES_DIR, USER_AGENT
+from app.config import APP_VERSION, GITHUB_RELEASES_API, GITHUB_REPO, UPDATES_DIR, USER_AGENT
 from app.http_client import HttpClientError, http_get_bytes, http_get_json
 
 log = logging.getLogger("ailand.updater")
@@ -119,6 +120,30 @@ def _is_frozen_onefile() -> bool:
     return not (Path(sys.executable).resolve().parent / "_internal").exists()
 
 
+def _format_updater_error(exc: Exception) -> str:
+    """Convierte errores HTTP/red de GitHub en mensajes claros para la UI."""
+    if isinstance(exc, HttpClientError):
+        if exc.status_code == 404:
+            return "No hay release público en GitHub (verifica que el repo sea público y tenga un Release)."
+        if exc.status_code == 403:
+            if "rate limit" in (exc.message or "").lower():
+                return "Límite de consultas de GitHub alcanzado. Intenta en unos minutos."
+            return "Acceso denegado en GitHub (HTTP 403)."
+        if exc.status_code == 0:
+            return "Sin conexión con GitHub."
+        clean = (exc.message or "").strip()
+        try:
+            obj = json.loads(clean)
+            if isinstance(obj, dict) and obj.get("message"):
+                clean = str(obj["message"]).strip()
+        except Exception:
+            pass
+        if clean:
+            return f"GitHub HTTP {exc.status_code}: {clean}"[:140]
+        return f"GitHub HTTP {exc.status_code}"
+    return (str(exc) or "Error consultando GitHub")[:140]
+
+
 class UpdaterService(QObject):
     """Consulta GitHub Releases, descarga el binario más reciente y aplica el reemplazo atómico."""
 
@@ -163,9 +188,30 @@ class UpdaterService(QObject):
                 "Accept": "application/vnd.github+json",
                 "User-Agent": USER_AGENT,
             }
-            status, data = http_get_json(GITHUB_RELEASES_API, headers=headers, timeout=8.0)
+            try:
+                status, data = http_get_json(GITHUB_RELEASES_API, headers=headers, timeout=8.0)
+            except HttpClientError as exc:
+                if exc.status_code != 404:
+                    raise
+                fallback_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=5"
+                fb_status, fb_list = http_get_json(fallback_url, headers=headers, timeout=8.0)
+                chosen_rel: Optional[dict] = None
+                if fb_status == 200 and isinstance(fb_list, list):
+                    for item in fb_list:
+                        if isinstance(item, dict) and not item.get("draft") and item.get("assets"):
+                            chosen_rel = item
+                            break
+                    if chosen_rel is None:
+                        for item in fb_list:
+                            if isinstance(item, dict) and not item.get("draft"):
+                                chosen_rel = item
+                                break
+                if chosen_rel is None:
+                    raise HttpClientError(404, "No published releases found") from exc
+                status, data = 200, chosen_rel
+
             if status != 200 or not isinstance(data, dict):
-                raise HttpClientError(f"GitHub HTTP {status}")
+                raise HttpClientError(status, f"GitHub HTTP {status}")
 
             tag = str(data.get("tag_name") or "").strip()
             ver = tag.lstrip("vV") or str(data.get("name") or "").strip()
@@ -179,7 +225,7 @@ class UpdaterService(QObject):
                 prefer_onefile_exe=_is_frozen_onefile(),
             )
             if asset is None:
-                raise HttpClientError("El release no contiene Ailand.exe ni paquete compatible.")
+                raise HttpClientError(422, "El release no contiene Ailand.exe ni paquete compatible.")
 
             info = UpdateInfo(
                 version=ver,
@@ -194,10 +240,10 @@ class UpdaterService(QObject):
             self._latest_info = info
             self.update_available.emit(info)
         except Exception as exc:
-            msg = str(exc) or "Error consultando GitHub"
+            msg = _format_updater_error(exc)
             log.debug("Actualizador check (%s): %s", "silent" if silent else "manual", msg)
             if not silent:
-                self.check_failed.emit(msg[:120])
+                self.check_failed.emit(msg)
         finally:
             self._checking = False
 
@@ -314,6 +360,9 @@ class UpdaterService(QObject):
             return True, "Aplicando actualización y reiniciando Ailand..."
 
         if src.suffix.lower() == ".zip":
+            def _ps_q(p: Path) -> str:
+                return str(p).replace("'", "''")
+
             ps_path = UPDATES_DIR / "apply_zip_update.ps1"
             stage_dir = UPDATES_DIR / "stage_unzip"
             app_dir = current_exe.parent
@@ -325,20 +374,28 @@ class UpdaterService(QObject):
                 f"  Start-Sleep -Milliseconds 350\n"
                 f"}}\n"
                 f"Start-Sleep -Milliseconds 400\n"
-                f"$stage = '{str(stage_dir)}'\n"
+                f"$stage = '{_ps_q(stage_dir)}'\n"
                 f"if (Test-Path $stage) {{ Remove-Item $stage -Recurse -Force }}\n"
-                f"Expand-Archive -Path '{str(src)}' -DestinationPath $stage -Force\n"
+                f"Expand-Archive -Path '{_ps_q(src)}' -DestinationPath $stage -Force\n"
                 f"$srcRoot = $stage\n"
                 f"if (-not (Test-Path (Join-Path $srcRoot 'Ailand.exe'))) {{\n"
                 f"  $sub = Get-ChildItem $stage -Directory | Where-Object {{ Test-Path (Join-Path $_.FullName 'Ailand.exe') }} | Select-Object -First 1\n"
                 f"  if ($sub) {{ $srcRoot = $sub.FullName }}\n"
                 f"}}\n"
                 f"if (Test-Path (Join-Path $srcRoot 'Ailand.exe')) {{\n"
-                f"  Copy-Item (Join-Path $srcRoot '*') '{str(app_dir)}' -Recurse -Force\n"
+                f"  for ($attempt = 0; $attempt -lt 6; $attempt++) {{\n"
+                f"    try {{\n"
+                f"      Copy-Item (Join-Path $srcRoot '*') '{_ps_q(app_dir)}' -Recurse -Force\n"
+                f"      break\n"
+                f"    }} catch {{\n"
+                f"      if ($attempt -eq 5) {{ throw }}\n"
+                f"      Start-Sleep -Milliseconds 400\n"
+                f"    }}\n"
+                f"  }}\n"
                 f"}}\n"
-                f"Start-Process -FilePath '{str(current_exe)}'\n"
+                f"Start-Process -FilePath '{_ps_q(current_exe)}'\n"
                 f"Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue\n"
-                f"Remove-Item '{str(src)}' -Force -ErrorAction SilentlyContinue\n"
+                f"Remove-Item '{_ps_q(src)}' -Force -ErrorAction SilentlyContinue\n"
                 f"Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
             )
             ps_path.write_text(ps_script, encoding="utf-8")

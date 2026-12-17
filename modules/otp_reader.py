@@ -55,7 +55,17 @@ _ALLOWED_AUMID_OR_APP = (
     "telegram",
     "proton",
     "spark",
-    "imap_email",
+    "wino",
+    "mailspring",
+    "emclient",
+    "em client",
+    "betterbird",
+    "opera",
+    "vivaldi",
+    "arc",
+    "zen",
+    "mensajes",
+    "messages",
 )
 
 IMAP_PRESETS: dict[str, tuple[str, str]] = {
@@ -394,8 +404,8 @@ class OtpReader(QObject):
         self._ttl_timer.setInterval(OTP_TTL_MS)
         self._ttl_timer.timeout.connect(self.expire_and_wipe)
 
-        self.imap_watcher = ImapOtpWatcher(self)
-        self.imap_watcher.otp_email_arrived.connect(self._on_imap_email_arrived)
+        # Modo solo lectura de notificaciones de Windows (sin cliente IMAP en segundo plano)
+        self.imap_watcher = None
 
     @property
     def has_active_otp(self) -> bool:
@@ -408,7 +418,8 @@ class OtpReader(QObject):
     def set_suspended(self, suspended: bool) -> None:
         sus = bool(suspended)
         self._suspended = sus
-        self.imap_watcher.set_suspended(sus)
+        if self.imap_watcher is not None:
+            self.imap_watcher.set_suspended(sus)
         if sus:
             self.expire_and_wipe()
 
@@ -495,10 +506,12 @@ class OtpReader(QObject):
         password: str,
         port: int = 993,
     ) -> None:
-        self.imap_watcher.configure(enabled, host, email_addr, password, port=port)
+        if self.imap_watcher is not None:
+            self.imap_watcher.configure(enabled, host, email_addr, password, port=port)
 
     def shutdown(self) -> None:
-        self.imap_watcher.stop()
+        if self.imap_watcher is not None:
+            self.imap_watcher.stop()
         self.expire_and_wipe()
 
 

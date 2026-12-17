@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import subprocess
-import threading
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
-    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -31,7 +29,6 @@ from app.services.gemini_service import GeminiService
 from app.services.system_monitor import is_startup_enabled, set_startup_enabled
 from app.services.telemetry_service import ProcessTelemetry
 from app.themes import FONT_SCALE_LABELS, FONT_SCALES, THEMES, ThemeSpec
-from modules.otp_reader import IMAP_PRESETS, test_imap_connection
 
 
 class MacToggleSwitch(QAbstractButton):
@@ -222,8 +219,6 @@ class MacSettingsGroup(QFrame):
 class SettingsTab(QWidget):
     """Panel de configuración sobrio tipo macOS System Settings (con sidebar y módulos)."""
 
-    _imap_test_done = Signal(bool, str)
-
     _SECTIONS = (
         ("general", "General", "gear"),
         ("appearance", "Apariencia", "palette"),
@@ -271,6 +266,12 @@ class SettingsTab(QWidget):
         on_install_update: Optional[Callable[[], None]] = None,
         otp_imap_config: Optional[dict] = None,
         on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
+        gamepad_haptics: bool = True,
+        on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
+        auto_close_launchers: bool = True,
+        on_auto_close_launchers: Optional[Callable[[bool], None]] = None,
+        robot_name: str = "Ailo",
+        on_robot_name: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -295,9 +296,11 @@ class SettingsTab(QWidget):
         self._on_module_toggled = on_module_toggled
         self._on_check_updates = on_check_updates
         self._on_install_update = on_install_update
-        self._otp_imap_config: dict = dict(otp_imap_config or {})
-        self._on_otp_imap_changed = on_otp_imap_changed
-        self._imap_test_done.connect(self._on_imap_test_finished)
+        self._on_gamepad_haptics = on_gamepad_haptics
+        self._on_auto_close_launchers = on_auto_close_launchers
+        self._robot_name = (robot_name or "").strip() or "Ailo"
+        self._on_robot_name = on_robot_name
+        _ = (otp_imap_config, on_otp_imap_changed)
         self._theme: Optional[ThemeSpec] = None
         self._current_section = "general"
         self._switches: list[MacToggleSwitch] = []
@@ -397,6 +400,8 @@ class SettingsTab(QWidget):
             auto_close_on_leave=auto_close_on_leave,
             fullscreen_behavior=fullscreen_behavior,
             game_mode_action=game_mode_action,
+            gamepad_haptics=gamepad_haptics,
+            auto_close_launchers=auto_close_launchers,
             on_notch_mode=on_notch_mode,
             on_hover_mode=on_hover_mode,
             on_leave_close_mode=on_leave_close_mode,
@@ -470,6 +475,8 @@ class SettingsTab(QWidget):
         auto_close_on_leave: bool,
         fullscreen_behavior: str,
         game_mode_action: str,
+        gamepad_haptics: bool,
+        auto_close_launchers: bool,
         on_notch_mode: Callable[[bool], None],
         on_hover_mode: Callable[[bool], None],
         on_leave_close_mode: Callable[[bool], None],
@@ -515,6 +522,26 @@ class SettingsTab(QWidget):
             on_game_mode_action,
         )
         g2.add_row("Al detectar juego pesado", self._game_seg, "Libera CPU y DWM automáticamente al jugar")
+
+        self._haptics_sw = self._make_switch(
+            gamepad_haptics,
+            lambda v: self._on_gamepad_haptics(v) if self._on_gamepad_haptics else None,
+        )
+        g2.add_row(
+            "Respuesta háptica en controles",
+            self._haptics_sw,
+            "Vibración suave en DualSense/Xbox al abrir, navegar y confirmar",
+        )
+
+        self._launchers_sw = self._make_switch(
+            auto_close_launchers,
+            lambda v: self._on_auto_close_launchers(v) if self._on_auto_close_launchers else None,
+        )
+        g2.add_row(
+            "Cerrar launchers al abrir juegos",
+            self._launchers_sw,
+            "Cierra ventanas de Steam y finaliza Epic Games / Playnite tras iniciar un juego",
+        )
         vl.addWidget(g2)
 
         vl.addWidget(self._section_label("Historial del Portapapeles"))
@@ -636,6 +663,22 @@ class SettingsTab(QWidget):
         op_lay.addWidget(self.glass_slider)
         op_lay.addWidget(self.glass_val_lbl)
         g_fx.add_row("Opacidad del cristal", op_box)
+
+        robot_box = QWidget()
+        rbl = QHBoxLayout(robot_box)
+        rbl.setContentsMargins(0, 0, 0, 0)
+        rbl.setSpacing(6)
+        self.robot_name_in = QLineEdit()
+        self.robot_name_in.setPlaceholderText("Ej. Ailo, Nova, Bit...")
+        self.robot_name_in.setText(self._robot_name)
+        self.robot_name_in.setFixedWidth(140)
+        self.robot_name_in.returnPressed.connect(self._save_robot_name)
+        btn_save_robot = QPushButton("Guardar")
+        btn_save_robot.setObjectName("AccentBtn")
+        btn_save_robot.clicked.connect(self._save_robot_name)
+        rbl.addWidget(self.robot_name_in)
+        rbl.addWidget(btn_save_robot)
+        g_fx.add_row("Nombre del robot", robot_box, "Compañero animado en Inicio")
         vl.addWidget(g_fx)
 
         vl.addStretch()
@@ -775,82 +818,15 @@ class SettingsTab(QWidget):
 
         vl.addWidget(gi)
 
-        vl.addWidget(self._section_label("Códigos OTP por Correo (1 clic — UVEG / Gmail / Outlook)"))
+        vl.addWidget(self._section_label("Autocompletado de Códigos OTP (2FA)"))
         go = MacSettingsGroup()
-
-        cfg = self._otp_imap_config
-        otp_en = bool(cfg.get("enabled", False))
-        self._otp_imap_sw = self._make_switch(otp_en, self._save_otp_imap)
+        self.otp_win_badge = QLabel("Activo")
+        self.otp_win_badge.setObjectName("Badge")
         go.add_row(
-            "Leer códigos 2FA directo de tu correo (IMAP)",
-            self._otp_imap_sw,
-            "Solo consulta INBOX cuando tienes un navegador o ventana de inicio de sesión al frente. Si usas Gmail/UVEG con 2FA, genera una 'Contraseña de aplicación' en tu cuenta de Google.",
+            "Lectura desde notificaciones de Windows",
+            self.otp_win_badge,
+            "Detecta códigos de SMS (Enlace Móvil), apps de correo y navegador en tiempo real sin guardarlos en el historial del portapapeles (Win+V).",
         )
-
-        prov_wrap = QWidget()
-        pwl = QHBoxLayout(prov_wrap)
-        pwl.setContentsMargins(14, 8, 14, 8)
-        pwl.setSpacing(8)
-        p_lbl = QLabel("Proveedor:")
-        p_lbl.setObjectName("MacRowTitle")
-        self.otp_provider_cb = QComboBox()
-        for pk, (plabel, _phost) in IMAP_PRESETS.items():
-            self.otp_provider_cb.addItem(plabel, pk)
-        saved_prov = str(cfg.get("provider", "gmail"))
-        p_idx = self.otp_provider_cb.findData(saved_prov)
-        if p_idx >= 0:
-            self.otp_provider_cb.setCurrentIndex(p_idx)
-        self.otp_host_in = QLineEdit()
-        self.otp_host_in.setPlaceholderText("imap.gmail.com")
-        saved_host = str(cfg.get("host", IMAP_PRESETS.get(saved_prov, ("", "imap.gmail.com"))[1]))
-        self.otp_host_in.setText(saved_host)
-        self.otp_provider_cb.currentIndexChanged.connect(self._on_otp_provider_changed)
-        pwl.addWidget(p_lbl)
-        pwl.addWidget(self.otp_provider_cb, 1)
-        pwl.addWidget(self.otp_host_in, 1)
-        go.add_custom_row(prov_wrap)
-
-        creds_wrap = QWidget()
-        cwl = QHBoxLayout(creds_wrap)
-        cwl.setContentsMargins(14, 8, 14, 8)
-        cwl.setSpacing(8)
-        self.otp_email_in = QLineEdit()
-        self.otp_email_in.setPlaceholderText("Correo (ej. matricula@uveg.edu.mx o gmail)")
-        self.otp_email_in.setText(str(cfg.get("email", "")))
-        self.otp_pw_in = QLineEdit()
-        self.otp_pw_in.setEchoMode(QLineEdit.EchoMode.Password)
-        self.otp_pw_in.setPlaceholderText("Contraseña de aplicación (cifrada con DPAPI)")
-        self.otp_pw_in.setText(str(cfg.get("password", "")))
-        self.btn_eye_otp = QPushButton()
-        self.btn_eye_otp.setObjectName("GhostBtn")
-        self.btn_eye_otp.setFixedSize(28, 28)
-        self.btn_eye_otp.setToolTip("Mostrar / ocultar contraseña")
-        self.btn_eye_otp.clicked.connect(lambda: self._toggle_echo(self.otp_pw_in))
-        cwl.addWidget(self.otp_email_in, 1)
-        cwl.addWidget(self.otp_pw_in, 1)
-        cwl.addWidget(self.btn_eye_otp)
-        go.add_custom_row(creds_wrap)
-
-        act_wrap = QWidget()
-        awl = QHBoxLayout(act_wrap)
-        awl.setContentsMargins(14, 8, 14, 10)
-        awl.setSpacing(8)
-        self.otp_imap_status_lbl = QLabel(
-            "Listo en espera de correo" if otp_en else "Notificaciones Windows activas • IMAP opcional desactivado"
-        )
-        self.otp_imap_status_lbl.setObjectName("MacRowSub")
-        self.otp_imap_status_lbl.setWordWrap(True)
-        self.btn_otp_test = QPushButton("Probar conexión")
-        self.btn_otp_test.setObjectName("ChipBtn")
-        self.btn_otp_test.clicked.connect(self._test_otp_imap)
-        btn_otp_save = QPushButton("Guardar correo")
-        btn_otp_save.setObjectName("AccentBtn")
-        btn_otp_save.clicked.connect(lambda: self._save_otp_imap(None))
-        awl.addWidget(self.otp_imap_status_lbl, 1)
-        awl.addWidget(self.btn_otp_test)
-        awl.addWidget(btn_otp_save)
-        go.add_custom_row(act_wrap)
-
         vl.addWidget(go)
         vl.addStretch()
         self._update_integrations_summary()
@@ -872,6 +848,7 @@ class SettingsTab(QWidget):
             ("Overlay de rendimiento (anti-Adrenalin)", "Ctrl + Alt + O"),
             ("Capturar región de pantalla", "Alt + Shift + S"),
             ("Perfil Pantalla 1..5 (LG / Sam / TV / Dual / 3Mon)", "Ctrl + Alt + Shift + 1..5"),
+            ("Alternar HDR en monitores activos", "Ctrl + Alt + Shift + H"),
             ("Cambiar pestaña / Mover barra", "Rueda / Alt + Arrastrar"),
         ):
             cap = QLabel(key_txt)
@@ -1010,51 +987,12 @@ class SettingsTab(QWidget):
         self._update_integrations_summary()
         self._on_toast("Gemini API", "Clave guardada localmente.")
 
-    def _on_otp_provider_changed(self, _idx: int) -> None:
-        key = str(self.otp_provider_cb.currentData() or "gmail")
-        _lbl, default_host = IMAP_PRESETS.get(key, ("", ""))
-        if default_host:
-            self.otp_host_in.setText(default_host)
-
-    def _collect_otp_imap_payload(self, override_enabled: Optional[bool] = None) -> dict:
-        return {
-            "enabled": self._otp_imap_sw.isChecked() if override_enabled is None else bool(override_enabled),
-            "provider": str(self.otp_provider_cb.currentData() or "gmail"),
-            "host": self.otp_host_in.text().strip(),
-            "email": self.otp_email_in.text().strip(),
-            "password": self.otp_pw_in.text(),
-            "port": 993,
-        }
-
-    def _save_otp_imap(self, checked: Optional[bool] = None) -> None:
-        payload = self._collect_otp_imap_payload(override_enabled=checked)
-        self._otp_imap_config = dict(payload)
-        if self._on_otp_imap_changed is not None:
-            self._on_otp_imap_changed(payload)
-        st_txt = (
-            f"Activo para {payload['email'] or payload['host']}"
-            if payload["enabled"] and payload["host"] and payload["email"]
-            else "Desactivado (solo notificaciones de Windows)"
-        )
-        self.otp_imap_status_lbl.setText(st_txt)
-        if checked is None:
-            self._on_toast("Correo OTP (IMAP)", "Configuración cifrada con Windows DPAPI.")
-
-    def _test_otp_imap(self) -> None:
-        payload = self._collect_otp_imap_payload()
-        self.btn_otp_test.setEnabled(False)
-        self.otp_imap_status_lbl.setText("Probando conexión IMAP SSL...")
-        threading.Thread(
-            target=lambda: self._imap_test_done.emit(
-                *test_imap_connection(payload["host"], payload["email"], payload["password"], payload["port"])
-            ),
-            daemon=True,
-        ).start()
-
-    def _on_imap_test_finished(self, ok: bool, msg: str) -> None:
-        self.btn_otp_test.setEnabled(True)
-        self.otp_imap_status_lbl.setText(msg)
-        self._on_toast("Prueba IMAP", msg)
+    def _save_robot_name(self) -> None:
+        clean = self.robot_name_in.text().strip()[:24] or "Ailo"
+        self.robot_name_in.setText(clean)
+        self._robot_name = clean
+        if self._on_robot_name is not None:
+            self._on_robot_name(clean)
 
     def _update_integrations_summary(self) -> None:
         has_key = bool(self.gemini.get_api_key())
@@ -1151,8 +1089,6 @@ class SettingsTab(QWidget):
         else:
             self.brand_ico.setPixmap(get_icon("gemini", 15, theme.accent).pixmap(15, 15))
         self.btn_eye_key.setIcon(get_icon("eye", 14, theme.text_secondary))
-        if hasattr(self, "btn_eye_otp") and self.btn_eye_otp is not None:
-            self.btn_eye_otp.setIcon(get_icon("eye", 14, theme.text_secondary))
         self._refresh_sidebar_icons()
 
         for sw in self._switches:
