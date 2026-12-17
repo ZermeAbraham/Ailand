@@ -86,8 +86,8 @@ def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, bool, dict[int
     except Exception:
         pass
     try:
-        # Ctrl + Alt + B (0x42 = 'B')
-        ok_orb = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE, 0x4003, 0x42))
+        # Ctrl + Alt + S (0x53 = 'S')
+        ok_orb = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE, 0x4003, 0x53))
     except Exception:
         pass
     try:
@@ -274,7 +274,7 @@ def main() -> int:
     act_open.triggered.connect(lambda: island.expand("home"))
     act_ui_mode = menu.addAction("Alternar Completa / Minimalista (Ctrl+Alt+V)")
     act_ui_mode.triggered.connect(island.toggle_ui_mode)
-    act_orb = menu.addAction("Modo Bolita (Ctrl+Alt+B)")
+    act_orb = menu.addAction("Modo Bolita (Ctrl+Alt+S)")
     act_orb.triggered.connect(island.toggle_orb_mode)
     act_game_bar = menu.addAction("Modo Gamer / Game Bar")
     act_game_bar.triggered.connect(island.toggle_game_bar)

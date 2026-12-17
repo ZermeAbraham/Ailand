@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Ailand"
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.5.1"
 GITHUB_REPO = "ZermeAbraham/Ailand"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 USER_AGENT = f"Ailand-DynamicIsland/{APP_VERSION} (https://github.com/{GITHUB_REPO})"
@@ -110,7 +110,7 @@ MAX_CLIPBOARD_IMAGE_DIM = 1920
 HOTKEY_ID_SCREENSHOT = 1001    # Alt + Shift + S
 HOTKEY_ID_GEMINI_QUICK = 1003  # Ctrl + Alt + Espacio
 HOTKEY_ID_UI_MODE = 1004       # Ctrl + Alt + V (Completa <-> Minimalista)
-HOTKEY_ID_ORB_MODE = 1005      # Ctrl + Alt + B (Modo Bolita / Orb)
+HOTKEY_ID_ORB_MODE = 1005      # Ctrl + Alt + S (Modo Bolita / Orb)
 HOTKEY_ID_DISP_1 = 1011        # Ctrl + Alt + Shift + 1 (Solo LG)
 HOTKEY_ID_DISP_2 = 1012        # Ctrl + Alt + Shift + 2 (Solo Samsung)
 HOTKEY_ID_DISP_3 = 1013        # Ctrl + Alt + Shift + 3 (Modo Sillón TV)

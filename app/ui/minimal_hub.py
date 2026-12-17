@@ -423,7 +423,7 @@ class MinimalHubWidget(QWidget):
         self.btn_orb = QPushButton()
         self.btn_orb.setObjectName("GhostBtn")
         self.btn_orb.setFixedSize(24, 24)
-        self.btn_orb.setToolTip("Modo Bolita (Ctrl+Alt+B)")
+        self.btn_orb.setToolTip("Modo Bolita (Ctrl+Alt+S)")
         self.btn_orb.clicked.connect(on_enter_orb)
 
         self.btn_cfg = QPushButton()

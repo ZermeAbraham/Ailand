@@ -844,7 +844,7 @@ class SettingsTab(QWidget):
         for action_txt, key_txt in (
             ("Consulta rápida Gemini / Conversor", "Ctrl + Alt + Espacio"),
             ("Alternar interfaz Completa / Minimalista", "Ctrl + Alt + V"),
-            ("Modo Bolita (vinilo compacto)", "Ctrl + Alt + B"),
+            ("Modo Bolita (vinilo compacto)", "Ctrl + Alt + S"),
             ("Overlay de rendimiento (anti-Adrenalin)", "Ctrl + Alt + O"),
             ("Capturar región de pantalla", "Alt + Shift + S"),
             ("Perfil Pantalla 1..5 (LG / Sam / TV / Dual / 3Mon)", "Ctrl + Alt + Shift + 1..5"),

@@ -1813,31 +1813,66 @@ def test_v35_final_touches(tmp_dir: Path) -> None:
     for item in hdr_list:
         assert "target_id" in item and "hdr_supported" in item and "hdr_enabled" in item
 
-    # 3) AudioMeterService FFT 8 bandas + beat + renderizado de ondas reactivas
+    # 3) AudioMeterService FFT 8 bandas + trio_bands (graves/medios/agudos) + fondo difuminado reactivo + ondas sutiles
+    from app.glass import LiquidGlassRenderer
+
     meter = AudioMeterService()
     peak, bands, beat = meter.sample_spectrum()
+    trio = meter.trio_bands
     assert isinstance(peak, float) and 0.0 <= peak <= 1.0
     assert isinstance(bands, list) and len(bands) == 8
     assert all(0.0 <= b <= 1.0 for b in bands)
     assert isinstance(beat, float) and 0.0 <= beat <= 1.0
+    assert isinstance(trio, tuple) and len(trio) == 3 and all(isinstance(v, float) and 0.0 <= v <= 1.0 for v in trio)
     meter.release()
 
-    wave_img = QImage(320, 44, QImage.Format.Format_ARGB32_Premultiplied)
+    aura3 = extract_album_palette_and_wash(_generate_demo_artwork())
+    assert aura3.tertiary is not None and aura3.tertiary.isValid()
+
+    aura_img = QImage(340, 46, QImage.Format.Format_ARGB32_Premultiplied)
+    aura_img.fill(Qt.GlobalColor.transparent)
+    gl_react = LiquidGlassRenderer()
+    gl_react.set_album_aura(aura3.primary, aura3.secondary, aura3.wash_pixmap, tertiary=aura3.tertiary)
+    ap = QPainter(aura_img)
+    gl_react.paint_island_shell(
+        painter=ap,
+        rect=QRectF(6.0, 3.0, 328.0, 40.0),
+        radius=20.0,
+        theme=get_theme("album_aura"),
+        is_compact=True,
+        oled_mix=1.0,
+        audio_bass=0.80,
+        audio_mid=0.50,
+        audio_high=0.40,
+        audio_phase=1.2,
+        audio_reactive=True,
+    )
+    ap.end()
+    center_aura_px = aura_img.pixelColor(170, 23)
+    assert (center_aura_px.red() + center_aura_px.green() + center_aura_px.blue()) > 12
+    assert ((center_aura_px.red() + center_aura_px.green() + center_aura_px.blue()) / 3.0) < 110.0
+
+    wave_img = QImage(320, 40, QImage.Format.Format_ARGB32_Premultiplied)
     wave_img.fill(Qt.GlobalColor.transparent)
     wp = QPainter(wave_img)
     _paint_bottom_waves(
         wp,
-        QRectF(0.0, 0.0, 320.0, 44.0),
+        QRectF(0.0, 0.0, 320.0, 40.0),
         20.0,
         QColor("#C084FC"),
         QColor("#06B6D4"),
         phase=1.2,
-        level=1.0,
+        level=0.28,
         audio_peak=0.75,
         audio_bands=[0.9, 0.8, 0.6, 0.5, 0.7, 0.4, 0.3, 0.2],
         beat_energy=0.65,
     )
     wp.end()
+    assert wave_img.pixelColor(160, 10).alpha() == 0, "Las ondas sutiles deben permanecer bajas y sin tapar el texto"
+
+    main_src = (ROOT_DIR / "main.py").read_text(encoding="utf-8")
+    assert "RegisterHotKey(int(hwnd), HOTKEY_ID_ORB_MODE, 0x4003, 0x53)" in main_src
+    assert "Ctrl+Alt+B" not in main_src
 
     # 4) Launchers excluidos como juegos + nombre del robot + Integraciones solo notificaciones Windows
     for launcher_exe in ("steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe"):

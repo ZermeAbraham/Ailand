@@ -152,7 +152,7 @@ class OnboardingDialog(QDialog):
             ),
             (
                 "music",
-                "Modo Bolita tipo vinilo (Ctrl+Alt+B)",
+                "Modo Bolita tipo vinilo (Ctrl+Alt+S)",
                 "Contrae la isla a un disco compacto giratorio con la carátula y aura dinámica de tu música.",
             ),
             (

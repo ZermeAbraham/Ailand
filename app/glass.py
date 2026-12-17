@@ -21,6 +21,24 @@ from PySide6.QtGui import (
 
 from app.themes import ThemeSpec
 
+# ── Parámetros afinables del fondo difuminado reactivo a la música ──────────
+AURA_BASS_WEIGHT = 1.00          # Peso de graves (~20–200 Hz) en latido y expansión
+AURA_MID_WEIGHT = 0.92           # Peso de medios (~200–2000 Hz) en presencia y deriva
+AURA_HIGH_WEIGHT = 0.72          # Peso de agudos (~2000–8000 Hz) en matiz sutil
+AURA_ATTACK_BASS = 0.56          # Ataque ágil para captar pulso de bombo/bajo
+AURA_DECAY_BASS = 0.14           # Decaimiento exponencial suave de graves
+AURA_ATTACK_MID = 0.40           # Ataque orgánico para voces/guitarras/sintetizadores
+AURA_DECAY_MID = 0.11            # Decaimiento lento de medios
+AURA_ATTACK_HIGH = 0.34          # Ataque delicado de agudos (evita efecto estrobo)
+AURA_DECAY_HIGH = 0.13           # Decaimiento suave de agudos
+AURA_MIN_OPACITY = 0.28          # Presencia ambiental serena en pausa/silencio
+AURA_MAX_OPACITY = 0.68          # Tope de opacidad para proteger contraste del texto blanco
+AURA_RADIUS_BASE = 0.54          # Radio base del foco principal (fracción del ancho)
+AURA_RADIUS_EXPANSION = 0.24     # Expansión máxima del radio al pulso de graves
+AURA_DRIFT_SPEED = 0.36          # Velocidad base de deriva horizontal orgánica
+AURA_DRIFT_SPAN = 0.15           # Desplazamiento horizontal máximo de focos secundarios
+AURA_BORDER_BASS_BOOST = 0.34    # Modulación sutil del brillo del borde fino con graves/agudos
+
 
 @dataclass
 class AlbumAuraState:
@@ -28,10 +46,20 @@ class AlbumAuraState:
     secondary: QColor
     accent_hex: str
     wash_pixmap: Optional[QPixmap] = None
+    tertiary: Optional[QColor] = None
+
+
+def _derive_harmonic_tone(base: QColor, hue_shift: float, sat_scale: float, val_scale: float) -> QColor:
+    h, s, v = colorsys.rgb_to_hsv(base.red() / 255.0, base.green() / 255.0, base.blue() / 255.0)
+    nh = (h + hue_shift) % 1.0
+    ns = max(0.38, min(0.92, s * sat_scale))
+    nv = max(0.45, min(0.94, v * val_scale))
+    nr, ng, nb = colorsys.hsv_to_rgb(nh, ns, nv)
+    return QColor(int(nr * 255), int(ng * 255), int(nb * 255))
 
 
 def _extract_dominant_rgb(image: QImage) -> list[tuple[int, int, int]]:
-    """Extrae colores dominantes mediante cuantización rápida en cubetas de 4 bits sobre QImage."""
+    """Extrae hasta 3 colores armónicos evitando tonos grisáceos mediante cuantización rápida en QImage."""
     if image.isNull():
         return []
     small = image.scaled(
@@ -70,15 +98,31 @@ def _extract_dominant_rgb(image: QImage) -> list[tuple[int, int, int]]:
     if not buckets:
         return []
 
-    ordered = sorted(buckets.values(), key=lambda v: v[0], reverse=True)
+    def _bucket_score(acc: list[int]) -> float:
+        cnt = max(1, acc[0])
+        ar = acc[1] / cnt
+        ag = acc[2] / cnt
+        ab = acc[3] / cnt
+        mx = max(ar, ag, ab)
+        mn = min(ar, ag, ab)
+        sat = ((mx - mn) / mx) if mx > 1.0 else 0.0
+        return cnt * (0.45 + 1.35 * sat)
+
+    ordered = sorted(buckets.values(), key=_bucket_score, reverse=True)
     c1 = (ordered[0][1] // ordered[0][0], ordered[0][2] // ordered[0][0], ordered[0][3] // ordered[0][0])
     result = [c1]
 
-    for acc in ordered[1:]:
-        cand = (acc[1] // acc[0], acc[2] // acc[0], acc[3] // acc[0])
-        dist_sq = (cand[0] - c1[0]) ** 2 + (cand[1] - c1[1]) ** 2 + (cand[2] - c1[2]) ** 2
-        if dist_sq > 2400:
-            result.append(cand)
+    for thresh in (2400, 1200):
+        for acc in ordered[1:]:
+            if len(result) >= 3:
+                break
+            cand = (acc[1] // acc[0], acc[2] // acc[0], acc[3] // acc[0])
+            if all(
+                (cand[0] - prev[0]) ** 2 + (cand[1] - prev[1]) ** 2 + (cand[2] - prev[2]) ** 2 > thresh
+                for prev in result
+            ):
+                result.append(cand)
+        if len(result) >= 3:
             break
 
     if len(result) < 2 and len(ordered) > 1:
@@ -147,22 +191,30 @@ def _boost_color(r: int, g: int, b: int, min_sat: float = 0.45, min_val: float =
 
 
 def extract_album_palette_and_wash(image: Optional[QImage]) -> AlbumAuraState:
-    """Extrae 2 colores dominantes, acento legible y textura difuminada de la carátula del álbum."""
+    """Extrae 3 tonos armónicos, acento legible y textura difuminada de la carátula del álbum."""
     if image is None or image.isNull():
         return AlbumAuraState(
             primary=QColor(110, 74, 210),
             secondary=QColor(46, 155, 224),
             accent_hex="#C084FC",
             wash_pixmap=None,
+            tertiary=QColor(186, 86, 138),
         )
 
     extracted = _extract_dominant_rgb(image)
     if not extracted:
         extracted = [(124, 92, 255), (56, 189, 248)]
 
-    c1 = _boost_color(*extracted[0], min_sat=0.45, min_val=0.62)
-    c2_raw = extracted[1] if len(extracted) > 1 else extracted[0]
-    c2 = _boost_color(*c2_raw, min_sat=0.38, min_val=0.52)
+    c1 = _boost_color(*extracted[0], min_sat=0.45, min_val=0.58)
+    if len(extracted) > 1:
+        c2 = _boost_color(*extracted[1], min_sat=0.40, min_val=0.52)
+    else:
+        c2 = _derive_harmonic_tone(c1, +0.11, 0.92, 0.88)
+
+    if len(extracted) > 2:
+        c3 = _boost_color(*extracted[2], min_sat=0.42, min_val=0.50)
+    else:
+        c3 = _derive_harmonic_tone(c1, -0.10, 0.88, 0.82)
 
     # Acento legible sobre fondo oscuro
     ah, asat, aval = colorsys.rgb_to_hsv(c1.red() / 255.0, c1.green() / 255.0, c1.blue() / 255.0)
@@ -177,6 +229,7 @@ def extract_album_palette_and_wash(image: Optional[QImage]) -> AlbumAuraState:
         secondary=c2,
         accent_hex=accent_col.name(),
         wash_pixmap=wash_px,
+        tertiary=c3,
     )
 
 
@@ -203,6 +256,7 @@ class LiquidGlassRenderer:
     def __init__(self) -> None:
         self._aura_primary = QColor(110, 74, 210)
         self._aura_secondary = QColor(46, 155, 224)
+        self._aura_tertiary = QColor(186, 86, 138)
         self._aura_wash: Optional[QPixmap] = None
         self._hover_glow: float = 0.0
         self._shell_cache: dict[tuple, QPixmap] = {}
@@ -214,9 +268,11 @@ class LiquidGlassRenderer:
         primary: QColor,
         secondary: QColor,
         wash_pixmap: Optional[QPixmap],
+        tertiary: Optional[QColor] = None,
     ) -> None:
         new_p = QColor(primary)
         new_s = QColor(secondary)
+        new_t = QColor(tertiary) if tertiary is not None else _derive_harmonic_tone(new_p, -0.10, 0.88, 0.82)
         same_wash = (
             (self._aura_wash is None and wash_pixmap is None)
             or (
@@ -225,10 +281,16 @@ class LiquidGlassRenderer:
                 and self._aura_wash.cacheKey() == wash_pixmap.cacheKey()
             )
         )
-        if new_p == self._aura_primary and new_s == self._aura_secondary and same_wash:
+        if (
+            new_p == self._aura_primary
+            and new_s == self._aura_secondary
+            and new_t == self._aura_tertiary
+            and same_wash
+        ):
             return
         self._aura_primary = new_p
         self._aura_secondary = new_s
+        self._aura_tertiary = new_t
         self._aura_wash = wash_pixmap
         self._shell_cache.clear()
         self._shell_last_key = None
@@ -238,6 +300,9 @@ class LiquidGlassRenderer:
 
     def aura_colors(self) -> tuple[QColor, QColor]:
         return QColor(self._aura_primary), QColor(self._aura_secondary)
+
+    def aura_palette(self) -> tuple[QColor, QColor, QColor]:
+        return QColor(self._aura_primary), QColor(self._aura_secondary), QColor(self._aura_tertiary)
 
     def clear(self) -> None:
         self._aura_wash = None
@@ -259,6 +324,83 @@ class LiquidGlassRenderer:
         prism.setColorAt(1.0, QColor(0, 0, 0, 0))
         painter.fillRect(rect, prism)
 
+    @staticmethod
+    def _fill_soft_spot(
+        painter: QPainter,
+        rect: QRectF,
+        center: QPointF,
+        radius: float,
+        color: QColor,
+        peak_alpha: int,
+    ) -> None:
+        if peak_alpha <= 1 or radius <= 1.0:
+            return
+        grad = QRadialGradient(center, radius)
+        r, g, b = color.red(), color.green(), color.blue()
+        grad.setColorAt(0.0, QColor(r, g, b, peak_alpha))
+        grad.setColorAt(0.36, QColor(r, g, b, int(peak_alpha * 0.62)))
+        grad.setColorAt(0.70, QColor(r, g, b, int(peak_alpha * 0.20)))
+        grad.setColorAt(1.0, QColor(r, g, b, 0))
+        painter.fillRect(rect, grad)
+
+    def _paint_reactive_aura_spots(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        bass: float,
+        mid: float,
+        high: float,
+        phase: float,
+        strength: float,
+        is_oled_music: bool,
+    ) -> None:
+        """Pinta focos radiales ultrasuaves sincronizados a graves, medios y agudos (sin desenfoque por software)."""
+        w = max(20.0, rect.width())
+        h = max(12.0, rect.height())
+        b = max(0.0, min(1.0, bass * AURA_BASS_WEIGHT))
+        m = max(0.0, min(1.0, mid * AURA_MID_WEIGHT))
+        hi = max(0.0, min(1.0, high * AURA_HIGH_WEIGHT))
+
+        drive = min(1.0, b * 0.62 + m * 0.32 + hi * 0.14)
+        glow_scale = (AURA_MIN_OPACITY + (AURA_MAX_OPACITY - AURA_MIN_OPACITY) * drive) * max(0.0, min(1.0, strength))
+        tone_gain = 1.0 if is_oled_music else 0.92
+
+        c_main = self._aura_primary
+        c_left = self._aura_secondary
+        c_mid = self._aura_tertiary
+
+        # 1) Foco principal derecho (respira y expande con graves ~20-200 Hz)
+        main_cx = rect.left() + w * (0.79 - 0.05 * math.sin(phase * 0.65) - m * 0.04)
+        main_cy = rect.top() + h * (0.56 + 0.08 * math.cos(phase * 0.45))
+        main_r = w * (AURA_RADIUS_BASE + b * AURA_RADIUS_EXPANSION)
+        main_alpha = min(126, int((92 + 56 * b) * glow_scale * tone_gain))
+        self._fill_soft_spot(painter, rect, QPointF(main_cx, main_cy), main_r, c_main, main_alpha)
+
+        # 2) Foco izquierdo frío/ambiente junto a la carátula
+        left_drift = math.sin(phase * 0.55) * (AURA_DRIFT_SPAN * 0.35 * (0.35 + m))
+        left_cx = rect.left() + w * (0.17 + left_drift)
+        left_cy = rect.top() + h * 0.58
+        left_r = w * (0.46 + m * 0.12 + hi * 0.06)
+        left_alpha = min(112, int((78 + 44 * m + 22 * hi) * glow_scale * tone_gain))
+        self._fill_soft_spot(painter, rect, QPointF(left_cx, left_cy), left_r, c_left, left_alpha)
+
+        # 3) Foco secundario central con deriva horizontal lenta ligada a medios (~200-2000 Hz)
+        drift_x = 0.50 + math.sin(phase * 0.90) * (AURA_DRIFT_SPAN * (0.35 + 0.65 * m))
+        mid_cx = rect.left() + w * drift_x
+        mid_cy = rect.top() + h * (0.66 - 0.10 * math.cos(phase * 0.70))
+        mid_r = w * (0.38 + m * 0.16)
+        mid_alpha = min(84, int((34 + 62 * m) * glow_scale * tone_gain))
+        self._fill_soft_spot(painter, rect, QPointF(mid_cx, mid_cy), mid_r, c_mid, mid_alpha)
+
+        # 4) Matiz sutil de agudos (~2000-8000 Hz) cerca de carátula y contorno superior (sin estrobo)
+        if hi > 0.03:
+            hi_col = lerp_color(c_left.lighter(132), c_main.lighter(136), 0.35)
+            hi_cx = rect.left() + w * (0.13 + 0.06 * math.sin(phase * 1.1))
+            hi_cy = rect.top() + h * 0.24
+            hi_r = w * 0.30
+            hi_alpha = min(58, int(52 * hi * glow_scale * tone_gain))
+            self._fill_soft_spot(painter, rect, QPointF(hi_cx, hi_cy), hi_r, hi_col, hi_alpha)
+
     def paint_island_shell(
         self,
         painter: QPainter,
@@ -273,6 +415,11 @@ class LiquidGlassRenderer:
         clip_pulse: float = 0.0,
         gaming_oled: bool = False,
         click_pulse: float = 0.0,
+        audio_bass: float = 0.0,
+        audio_mid: float = 0.0,
+        audio_high: float = 0.0,
+        audio_phase: float = 0.0,
+        audio_reactive: bool = False,
     ) -> None:
         """Dibuja el cuerpo redondeado de la isla con caché en estado estable y efectos activos."""
         painter.save()
@@ -286,6 +433,7 @@ class LiquidGlassRenderer:
             and drop_burst <= 0.005
             and clip_pulse <= 0.005
             and click_pulse <= 0.005
+            and not audio_reactive
             and rect.width() >= 20
             and rect.height() >= 10
             and rect.width() <= 640
@@ -365,6 +513,11 @@ class LiquidGlassRenderer:
             aura_strength=aura_strength,
             oled_mix=oled_mix,
             gaming_oled=gaming_oled,
+            audio_bass=audio_bass,
+            audio_mid=audio_mid,
+            audio_high=audio_high,
+            audio_phase=audio_phase,
+            audio_reactive=audio_reactive,
         )
 
         # Overlay dinámico de hover sobre cuerpo completo
@@ -429,11 +582,20 @@ class LiquidGlassRenderer:
         aura_strength: float = 1.0,
         oled_mix: float = 0.0,
         gaming_oled: bool = False,
+        audio_bass: float = 0.0,
+        audio_mid: float = 0.0,
+        audio_high: float = 0.0,
+        audio_phase: float = 0.0,
+        audio_reactive: bool = False,
     ) -> None:
         """Dibuja la capa base del cuerpo de la isla (sombra, cristal/sólido, OLED y borde)."""
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        b_drv = max(0.0, min(1.0, float(audio_bass)))
+        h_drv = max(0.0, min(1.0, float(audio_high)))
+        edge_boost = 1.0 + (AURA_BORDER_BASS_BOOST * (b_drv * 0.75 + h_drv * 0.25) if audio_reactive else 0.0)
 
         clip_path = QPainterPath()
         clip_path.addRoundedRect(rect, radius, radius)
@@ -454,9 +616,9 @@ class LiquidGlassRenderer:
             painter.fillPath(clip_path, QColor(0, 0, 0, 255))
             edge = QLinearGradient(rect.topLeft(), rect.bottomRight())
             c1 = QColor(self._aura_primary).lighter(138)
-            c1.setAlpha(170 if aura_strength >= 0.4 else 88)
+            c1.setAlpha(min(230, int((170 if aura_strength >= 0.4 else 88) * edge_boost)))
             c2 = QColor(self._aura_secondary).lighter(132)
-            c2.setAlpha(135 if aura_strength >= 0.4 else 68)
+            c2.setAlpha(min(210, int((135 if aura_strength >= 0.4 else 68) * edge_boost)))
             edge.setColorAt(0.0, c1)
             edge.setColorAt(1.0, c2)
             painter.setPen(QPen(edge, 1.3))
@@ -506,29 +668,41 @@ class LiquidGlassRenderer:
                         painter.fillRect(rect, base_grad)
 
                         if self._aura_wash is not None and not self._aura_wash.isNull():
-                            painter.setOpacity(aura_strength * (0.32 if not is_compact else 0.40))
+                            painter.setOpacity(aura_strength * (0.32 if not is_compact else 0.36))
                             painter.drawPixmap(rect.toRect(), self._aura_wash)
                             painter.setOpacity(aura_strength)
 
-                        g1 = QRadialGradient(
-                            QPointF(rect.left() + rect.width() * 0.18, rect.top() + rect.height() * 0.25),
-                            rect.width() * 0.65,
-                        )
-                        c1_glow = QColor(self._aura_primary)
-                        c1_glow.setAlpha(68 if not is_compact else 86)
-                        g1.setColorAt(0.0, c1_glow)
-                        g1.setColorAt(1.0, QColor(0, 0, 0, 0))
-                        painter.fillRect(rect, g1)
+                        if is_compact and audio_reactive:
+                            self._paint_reactive_aura_spots(
+                                painter,
+                                rect,
+                                audio_bass,
+                                audio_mid,
+                                audio_high,
+                                audio_phase,
+                                strength=aura_strength,
+                                is_oled_music=False,
+                            )
+                        else:
+                            g1 = QRadialGradient(
+                                QPointF(rect.left() + rect.width() * 0.18, rect.top() + rect.height() * 0.25),
+                                rect.width() * 0.65,
+                            )
+                            c1_glow = QColor(self._aura_primary)
+                            c1_glow.setAlpha(68 if not is_compact else 86)
+                            g1.setColorAt(0.0, c1_glow)
+                            g1.setColorAt(1.0, QColor(0, 0, 0, 0))
+                            painter.fillRect(rect, g1)
 
-                        g2 = QRadialGradient(
-                            QPointF(rect.right() - rect.width() * 0.16, rect.bottom() - rect.height() * 0.20),
-                            rect.width() * 0.60,
-                        )
-                        c2_glow = QColor(self._aura_secondary)
-                        c2_glow.setAlpha(52 if not is_compact else 70)
-                        g2.setColorAt(0.0, c2_glow)
-                        g2.setColorAt(1.0, QColor(0, 0, 0, 0))
-                        painter.fillRect(rect, g2)
+                            g2 = QRadialGradient(
+                                QPointF(rect.right() - rect.width() * 0.16, rect.bottom() - rect.height() * 0.20),
+                                rect.width() * 0.60,
+                            )
+                            c2_glow = QColor(self._aura_secondary)
+                            c2_glow.setAlpha(52 if not is_compact else 70)
+                            g2.setColorAt(0.0, c2_glow)
+                            g2.setColorAt(1.0, QColor(0, 0, 0, 0))
+                            painter.fillRect(rect, g2)
                         painter.setOpacity(1.0)
                 else:
                     self._paint_glass_tint(painter, rect, base_alpha)
@@ -543,11 +717,11 @@ class LiquidGlassRenderer:
                 spec = QLinearGradient(rect.topLeft(), rect.bottomRight())
                 if theme.is_album_aura and aura_strength >= 0.5:
                     c_edge = QColor(self._aura_primary).lighter(145)
-                    c_edge.setAlpha(int(135 * (1.0 - oled_mix)))
+                    c_edge.setAlpha(min(210, int(135 * (1.0 - oled_mix) * edge_boost)))
                     spec.setColorAt(0.0, c_edge)
-                    spec.setColorAt(0.5, QColor(255, 255, 255, int(42 * (1.0 - oled_mix))))
+                    spec.setColorAt(0.5, QColor(255, 255, 255, min(90, int(42 * (1.0 - oled_mix) * edge_boost))))
                     c_edge2 = QColor(self._aura_secondary).lighter(140)
-                    c_edge2.setAlpha(int(115 * (1.0 - oled_mix)))
+                    c_edge2.setAlpha(min(195, int(115 * (1.0 - oled_mix) * edge_boost)))
                     spec.setColorAt(1.0, c_edge2)
                 else:
                     spec.setColorAt(0.0, QColor(255, 255, 255, int(108 * (1.0 - oled_mix))))
@@ -561,9 +735,9 @@ class LiquidGlassRenderer:
                     painter.fillPath(clip_path, QColor(0, 0, 0, 255))
                     edge = QLinearGradient(rect.topLeft(), rect.bottomRight())
                     c1 = QColor(self._aura_primary).lighter(135)
-                    c1.setAlpha(155 if aura_strength >= 0.4 else 85)
+                    c1.setAlpha(min(220, int((155 if aura_strength >= 0.4 else 85) * edge_boost)))
                     c2 = QColor(self._aura_secondary).lighter(130)
-                    c2.setAlpha(125 if aura_strength >= 0.4 else 65)
+                    c2.setAlpha(min(195, int((125 if aura_strength >= 0.4 else 65) * edge_boost)))
                     edge.setColorAt(0.0, c1)
                     edge.setColorAt(1.0, c2)
                     painter.setPen(QPen(edge, 1.25))
@@ -578,45 +752,40 @@ class LiquidGlassRenderer:
                     painter.setPen(QPen(border_col, 1.15))
                     painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
 
-        # Capa OLED con resplandor inferior del álbum mezclada suavemente por oled_mix (omitida si ya es negro puro)
+        # Capa OLED/translúcida musical con focos radiales difuminados reactivos al audio
         if oled_mix > 0.001 and is_compact and not (not theme.is_translucent and theme.is_album_aura):
             painter.save()
             painter.setOpacity(oled_mix)
             painter.setClipPath(clip_path)
             p_col = QColor(self._aura_primary)
-            s_col = QColor(self._aura_secondary)
             bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            bg_grad.setColorAt(0.0, QColor(5, 5, 7, 248))
-            bg_grad.setColorAt(0.55, QColor(8, 7, 10, 246))
-            bg_grad.setColorAt(
-                1.0,
-                QColor(
-                    min(120, max(16, int(p_col.red() * 0.36))),
-                    min(120, max(10, int(p_col.green() * 0.30))),
-                    min(120, max(12, int(p_col.blue() * 0.30))),
-                    246,
-                ),
-            )
+            bg_grad.setColorAt(0.0, QColor(7, 8, 12, 242))
+            bg_grad.setColorAt(1.0, QColor(10, 10, 15, 244))
             painter.fillRect(rect, bg_grad)
 
-            glow = QRadialGradient(
-                QPointF(rect.right() - rect.width() * 0.18, rect.bottom() + 4.0),
-                rect.width() * 0.65,
+            self._paint_reactive_aura_spots(
+                painter,
+                rect,
+                audio_bass if audio_reactive else 0.0,
+                audio_mid if audio_reactive else 0.0,
+                audio_high if audio_reactive else 0.0,
+                audio_phase if audio_reactive else 0.0,
+                strength=1.0,
+                is_oled_music=True,
             )
-            glow.setColorAt(0.0, QColor(s_col.red(), s_col.green(), s_col.blue(), 46))
-            glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-            painter.fillRect(rect, glow)
 
             painter.setClipping(False)
+            top_sheen_alpha = min(64, 34 + (int(22 * h_drv) if audio_reactive else 0))
+            bot_tint_alpha = min(155, 78 + (int(68 * AURA_BORDER_BASS_BOOST * (b_drv * 0.8 + h_drv * 0.2)) if audio_reactive else 0))
             edge_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            edge_grad.setColorAt(0.0, QColor(255, 255, 255, 34))
+            edge_grad.setColorAt(0.0, QColor(255, 255, 255, top_sheen_alpha))
             edge_grad.setColorAt(
                 1.0,
                 QColor(
                     min(255, p_col.red() + 40),
                     min(255, p_col.green() + 40),
                     min(255, p_col.blue() + 40),
-                    78,
+                    bot_tint_alpha,
                 ),
             )
             painter.setPen(QPen(edge_grad, 1.05))

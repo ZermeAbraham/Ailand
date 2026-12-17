@@ -4,7 +4,7 @@ Dynamic Island nativa en Windows 10/11 escrita en Python + PySide6 con renderiza
 
 ## Características principales
 - **Píldora adaptativa y Modo Bolita:** muestra multimedia (SMTC), letras sincronizadas, clima, estado Pomodoro o un vinilo giratorio con la carátula del álbum.
-- **Modo Completo y Minimalista (`Ctrl+Alt+V` / `Ctrl+Alt+B`):** alterna entre el hub completo (`876×480`) y la vista minimalista (`428×162`) con estante de archivos e historial reciente del portapapeles.
+- **Modo Completo y Minimalista (`Ctrl+Alt+V` / `Ctrl+Alt+S`):** alterna entre el hub completo (`876×480`) y la vista minimalista (`428×162`) con estante de archivos e historial reciente del portapapeles.
 - **Estante inteligente y OCR:** arrastra archivos hacia/desde la píldora y extrae texto de imágenes con Windows OCR (`WinRT`).
 - **Consulta rápida Spotlight (`Ctrl+Alt+Espacio`):** conversor local instantáneo (divisas, unidades, porcentajes, zonas horarias, cálculos con `=`) y consultas rápidas a Gemini con streaming SSE.
 - **Captura de pantalla (`Alt+Shift+S`):** selección de región, copia al portapapeles, envío al Estante u OCR directo.

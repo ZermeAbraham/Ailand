@@ -61,10 +61,11 @@ _WAVE_FORMAT_PCM = 1
 _WAVE_FORMAT_IEEE_FLOAT = 3
 _WAVE_FORMAT_EXTENSIBLE = 0xFFFE
 
-_FFT_N = 128
+_FFT_N = 256
+_TARGET_SAMPLE_RATE = 16000
 _NUM_BANDS = 8
 _HANN_WIN = [0.5 * (1.0 - math.cos(2.0 * math.pi * i / (_FFT_N - 1))) for i in range(_FFT_N)]
-_BIT_REV = [int(f"{i:07b}"[::-1], 2) for i in range(_FFT_N)]
+_BIT_REV = [int(f"{i:08b}"[::-1], 2) for i in range(_FFT_N)]
 _TWIDDLE_COS: list[list[float]] = []
 _TWIDDLE_SIN: list[list[float]] = []
 _size = 2
@@ -74,21 +75,21 @@ while _size <= _FFT_N:
     _TWIDDLE_SIN.append([math.sin(-2.0 * math.pi * k / _size) for k in range(half)])
     _size *= 2
 
-# Rangos de bins (sobre ~6000 Hz efectivo tras diezmado -> 46.8 Hz/bin) para 8 bandas musicales
+# Rangos de bins (sobre ~16000 Hz efectivo tras diezmado -> 62.5 Hz/bin) para 8 bandas musicales (62.5 Hz - 8000 Hz)
 _BAND_BIN_RANGES: tuple[tuple[int, int], ...] = (
-    (1, 2),    # Sub-bass / Kick (~47-94 Hz)
-    (2, 4),    # Bass (~94-188 Hz)
-    (4, 7),    # Low-mid (~188-328 Hz)
-    (7, 12),   # Mid (~328-562 Hz)
-    (12, 20),  # Upper-mid / Vocals (~562-938 Hz)
-    (20, 32),  # Presence (~938-1500 Hz)
-    (32, 46),  # Brilliance (~1500-2156 Hz)
-    (46, 63),  # Air / Hi-hat (~2156-2953 Hz)
+    (1, 2),     # Sub-bass / Kick (~62–125 Hz)
+    (2, 4),     # Bass (~125–250 Hz)
+    (4, 8),     # Low-mid (~250–500 Hz)
+    (8, 16),    # Mid / Vocals (~500–1000 Hz)
+    (16, 32),   # Upper-mid / Guitars & Synths (~1000–2000 Hz)
+    (32, 56),   # Presence (~2000–3500 Hz)
+    (56, 88),   # Brilliance (~3500–5500 Hz)
+    (88, 127),  # Air / Hi-hat shimmer (~5500–7938 Hz)
 )
 
 
 def _compute_8bands_from_samples(samples: list[float]) -> list[float]:
-    """FFT Radix-2 de 128 puntos en Python puro -> 8 bandas normalizadas."""
+    """FFT Radix-2 de 256 puntos en Python puro -> 8 bandas RMS normalizadas (62.5 Hz - 8 kHz)."""
     if len(samples) < _FFT_N:
         return [0.0] * _NUM_BANDS
 
@@ -117,15 +118,16 @@ def _compute_8bands_from_samples(samples: list[float]) -> list[float]:
     norm = 2.0 / _FFT_N
     mags = [math.hypot(re[i], im[i]) * norm for i in range(_FFT_N // 2)]
     bands: list[float] = []
-    # Ponderación suave hacia medios/agudos para compensar caída 1/f de música comercial
-    weights = (0.95, 1.05, 1.12, 1.22, 1.35, 1.48, 1.62, 1.75)
+    # Ponderación suave hacia medios/agudos para compensar caída 1/f en 62.5 Hz - 8 kHz
+    weights = (0.95, 1.08, 1.18, 1.32, 1.50, 1.72, 1.95, 2.20)
     for b_idx, (lo, hi) in enumerate(_BAND_BIN_RANGES):
-        acc = 0.0
+        acc_sq = 0.0
         cnt = max(1, hi - lo)
         for k in range(lo, hi):
             if k < len(mags):
-                acc += mags[k]
-        val = (acc / cnt) * weights[b_idx]
+                mv = mags[k]
+                acc_sq += mv * mv
+        val = math.sqrt(acc_sq / cnt) * weights[b_idx]
         bands.append(val)
     return bands
 
@@ -200,13 +202,21 @@ class AudioMeterService:
         self._bits = 32
         self._is_float = True
         self._block_align = 8
-        self._downsample_step = 8
+        self._downsample_step = 3
         self._ds_counter = 0
+        self._ds_accum = 0.0
 
         self._ring: list[float] = [0.0] * _FFT_N
         self._ring_idx = 0
         self._agc_ref = 0.14
         self._bass_avg = 0.0
+        self._trio_agc = [0.10, 0.08, 0.06]
+        self._trio_bands: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    @property
+    def trio_bands(self) -> tuple[float, float, float]:
+        """Energías normalizadas adaptativas (bass, mid, high) en [0.0, 1.0]."""
+        return self._trio_bands
 
     def _ensure_com(self) -> Optional[object]:
         try:
@@ -305,7 +315,9 @@ class AudioMeterService:
             self._sample_rate = max(8000, int(wf.nSamplesPerSec))
             self._bits = int(wf.wBitsPerSample)
             self._block_align = max(1, int(wf.nBlockAlign))
-            self._downsample_step = max(1, self._sample_rate // 6000)
+            self._downsample_step = max(1, self._sample_rate // _TARGET_SAMPLE_RATE)
+            self._ds_counter = 0
+            self._ds_accum = 0.0
 
             tag = int(wf.wFormatTag)
             if tag == _WAVE_FORMAT_IEEE_FLOAT:
@@ -452,11 +464,13 @@ class AudioMeterService:
                                 a_m = abs(mono)
                                 if a_m > raw_peak:
                                     raw_peak = a_m
+                                self._ds_accum += mono
                                 self._ds_counter += 1
                                 if self._ds_counter >= step:
-                                    self._ds_counter = 0
-                                    self._ring[self._ring_idx] = mono
+                                    self._ring[self._ring_idx] = self._ds_accum / step
                                     self._ring_idx = (self._ring_idx + 1) % _FFT_N
+                                    self._ds_counter = 0
+                                    self._ds_accum = 0.0
                             got_samples = True
                         elif not self._is_float and self._bits == 16:
                             total_bytes = frames * self._block_align
@@ -471,11 +485,13 @@ class AudioMeterService:
                                 a_m = abs(mono)
                                 if a_m > raw_peak:
                                     raw_peak = a_m
+                                self._ds_accum += mono
                                 self._ds_counter += 1
                                 if self._ds_counter >= step:
-                                    self._ds_counter = 0
-                                    self._ring[self._ring_idx] = mono
+                                    self._ring[self._ring_idx] = self._ds_accum / step
                                     self._ring_idx = (self._ring_idx + 1) % _FFT_N
+                                    self._ds_counter = 0
+                                    self._ds_accum = 0.0
                             got_samples = True
                     finally:
                         self._rel_buf_fn(self._capture_client, n_frames)
@@ -490,6 +506,10 @@ class AudioMeterService:
         if eff_raw < 0.0025:
             self._agc_ref = max(0.06, self._agc_ref * 0.96)
             self._bass_avg *= 0.70
+            floors = (0.06, 0.05, 0.04)
+            for i in range(3):
+                self._trio_agc[i] = max(floors[i], self._trio_agc[i] * 0.97)
+            self._trio_bands = (0.0, 0.0, 0.0)
             return 0.0, [0.0] * _NUM_BANDS, 0.0
 
         # Auto-Gain Control adaptativo: responde igual de vivo a volumen 15% o 100%
@@ -505,12 +525,34 @@ class AudioMeterService:
             ordered = self._ring[self._ring_idx :] + self._ring[: self._ring_idx]
             raw_bands = _compute_8bands_from_samples(ordered)
             bands = [max(0.0, min(1.0, (b * gain * 2.4) ** 0.75)) for b in raw_bands]
+            raw_trio = (
+                max(raw_bands[0], raw_bands[1] * 0.92),
+                raw_bands[2] * 0.30 + raw_bands[3] * 0.40 + raw_bands[4] * 0.30,
+                raw_bands[5] * 0.40 + raw_bands[6] * 0.35 + raw_bands[7] * 0.25,
+            )
+            trio_floors = (0.05, 0.04, 0.03)
+            trio_out: list[float] = []
+            for i in range(3):
+                rv = raw_trio[i]
+                ref = self._trio_agc[i]
+                if rv > ref:
+                    ref += (rv - ref) * 0.32
+                else:
+                    ref += (max(trio_floors[i], rv) - ref) * 0.025
+                self._trio_agc[i] = max(trio_floors[i], ref)
+                trio_out.append(max(0.0, min(1.0, (rv / self._trio_agc[i]) ** 0.80)))
+            self._trio_bands = (trio_out[0], trio_out[1], trio_out[2])
         else:
             # Fallback si solo está disponible el medidor de picos
             bands = [
                 norm_peak * w
                 for w in (0.95, 1.0, 0.88, 0.78, 0.72, 0.66, 0.58, 0.50)
             ]
+            self._trio_bands = (
+                min(1.0, norm_peak * 0.95),
+                min(1.0, norm_peak * 0.72),
+                min(1.0, norm_peak * 0.48),
+            )
 
         bass = (bands[0] + bands[1]) * 0.5
         onset = max(0.0, bass - self._bass_avg)

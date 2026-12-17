@@ -129,6 +129,13 @@ from app.config import (
     WINDOW_SHADOW_MARGIN,
 )
 from app.glass import (
+    AURA_ATTACK_BASS,
+    AURA_ATTACK_HIGH,
+    AURA_ATTACK_MID,
+    AURA_DECAY_BASS,
+    AURA_DECAY_HIGH,
+    AURA_DECAY_MID,
+    AURA_DRIFT_SPEED,
     AlbumAuraState,
     LiquidGlassRenderer,
     extract_album_palette_and_wash,
@@ -458,8 +465,10 @@ class IslandWindow(QWidget):
         # Transición de colores de Aura del Álbum
         self._aura_from_p = QColor(110, 74, 210)
         self._aura_from_s = QColor(46, 155, 224)
+        self._aura_from_t = QColor(186, 86, 138)
         self._aura_to_p = QColor(110, 74, 210)
         self._aura_to_s = QColor(46, 155, 224)
+        self._aura_to_t = QColor(186, 86, 138)
         self._aura_wash = None
         self._aura_anim = QVariantAnimation(self)
         self._aura_anim.setDuration(550)
@@ -491,6 +500,10 @@ class IslandWindow(QWidget):
         self._audio_peak = 0.0
         self._audio_bands: list[float] = [0.0] * 8
         self._audio_beat = 0.0
+        self._aura_bass = 0.0
+        self._aura_mid = 0.0
+        self._aura_high = 0.0
+        self._aura_drift_phase = 0.0
         self._orb_spin_angle = 0.0
         self._orb_spin_vel = 0.0
         self._orb_spin_last_mono = time.monotonic()
@@ -759,7 +772,7 @@ class IslandWindow(QWidget):
         self.btn_orb = QPushButton(self._hub_container)
         self.btn_orb.setObjectName("GhostBtn")
         self.btn_orb.setFixedSize(26, 26)
-        self.btn_orb.setToolTip("Modo Bolita (Ctrl+Alt+B)")
+        self.btn_orb.setToolTip("Modo Bolita (Ctrl+Alt+S)")
         self.btn_orb.clicked.connect(self.enter_orb_mode)
 
         self.btn_settings = QPushButton(self._hub_container)
@@ -1731,8 +1744,10 @@ class IslandWindow(QWidget):
         aura: AlbumAuraState = extract_album_palette_and_wash(art)
         self._aura_from_p = QColor(self._aura_to_p)
         self._aura_from_s = QColor(self._aura_to_s)
+        self._aura_from_t = QColor(self._aura_to_t)
         self._aura_to_p = aura.primary
         self._aura_to_s = aura.secondary
+        self._aura_to_t = QColor(aura.tertiary) if aura.tertiary is not None else QColor(aura.secondary)
         self._aura_wash = aura.wash_pixmap
         self._dynamic_accent = aura.accent_hex
 
@@ -1751,7 +1766,8 @@ class IslandWindow(QWidget):
         t = float(val)
         p_col = lerp_color(self._aura_from_p, self._aura_to_p, t)
         s_col = lerp_color(self._aura_from_s, self._aura_to_s, t)
-        self._glass.set_album_aura(p_col, s_col, self._aura_wash)
+        t_col = lerp_color(self._aura_from_t, self._aura_to_t, t)
+        self._glass.set_album_aura(p_col, s_col, self._aura_wash, tertiary=t_col)
         self.update()
 
     def _on_hover_glow_tick(self, val: float) -> None:
@@ -2220,6 +2236,9 @@ class IslandWindow(QWidget):
             self._audio_peak = 0.0
             self._audio_bands = [0.0] * 8
             self._audio_beat = 0.0
+            self._aura_bass = 0.0
+            self._aura_mid = 0.0
+            self._aura_high = 0.0
             self.audio_meter.release()
 
     def set_gamepad_haptics(self, enabled: bool) -> None:
@@ -3395,7 +3414,12 @@ class IslandWindow(QWidget):
             snap = self.media.snapshot
             target = 1.0 if snap.is_playing else (0.18 if snap.source != "none" else 0.0)
             has_energy = snap.source != "none" and (
-                self._audio_peak > 0.01 or self._audio_beat > 0.01 or any(b > 0.01 for b in self._audio_bands)
+                self._audio_peak > 0.01
+                or self._audio_beat > 0.01
+                or self._aura_bass > 0.008
+                or self._aura_mid > 0.008
+                or self._aura_high > 0.008
+                or any(b > 0.01 for b in self._audio_bands)
             )
             if snap.is_playing or abs(self._wave_level - target) > 0.01 or has_energy:
                 desired = 33 if (snap.is_playing and self._audio_reactive_waves) else 40
@@ -3435,6 +3459,7 @@ class IslandWindow(QWidget):
 
         if self._state == "compact" and self._audio_reactive_waves and snap.is_playing:
             raw_peak, raw_bands, raw_beat = self.audio_meter.sample_spectrum()
+            raw_bass, raw_mid, raw_high = self.audio_meter.trio_bands
             if raw_peak > self._audio_peak:
                 self._audio_peak += (raw_peak - self._audio_peak) * 0.72
             else:
@@ -3450,9 +3475,23 @@ class IslandWindow(QWidget):
                 self._audio_beat += (raw_beat - self._audio_beat) * 0.78
             else:
                 self._audio_beat += (raw_beat - self._audio_beat) * 0.18
+
+            self._aura_bass += (raw_bass - self._aura_bass) * (
+                AURA_ATTACK_BASS if raw_bass > self._aura_bass else AURA_DECAY_BASS
+            )
+            self._aura_mid += (raw_mid - self._aura_mid) * (
+                AURA_ATTACK_MID if raw_mid > self._aura_mid else AURA_DECAY_MID
+            )
+            self._aura_high += (raw_high - self._aura_high) * (
+                AURA_ATTACK_HIGH if raw_high > self._aura_high else AURA_DECAY_HIGH
+            )
+            self._aura_drift_phase += dt * (AURA_DRIFT_SPEED + self._aura_mid * 0.72 + self._aura_bass * 0.25)
         else:
             self._audio_peak *= 0.72
             self._audio_beat *= 0.70
+            self._aura_bass *= 1.0 - AURA_DECAY_BASS
+            self._aura_mid *= 1.0 - AURA_DECAY_MID
+            self._aura_high *= 1.0 - AURA_DECAY_HIGH
             for idx in range(8):
                 self._audio_bands[idx] *= 0.72
                 if self._audio_bands[idx] < 0.01:
@@ -3461,6 +3500,12 @@ class IslandWindow(QWidget):
                 self._audio_peak = 0.0
             if self._audio_beat < 0.01:
                 self._audio_beat = 0.0
+            if self._aura_bass < 0.006:
+                self._aura_bass = 0.0
+            if self._aura_mid < 0.006:
+                self._aura_mid = 0.0
+            if self._aura_high < 0.006:
+                self._aura_high = 0.0
             if not snap.is_playing:
                 self.audio_meter.release()
 
@@ -4382,7 +4427,7 @@ class IslandWindow(QWidget):
             menu = QMenu(self)
             menu.addAction("Expandir Isla", self.expand)
             menu.addAction(
-                "Salir de Modo Bolita" if self._state == "orb" else "Modo Bolita (Ctrl+Alt+B)",
+                "Salir de Modo Bolita" if self._state == "orb" else "Modo Bolita (Ctrl+Alt+S)",
                 self.toggle_orb_mode,
             )
             menu.addAction("Consulta rápida Gemini (Ctrl+Alt+Espacio)", self.open_gemini_quick)
@@ -4770,6 +4815,18 @@ class IslandWindow(QWidget):
                 else eff_theme
             )
         )
+        aura_reactive = bool(
+            is_compact_like
+            and not is_animating
+            and self.media.snapshot.source != "none"
+            and self._audio_reactive_waves
+            and (
+                self.media.snapshot.is_playing
+                or self._aura_bass > 0.006
+                or self._aura_mid > 0.006
+                or self._aura_high > 0.006
+            )
+        )
         self._glass.paint_island_shell(
             painter=p,
             rect=draw_rect,
@@ -4783,6 +4840,11 @@ class IslandWindow(QWidget):
             clip_pulse=self._clip_pulse,
             gaming_oled=self._gaming_mode_active,
             click_pulse=self._click_pulse,
+            audio_bass=self._aura_bass,
+            audio_mid=self._aura_mid,
+            audio_high=self._aura_high,
+            audio_phase=self._aura_drift_phase,
+            audio_reactive=aura_reactive,
         )
 
         # Efecto Nieve opcional (solo cuando está activo y expandido)
