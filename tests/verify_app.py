@@ -1143,18 +1143,13 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         _wait_morph(island)
         assert not island._pill_clip_host.isVisible()
 
-        # 2b) Perfiles de 3 monitores y audio + notificación Bluetooth estilizada + Modo Gamer automático por control
+        # 2b) Perfiles genéricos de pantalla y audio + notificación Bluetooth estilizada + Modo Gamer automático por control
         from modules.display_audio import DisplayAudioManager
 
         tmp_da = DisplayAudioManager(profiles_path=tmp_dir / "display_audio_profiles.json")
-        sample_profiles = {
-            name: {"monitors": [], "audio": {"id": "", "name": f"Audio {name}"}}
-            for name in ("tv_couch", "desktop_3mon", "dual", "lg", "samsung")
-        }
-        tmp_da.save_profiles(sample_profiles)
-        saved_profiles = set(tmp_da.load_profiles().keys())
-        for req_prof in ("tv_couch", "desktop_3mon", "dual", "lg", "samsung"):
-            assert req_prof in saved_profiles, f"Falta perfil de pantalla guardado: {req_prof}"
+        created_p = tmp_da.capture_profile("Mi Escritorio")
+        assert created_p["id"] in tmp_da.load_profiles()
+        assert tmp_da.get_profile_by_slot(0)["id"] == created_p["id"]
         assert isinstance(island.display_audio.detect_active_profile(), str)
 
         island.gamepad_monitor.bluetooth_device_changed.emit(
@@ -1177,7 +1172,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         _wait_morph(island)
 
         # Al abrir la isla con control conectado se despliega directo el Hub Gamer (pestaña Rendimiento por defecto)
-        # y al cambiar con R1/RB: Rendimiento -> Juegos -> Pantallas (con btn_tv_couch al índice 0).
+        # y al cambiar con R1/RB: Rendimiento -> Juegos -> Pantallas.
         island.expand()
         _wait_morph(island)
         assert island._state == "game_bar"
@@ -1187,7 +1182,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert island._game_bar_widget.current_tab() == "games"
         island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "display"
-        assert island._game_bar_widget._nav_items[0] is island._game_bar_widget.btn_tv_couch
+        assert len(island._game_bar_widget._nav_items) >= 1
         assert island._game_bar_widget._focus_idx == 0
 
         # Probar pasar a modo escritorio manualmente con el control aún conectado y volver a Música
@@ -1901,13 +1896,19 @@ def test_v35_final_touches(tmp_dir: Path) -> None:
         island.collapse()
         _wait_morph(island)
 
-        # Verificar que el Hub Gamer tenga la barra HDR y los botones esperados en Pantallas
+        # Verificar que el Hub Gamer tenga la barra HDR y navegación dinámica en Pantallas
         island.open_game_bar()
         _wait_morph(island)
         gb = island._game_bar_widget
         assert gb is not None and hasattr(gb, "_hdr_container")
+        gb.set_display_profiles([])
         gb.switch_tab("display")
-        assert gb._nav_items[0] is gb.btn_tv_couch
+        assert gb._empty_prof_box.isVisible()
+        assert gb._nav_items[0] is gb.btn_quick_capture_prof
+        gb.set_display_profiles([{"id": "desk", "name": "Escritorio", "monitors": [], "audio": None}])
+        assert not gb._empty_prof_box.isVisible()
+        assert len(gb._profile_buttons) == 1
+        assert gb._nav_items[0] is gb._profile_buttons[0][1]
         island.collapse_game_bar()
         _wait_morph(island)
 
@@ -2079,6 +2080,110 @@ def test_fase0_music_pill_and_resize(tmp_dir: Path) -> None:
     print("[PASS] Fase 0: Estética discreta oscura, slider intensidad, aura en resize y ancho dinámico por verso")
 
 
+def test_fase1_generic_display_profiles(tmp_dir: Path) -> None:
+    import json
+    from modules.display_audio import DisplayAudioManager, match_monitors_to_targets
+
+    # 1) Migración sin pérdida desde JSON legado v1
+    legacy_path = tmp_dir / "legacy_profiles.json"
+    legacy_payload = {
+        "perfil_a": {
+            "monitors": [{"hw_id": "MON1111", "device_path": "\\\\?\\DISPLAY#MON1111#4&a", "primary": True}],
+            "audio": {"id": "aud-1", "name": "Altavoces"},
+        },
+        "perfil_b": {
+            "monitors": [
+                {"hw_id": "MON1111", "device_path": "\\\\?\\DISPLAY#MON1111#4&a", "primary": True},
+                {"hw_id": "MON2222", "device_path": "\\\\?\\DISPLAY#MON2222#4&b", "primary": False},
+            ],
+            "audio": {"id": "aud-2", "name": "Audífonos"},
+        },
+    }
+    legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    da = DisplayAudioManager(profiles_path=legacy_path)
+    entries = da.list_profile_entries()
+    assert len(entries) == 2
+    assert entries[0]["id"] == "perfil_a" and len(entries[0]["monitors"]) == 1
+    assert entries[1]["id"] == "perfil_b" and len(entries[1]["monitors"]) == 2
+    migrated_json = json.loads(legacy_path.read_text(encoding="utf-8"))
+    assert migrated_json["version"] == 2 and len(migrated_json["profiles"]) == 2
+
+    # 2) CRUD completo: crear, renombrar, sobrescribir, borrar + estado vacío
+    da_crud = DisplayAudioManager(profiles_path=tmp_dir / "crud_profiles.json")
+    assert da_crud.list_profile_entries() == []
+    p1 = da_crud.capture_profile("Trabajo")
+    p2 = da_crud.capture_profile("Sala")
+    assert len(da_crud.list_profile_entries()) == 2
+    assert da_crud.get_profile_by_slot(0)["id"] == p1["id"]
+    assert da_crud.get_profile_by_slot(1)["id"] == p2["id"]
+    assert da_crud.rename_profile(str(p1["id"]), "Oficina")
+    assert da_crud.profile_label(str(p1["id"])) == "Oficina"
+    overwritten = da_crud.overwrite_profile(str(p1["id"]))
+    assert overwritten is not None and overwritten["name"] == "Oficina"
+    assert da_crud.delete_profile(str(p1["id"]))
+    assert len(da_crud.list_profile_entries()) == 1
+    assert da_crud.delete_profile(str(p2["id"]))
+    assert da_crud.list_profile_entries() == []
+
+    # 3) Identificación device_path -> hw_id sin reutilizar destino (1, 2, 3 monitores e idénticos)
+    t_a = {"key": (1, 0, 101), "device_path": "\\\\?\\DISPLAY#DEL4099#4&1111&0", "hw_id": "DEL4099"}
+    t_b = {"key": (1, 0, 102), "device_path": "\\\\?\\DISPLAY#DEL4099#4&2222&0", "hw_id": "DEL4099"}
+    t_c = {"key": (1, 0, 103), "device_path": "\\\\?\\DISPLAY#AOC2401#4&3333&0", "hw_id": "AOC2401"}
+
+    # Dos monitores idénticos: orden invertido en live_targets, device_path debe prevalecer sin colisión
+    saved_dual_same = [
+        {"hw_id": "DEL4099", "device_path": "\\\\?\\DISPLAY#DEL4099#4&1111&0"},
+        {"hw_id": "DEL4099", "device_path": "\\\\?\\DISPLAY#DEL4099#4&2222&0"},
+    ]
+    pairs_2 = match_monitors_to_targets(saved_dual_same, [t_b, t_a])
+    assert len(pairs_2) == 2
+    assert pairs_2[0][1]["key"] == t_a["key"]
+    assert pairs_2[1][1]["key"] == t_b["key"]
+
+    # Fallback por hw_id cuando device_path cambió de puerto: nunca debe asignar el mismo destino dos veces
+    saved_fallback = [
+        {"hw_id": "DEL4099", "device_path": "\\\\?\\DISPLAY#DEL4099#OLD_PORT_1"},
+        {"hw_id": "DEL4099", "device_path": "\\\\?\\DISPLAY#DEL4099#OLD_PORT_2"},
+        {"hw_id": "AOC2401", "device_path": "\\\\?\\DISPLAY#AOC2401#4&3333&0"},
+    ]
+    pairs_3 = match_monitors_to_targets(saved_fallback, [t_a, t_b, t_c])
+    assert len(pairs_3) == 3
+    assigned_keys = [t["key"] for _m, t in pairs_3]
+    assert len(set(assigned_keys)) == 3, f"Destino reutilizado indebidamente: {assigned_keys}"
+
+    # Si solo hay 1 monitor físico conectado y el perfil pide 2 idénticos, no debe duplicar destino
+    pairs_one_missing = match_monitors_to_targets(saved_dual_same, [t_a])
+    assert len(pairs_one_missing) == 1
+
+    # 4) SettingsTab sección Pantallas sin perfiles fijos ni MonitorSwitch
+    st = StorageManager(db_path=tmp_dir / "fase1_ui.db")
+    island = IslandWindow(st)
+    island.display_audio = da_crud
+    island.show()
+    QApplication.processEvents()
+    try:
+        sw = island.open_settings_window(open_integrations=False)
+        sw.settings_tab.open_displays()
+        QApplication.processEvents()
+        assert hasattr(sw.settings_tab, "disp_empty_lbl")
+        sw.settings_tab.disp_name_in.setText("Estudio")
+        sw.settings_tab._create_display_profile()
+        QApplication.processEvents()
+        assert len(da_crud.list_profile_entries()) == 1
+        assert da_crud.list_profile_entries()[0]["name"] == "Estudio"
+        sw.close()
+        QApplication.processEvents()
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+
+    da_src = (ROOT_DIR / "modules" / "display_audio.py").read_text(encoding="utf-8")
+    assert "MonitorSwitch" not in da_src
+    assert "tv_couch" not in (ROOT_DIR / "app" / "ui" / "game_bar_widget.py").read_text(encoding="utf-8")
+    print("[PASS] Fase 1: Perfiles genéricos, migración JSON, monitores idénticos y UI sin perfiles fijos")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -2115,6 +2220,8 @@ def main() -> int:
         test_v35_final_touches(tmp_dir)
         gc.collect()
         test_fase0_music_pill_and_resize(tmp_dir)
+        gc.collect()
+        test_fase1_generic_display_profiles(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")
