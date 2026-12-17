@@ -253,7 +253,7 @@ def main() -> int:
         island.open_gemini_quick,
         island.toggle_ui_mode,
         island.toggle_orb_mode,
-        on_switch_display_profile=island.switch_display_profile,
+        on_switch_display_profile=island.switch_display_profile_slot,
         on_toggle_perf_overlay=island.toggle_perf_overlay,
         on_toggle_hdr=island.toggle_monitor_hdr,
     )
@@ -281,18 +281,31 @@ def main() -> int:
     act_overlay = menu.addAction("Overlay Rendimiento (Ctrl+Alt+O)")
     act_overlay.triggered.connect(island.toggle_perf_overlay)
     disp_menu = menu.addMenu("Perfiles de Pantalla")
-    for p_label, p_key in (
-        ("Modo Sillón TV (Ctrl+Alt+Shift+3)", "tv_couch"),
-        ("Escritorio 3 Monitores (Ctrl+Alt+Shift+5)", "desktop_3mon"),
-        ("Escritorio Dual (Ctrl+Alt+Shift+4)", "dual"),
-        ("Solo LG 240Hz (Ctrl+Alt+Shift+1)", "lg"),
-        ("Solo Samsung 200Hz (Ctrl+Alt+Shift+2)", "samsung"),
-    ):
-        act_p = disp_menu.addAction(p_label)
-        act_p.triggered.connect(lambda _=False, k=p_key: island.switch_display_profile(k))
-    disp_menu.addSeparator()
-    act_hdr = disp_menu.addAction("Alternar HDR Monitores (Ctrl+Alt+Shift+H)")
-    act_hdr.triggered.connect(lambda: island.toggle_monitor_hdr(None))
+
+    def _rebuild_disp_menu() -> None:
+        disp_menu.clear()
+        entries = island.display_audio.list_profile_entries()
+        if not entries:
+            act_empty = disp_menu.addAction("Sin perfiles guardados")
+            act_empty.setEnabled(False)
+            act_new = disp_menu.addAction("Crear primer perfil...")
+            act_new.triggered.connect(island.open_display_settings)
+        else:
+            for idx, entry in enumerate(entries):
+                pid = str(entry.get("id") or "")
+                pname = str(entry.get("name") or pid)
+                hk_hint = f" (Ctrl+Alt+Shift+{idx + 1})" if idx < 5 else ""
+                act_p = disp_menu.addAction(f"{pname}{hk_hint}")
+                act_p.triggered.connect(lambda _=False, k=pid: island.switch_display_profile(k))
+            disp_menu.addSeparator()
+            act_manage = disp_menu.addAction("Gestionar perfiles...")
+            act_manage.triggered.connect(island.open_display_settings)
+        disp_menu.addSeparator()
+        act_hdr = disp_menu.addAction("Alternar HDR Monitores (Ctrl+Alt+Shift+H)")
+        act_hdr.triggered.connect(lambda: island.toggle_monitor_hdr(None))
+
+    disp_menu.aboutToShow.connect(_rebuild_disp_menu)
+    _rebuild_disp_menu()
     def _open_onboarding() -> None:
         from app.ui.onboarding_dialog import OnboardingDialog
 

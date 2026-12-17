@@ -188,14 +188,8 @@ from app.ui.pomodoro_tab import PomodoroTab
 from app.ui.quick_ask_widget import QuickAskWidget
 from app.ui.todos_tab import TodosTab
 from modules.display_audio import (
-    PROFILE_DESKTOP,
-    PROFILE_DUAL,
-    PROFILE_LG,
-    PROFILE_SAMSUNG,
-    PROFILE_TV,
     DisplayAudioManager,
     detect_screen_is_oled,
-    profile_display_label,
 )
 from modules.game_library import GameLibraryScanner, launch_game
 from modules.game_tracker import GameTracker
@@ -217,12 +211,12 @@ _NAV_ICONS = {
 }
 
 _FULL_TABS_ORDER = ("home", "music", "todos", "weather", "pomodoro", "clipboard", "gemini", "shelf")
-_HOTKEY_TO_DISPLAY_PROFILE: dict[int, str] = {
-    HOTKEY_ID_DISP_1: PROFILE_LG,
-    HOTKEY_ID_DISP_2: PROFILE_SAMSUNG,
-    HOTKEY_ID_DISP_3: PROFILE_TV,
-    HOTKEY_ID_DISP_4: PROFILE_DUAL,
-    HOTKEY_ID_DISP_5: PROFILE_DESKTOP,
+_HOTKEY_TO_DISPLAY_SLOT: dict[int, int] = {
+    HOTKEY_ID_DISP_1: 0,
+    HOTKEY_ID_DISP_2: 1,
+    HOTKEY_ID_DISP_3: 2,
+    HOTKEY_ID_DISP_4: 3,
+    HOTKEY_ID_DISP_5: 4,
 }
 _PIXEL_SHIFT_OFFSETS: tuple[tuple[int, int], ...] = (
     (0, 0),
@@ -280,9 +274,9 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
                 if msg.wParam == HOTKEY_ID_HDR_TOGGLE and self._on_toggle_hdr is not None:
                     QTimer.singleShot(0, lambda: self._on_toggle_hdr(None))
                     return True, 0
-                prof = _HOTKEY_TO_DISPLAY_PROFILE.get(int(msg.wParam))
-                if prof and self._on_switch_display_profile is not None:
-                    QTimer.singleShot(0, lambda p=prof: self._on_switch_display_profile(p))
+                slot_idx = _HOTKEY_TO_DISPLAY_SLOT.get(int(msg.wParam))
+                if slot_idx is not None and self._on_switch_display_profile is not None:
+                    QTimer.singleShot(0, lambda idx=slot_idx: self._on_switch_display_profile(idx))
                     return True, 0
         return False, 0
 
@@ -1011,6 +1005,8 @@ class IslandWindow(QWidget):
             on_launch_game=self._on_launch_game,
             on_toggle_perf_overlay=self.toggle_perf_overlay,
             on_toggle_hdr=self.toggle_monitor_hdr,
+            on_quick_capture_profile=self._quick_capture_display_profile,
+            on_open_display_settings=self.open_display_settings,
             parent=self._pill_clip_host,
         )
         self._game_bar_widget.hide()
@@ -1018,6 +1014,10 @@ class IslandWindow(QWidget):
         self._game_bar_widget.set_game_context(self._gaming_mode_active, self._active_game_name)
         self._game_bar_widget.set_perf_overlay_active(self._perf_overlay_enabled)
         self._game_bar_widget.set_games(self.game_library.get_top_games(limit=8))
+        self._game_bar_widget.set_display_profiles(
+            self.display_audio.list_profile_entries(),
+            self.display_audio.detect_active_profile(),
+        )
         self._game_bar_widget.set_hdr_monitors(self.display_audio.list_monitors_hdr())
         self._game_bar_widget.update_media(self.media.snapshot, self.media.artwork, self._media_theme())
         if self._last_batteries:
@@ -1248,6 +1248,8 @@ class IslandWindow(QWidget):
                 on_robot_name=self.set_robot_name,
                 music_aura_intensity=self._music_aura_intensity,
                 on_music_aura_intensity=self.set_music_aura_intensity,
+                display_audio=self.display_audio,
+                on_apply_display_profile=self.switch_display_profile,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -1350,6 +1352,7 @@ class IslandWindow(QWidget):
         self.vram_guard.resource_alert.connect(self._on_resource_alert)
         self.vram_guard.metrics_updated.connect(self._on_vram_metrics_updated)
         self.display_audio.profile_switched.connect(self._on_display_profile_switched)
+        self.display_audio.profiles_changed.connect(self._on_display_profiles_changed)
 
         self.updater.check_started.connect(self._on_updater_check_started)
         self.updater.update_available.connect(self._on_updater_available)
@@ -3820,7 +3823,10 @@ class IslandWindow(QWidget):
         gb.switch_tab("perf")
         gb.apply_theme(self._effective_theme())
         gb.set_game_context(self._gaming_mode_active, self._active_game_name)
-        gb.set_active_display_profile(self.display_audio.detect_active_profile())
+        gb.set_display_profiles(
+            self.display_audio.list_profile_entries(),
+            self.display_audio.detect_active_profile(),
+        )
         gb.set_hdr_monitors(self.display_audio.list_monitors_hdr())
         gb.update_metrics(self.vram_guard.read_metrics())
         gb.update_media(self.media.snapshot, self.media.artwork, self._media_theme())
@@ -4065,7 +4071,7 @@ class IslandWindow(QWidget):
             self._game_bar_widget.set_display_switching(True)
         self.display_audio.switch_profile(profile_key)
 
-    def _on_toggle_display_profile(self) -> None:
+    def switch_display_profile_slot(self, slot_idx: int) -> None:
         if not self._modules.get("monitors", True):
             self.show_toast(
                 "Monitores desactivado",
@@ -4075,9 +4081,42 @@ class IslandWindow(QWidget):
                 badge_text="OFF",
             )
             return
+        entry = self.display_audio.get_profile_by_slot(slot_idx)
+        if entry is None:
+            self.show_toast(
+                f"Atajo {slot_idx + 1} vacío",
+                "Guarda un perfil en Configuración → Pantallas",
+                duration_ms=2800,
+                category="display",
+                badge_text=f"#{slot_idx + 1}",
+            )
+            return
+        self.switch_display_profile(str(entry["id"]))
+
+    def _quick_capture_display_profile(self) -> None:
+        n = len(self.display_audio.list_profile_entries()) + 1
+        entry = self.display_audio.capture_profile(f"Perfil {n}")
+        self.show_toast(
+            "Perfil guardado",
+            str(entry.get("name") or f"Perfil {n}"),
+            duration_ms=2600,
+            category="display",
+            badge_text="OK",
+        )
+
+    def open_display_settings(self) -> None:
+        win = self.open_settings_window(open_integrations=False)
+        if win is not None:
+            win.settings_tab.open_displays()
+
+    def _on_display_profiles_changed(self) -> None:
         if self._game_bar_widget is not None:
-            self._game_bar_widget.set_display_switching(True)
-        self.display_audio.toggle_desktop_tv()
+            self._game_bar_widget.set_display_profiles(
+                self.display_audio.list_profile_entries(),
+                self.display_audio.detect_active_profile(),
+            )
+        if self._settings_window is not None:
+            self._settings_window.settings_tab.refresh_display_profiles()
 
     def toggle_monitor_hdr(self, target_id: Optional[int] = None) -> None:
         if not self._modules.get("monitors", True):
@@ -4111,10 +4150,9 @@ class IslandWindow(QWidget):
                 self._game_bar_widget.set_active_display_profile(self.display_audio.detect_active_profile())
                 self._game_bar_widget.set_hdr_monitors(self.display_audio.list_monitors_hdr())
         if self._state not in ("game_bar", "vram_alert") and not self._gaming_mode_active:
-            is_tv = ok and info == PROFILE_TV
-            cat = "tv" if is_tv else ("display" if ok else "alert")
-            badge = "TV" if is_tv else ("OK" if ok else "ERR")
-            sub = profile_display_label(info) if ok else info
+            cat = "display" if ok else "alert"
+            badge = "OK" if ok else "ERR"
+            sub = self.display_audio.profile_label(info) if ok else info
             self.show_toast(
                 "Pantalla y Audio" if ok else "Error de Perfil",
                 sub,

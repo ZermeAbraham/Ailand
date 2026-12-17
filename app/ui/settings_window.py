@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from app.services.gemini_service import GeminiService
 from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet
 from app.ui.settings_tab import SettingsTab
+from modules.display_audio import DisplayAudioManager
 
 
 def _macos_settings_qss(theme: ThemeSpec) -> str:
@@ -252,6 +253,8 @@ class SettingsWindow(QWidget):
         on_robot_name: Optional[Callable[[str], None]] = None,
         music_aura_intensity: int = 35,
         on_music_aura_intensity: Optional[Callable[[int], None]] = None,
+        display_audio: Optional[DisplayAudioManager] = None,
+        on_apply_display_profile: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -320,6 +323,8 @@ class SettingsWindow(QWidget):
             on_robot_name=on_robot_name,
             music_aura_intensity=music_aura_intensity,
             on_music_aura_intensity=on_music_aura_intensity,
+            display_audio=display_audio,
+            on_apply_display_profile=on_apply_display_profile,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)

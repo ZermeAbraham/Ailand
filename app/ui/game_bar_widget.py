@@ -90,6 +90,8 @@ class GamerHubWidget(QWidget):
         on_launch_game: Optional[Callable[[object], None]] = None,
         on_toggle_perf_overlay: Optional[Callable[[], None]] = None,
         on_toggle_hdr: Optional[Callable[[Optional[int]], None]] = None,
+        on_quick_capture_profile: Optional[Callable[[], None]] = None,
+        on_open_display_settings: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -105,8 +107,12 @@ class GamerHubWidget(QWidget):
         self._on_launch_game = on_launch_game
         self._on_toggle_perf_overlay = on_toggle_perf_overlay
         self._on_toggle_hdr = on_toggle_hdr
+        self._on_quick_capture_profile = on_quick_capture_profile
+        self._on_open_display_settings = on_open_display_settings
         self._games_entries: list = []
         self._hdr_entries: list[tuple[QPushButton, Callable[[], None], bool]] = []
+        self._profile_entries: list[dict[str, object]] = []
+        self._profile_buttons: list[tuple[str, QPushButton]] = []
 
         self._theme: Optional[ThemeSpec] = None
         self._current_tab = "perf"
@@ -486,37 +492,48 @@ class GamerHubWidget(QWidget):
         t_lbl.setObjectName("TitleMd")
         self.display_status_lbl = QLabel("Listo", prof_card)
         self.display_status_lbl.setObjectName("Badge")
+        self.btn_disp_manage = QPushButton("Gestionar", prof_card)
+        self.btn_disp_manage.setObjectName("ChipBtn")
+        self.btn_disp_manage.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_disp_manage.setFixedHeight(22)
+        self.btn_disp_manage.clicked.connect(
+            lambda: self._on_open_display_settings() if self._on_open_display_settings else None
+        )
         hdr.addWidget(t_lbl)
         hdr.addStretch()
         hdr.addWidget(self.display_status_lbl)
+        hdr.addWidget(self.btn_disp_manage)
         pl.addLayout(hdr)
 
-        pgrid = QGridLayout()
-        pgrid.setContentsMargins(0, 0, 0, 0)
-        pgrid.setSpacing(6)
+        self._prof_card = prof_card
+        self._pgrid = QGridLayout()
+        self._pgrid.setContentsMargins(0, 0, 0, 0)
+        self._pgrid.setSpacing(6)
+        pl.addLayout(self._pgrid)
 
-        self.btn_tv_couch = QPushButton("Modo Sillón (TV 4K)", prof_card)
-        self.btn_lg = QPushButton("Monitor LG 240Hz", prof_card)
-        self.btn_sam = QPushButton("Monitor Samsung 200Hz", prof_card)
-        self.btn_dual = QPushButton("Modo Dual", prof_card)
-        self.btn_3mon = QPushButton("3 Monitores (Escritorio)", prof_card)
-
-        for b in (self.btn_tv_couch, self.btn_lg, self.btn_sam, self.btn_dual, self.btn_3mon):
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setMinimumHeight(28)
-
-        self.btn_tv_couch.clicked.connect(lambda: self._on_select_profile("tv_couch"))
-        self.btn_lg.clicked.connect(lambda: self._on_select_profile("lg"))
-        self.btn_sam.clicked.connect(lambda: self._on_select_profile("samsung"))
-        self.btn_dual.clicked.connect(lambda: self._on_select_profile("dual"))
-        self.btn_3mon.clicked.connect(lambda: self._on_select_profile("desktop_3mon"))
-
-        pgrid.addWidget(self.btn_tv_couch, 0, 0, 1, 2)
-        pgrid.addWidget(self.btn_lg, 1, 0)
-        pgrid.addWidget(self.btn_sam, 1, 1)
-        pgrid.addWidget(self.btn_dual, 2, 0)
-        pgrid.addWidget(self.btn_3mon, 2, 1)
-        pl.addLayout(pgrid)
+        self._empty_prof_box = QFrame(prof_card)
+        self._empty_prof_box.setObjectName("CardAlt")
+        el = QVBoxLayout(self._empty_prof_box)
+        el.setContentsMargins(10, 8, 10, 8)
+        el.setSpacing(6)
+        self.empty_prof_lbl = QLabel(
+            "No hay perfiles guardados. Ajusta tus monitores y audio en Windows y guarda tu primera disposición.",
+            self._empty_prof_box,
+        )
+        self.empty_prof_lbl.setObjectName("Muted")
+        self.empty_prof_lbl.setWordWrap(True)
+        el.addWidget(self.empty_prof_lbl)
+        ebtns = QHBoxLayout()
+        ebtns.setSpacing(6)
+        self.btn_quick_capture_prof = QPushButton("Guardar disposición actual", self._empty_prof_box)
+        self.btn_quick_capture_prof.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_quick_capture_prof.setMinimumHeight(26)
+        self.btn_quick_capture_prof.clicked.connect(
+            lambda: self._on_quick_capture_profile() if self._on_quick_capture_profile else None
+        )
+        ebtns.addWidget(self.btn_quick_capture_prof, 1)
+        el.addLayout(ebtns)
+        pl.addWidget(self._empty_prof_box)
         vl.addWidget(prof_card, 1)
 
         hdr_card = QFrame(page)
@@ -559,17 +576,54 @@ class GamerHubWidget(QWidget):
         vl.addWidget(audio_card)
 
         self._tab_indices["display"] = self.stack.addWidget(page)
-        self._rebuild_display_nav_entries()
+        self.set_display_profiles([])
         self.set_hdr_monitors([])
 
+    def set_display_profiles(self, profiles: list[dict[str, object]], active_id: str = "") -> None:
+        self._profile_entries = [dict(p) for p in (profiles or []) if isinstance(p, dict)]
+        if active_id:
+            self._active_profile = active_id
+        for _pid, btn in self._profile_buttons:
+            self._pgrid.removeWidget(btn)
+            btn.hide()
+            btn.setParent(None)
+            btn.deleteLater()
+        self._profile_buttons.clear()
+
+        if not self._profile_entries:
+            self._empty_prof_box.show()
+            self.display_status_lbl.setText("Sin perfiles")
+        else:
+            self._empty_prof_box.hide()
+            if not self._is_switching_display and not self._active_profile:
+                self.display_status_lbl.setText(f"{len(self._profile_entries)} guardado(s)")
+            for idx, entry in enumerate(self._profile_entries[:6]):
+                pid = str(entry.get("id") or "")
+                pname = str(entry.get("name") or pid or f"Perfil {idx + 1}")
+                prefix = f"[{idx + 1}] " if idx < 5 else ""
+                btn = QPushButton(f"{prefix}{pname[:24]}", self._prof_card)
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                btn.setMinimumHeight(28)
+                btn.setEnabled(not self._is_switching_display)
+                btn.clicked.connect(lambda _=False, k=pid: self._on_select_profile(k))
+                self._pgrid.addWidget(btn, idx // 2, idx % 2)
+                self._profile_buttons.append((pid, btn))
+
+        self._rebuild_display_nav_entries()
+        self._refresh_focus_styles()
+
     def _rebuild_display_nav_entries(self) -> None:
-        entries: list[tuple[QPushButton, Callable[[], None]]] = [
-            (self.btn_tv_couch, lambda: self._on_select_profile("tv_couch")),
-            (self.btn_lg, lambda: self._on_select_profile("lg")),
-            (self.btn_sam, lambda: self._on_select_profile("samsung")),
-            (self.btn_dual, lambda: self._on_select_profile("dual")),
-            (self.btn_3mon, lambda: self._on_select_profile("desktop_3mon")),
-        ]
+        entries: list[tuple[QPushButton, Callable[[], None]]] = []
+        if self._profile_buttons:
+            for pid, btn in self._profile_buttons:
+                entries.append((btn, lambda k=pid: self._on_select_profile(k)))
+        else:
+            entries.append(
+                (
+                    self.btn_quick_capture_prof,
+                    lambda: self._on_quick_capture_profile() if self._on_quick_capture_profile else None,
+                )
+            )
         for btn, cb, _on in self._hdr_entries:
             entries.append((btn, cb))
         entries.extend(
@@ -583,6 +637,8 @@ class GamerHubWidget(QWidget):
         if self._current_tab == "display":
             self._nav_entries = entries
             self._nav_items = [b for b, _ in entries]
+            if self._focus_idx >= len(self._nav_entries):
+                self._focus_idx = 0
             if self._focus_idx >= len(entries):
                 self._focus_idx = 0
             self._refresh_focus_styles()
@@ -952,25 +1008,23 @@ class GamerHubWidget(QWidget):
 
     def set_display_switching(self, switching: bool) -> None:
         self._is_switching_display = bool(switching)
-        for btn in (self.btn_tv_couch, self.btn_3mon, self.btn_dual, self.btn_lg, self.btn_sam):
+        for _pid, btn in self._profile_buttons:
             btn.setEnabled(not self._is_switching_display)
         if self._is_switching_display:
             self.display_status_lbl.setText("Aplicando EDID...")
 
     def set_display_feedback(self, ok: bool, info: str) -> None:
         self._is_switching_display = False
-        for btn in (self.btn_tv_couch, self.btn_3mon, self.btn_dual, self.btn_lg, self.btn_sam):
+        for _pid, btn in self._profile_buttons:
             btn.setEnabled(True)
         if ok:
             self._active_profile = info
-            labels = {
-                "tv_couch": "Modo Sillón TV",
-                "desktop_3mon": "3 Monitores",
-                "dual": "Dual",
-                "lg": "LG 240Hz",
-                "samsung": "Samsung 200Hz",
-            }
-            self.display_status_lbl.setText(labels.get(info, info))
+            label = info
+            for entry in self._profile_entries:
+                if str(entry.get("id") or "") == info:
+                    label = str(entry.get("name") or info)
+                    break
+            self.display_status_lbl.setText(label[:26])
             self._refresh_focus_styles()
         else:
             self.display_status_lbl.setText(info[:26] if info else "Error")
@@ -1323,19 +1377,12 @@ class GamerHubWidget(QWidget):
                     f"QPushButton:hover {{ background-color: {surf_hover}; color: {text_p}; }}"
                 )
 
-        prof_map = {
-            self.btn_tv_couch: "tv_couch",
-            self.btn_3mon: "desktop_3mon",
-            self.btn_dual: "dual",
-            self.btn_lg: "lg",
-            self.btn_sam: "samsung",
-        }
+        prof_map = {btn: pid for pid, btn in self._profile_buttons}
 
         for idx, (btn, _) in enumerate(self._nav_entries):
             focused = idx == self._focus_idx
             is_active_prof = bool(self._active_profile and prof_map.get(btn) == self._active_profile)
             is_hdr_on = bool(btn.property("hdr_on"))
-            is_tv = btn is self.btn_tv_couch
             if btn is self.btn_m_play:
                 bdr = f"2px solid #FFFFFF" if focused else "none"
                 btn.setStyleSheet(
@@ -1344,7 +1391,7 @@ class GamerHubWidget(QWidget):
                     f"QPushButton:hover {{ background-color: {t.accent_hover if t else accent}; }}"
                 )
                 continue
-            pad = "6px 12px" if (is_tv or btn is self.btn_playnite) else "4px 8px"
+            pad = "6px 12px" if btn is self.btn_playnite else "4px 8px"
             if focused:
                 btn.setStyleSheet(
                     f"QPushButton {{ background-color: {accent_soft}; color: {text_p}; "
@@ -1352,7 +1399,7 @@ class GamerHubWidget(QWidget):
                     f"font-weight: 700; padding: {pad}; }}"
                     f"QPushButton:hover {{ background-color: {surf_hover}; }}"
                 )
-            elif is_active_prof or is_tv or is_hdr_on:
+            elif is_active_prof or is_hdr_on:
                 btn.setStyleSheet(
                     f"QPushButton {{ background-color: {accent_soft if is_hdr_on else surf}; color: {text_p}; "
                     f"border: 1px solid {accent}; border-radius: 9px; "
