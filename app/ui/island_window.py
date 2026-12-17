@@ -2405,16 +2405,32 @@ class IslandWindow(QWidget):
             pwd = dpapi_decrypt_b64(blob) if blob else ""
         return test_imap_connection(host, email_addr, pwd, port=port, provider=provider)
 
+    def _own_hwnds(self) -> set[int]:
+        own: set[int] = set()
+        for w in (self, self._settings_window, self._perf_overlay):
+            if w is not None:
+                try:
+                    own.add(int(w.winId()))
+                except Exception:
+                    pass
+        return own
+
     def _capture_external_foreground_hwnd(self) -> int:
+        own = self._own_hwnds()
         try:
             fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
-            self_hwnd = int(self.winId())
-            if fg and fg != self_hwnd:
+            if fg and fg not in own:
                 self._last_external_hwnd = fg
                 return fg
         except Exception:
             pass
-        return int(self._last_external_hwnd or 0)
+        if self._last_external_hwnd and self._last_external_hwnd not in own:
+            try:
+                if ctypes.windll.user32.IsWindow(wintypes.HWND(self._last_external_hwnd)):
+                    return int(self._last_external_hwnd)
+            except Exception:
+                pass
+        return 0
 
     def register_otp_paste_hotkey(self, hwnd: Optional[int] = None) -> tuple[bool, str]:
         target_hwnd = int(hwnd if hwnd is not None else self.winId())
@@ -2447,9 +2463,16 @@ class IslandWindow(QWidget):
         if parsed is None:
             return False, "Usa modificador + tecla (ej. Ctrl+Alt+Shift+V)"
         _mods, vk, canonical = parsed
+        prev_hotkey = self._otp_paste_hotkey
+        was_registered = self._otp_paste_hotkey_registered
         self._otp_paste_hotkey = canonical
-        self.storage.set_setting("otp_paste_hotkey", canonical)
         ok, msg = self.register_otp_paste_hotkey()
+        if vk != 0 and not ok and was_registered:
+            # Rollback para no perder un atajo que sí funcionaba si Windows rechazó el nuevo
+            self._otp_paste_hotkey = prev_hotkey
+            self.register_otp_paste_hotkey()
+            return False, f"{msg}; se mantuvo {prev_hotkey}"
+        self.storage.set_setting("otp_paste_hotkey", canonical)
         if vk == 0:
             return True, "Atajo desactivado"
         return ok, (f"Activo: {msg}" if ok else msg)
@@ -3327,22 +3350,24 @@ class IslandWindow(QWidget):
         cat = category or "info"
         if (self._gamer_isolated or self._gaming_mode_active) and cat not in ("gamepad", "display", "vram"):
             return
-        if self._paused_for_game or self._state in ("orb", "fullscreen_micro", "game_bar", "vram_alert"):
+        if self._paused_for_game or self._state in ("game_bar", "vram_alert"):
             return
+        if self._state in ("orb", "fullscreen_micro", "expanded", "quick_ask") and cat != "otp":
+            if self._state == "expanded" and self._hub_container is not None:
+                msg = f"{title} — {subtitle}" if subtitle else title
+                self._toast_banner.setText(msg)
+                self._toast_banner.setVisible(True)
+                QTimer.singleShot(duration_ms, lambda: self._hub_container and self._toast_banner.setVisible(False))
+            return
+        if cat == "otp" and self._state in ("expanded", "quick_ask", "orb", "fullscreen_micro"):
+            self._hide_all_child_widgets()
+
         self._toast_title = title
         self._toast_subtitle = subtitle
-        self._toast_category = category or "info"
+        self._toast_category = cat
         self._toast_badge = badge_text or ""
         self._toast_started_mono = time.monotonic()
         self._toast_duration_ms = max(1, int(duration_ms))
-        if self._state == "expanded" and self._hub_container is not None:
-            msg = f"{title} — {subtitle}" if subtitle else title
-            self._toast_banner.setText(msg)
-            self._toast_banner.setVisible(True)
-            QTimer.singleShot(duration_ms, lambda: self._hub_container and self._toast_banner.setVisible(False))
-            return
-        if self._state in ("expanded", "quick_ask"):
-            return
 
         self._compact_resizing = False
         self._collapse_snapshot = None
@@ -4741,9 +4766,9 @@ class IslandWindow(QWidget):
                 return
             if self._state == "toast" and self._toast_category == "otp" and self.otp_reader.has_active_otp:
                 target_hwnd = self._capture_external_foreground_hwnd()
-                self.otp_reader.paste_active_otp(target_hwnd=target_hwnd)
-                self._toast_timer.stop()
-                self.collapse()
+                if self.otp_reader.paste_active_otp(target_hwnd=target_hwnd):
+                    self._toast_timer.stop()
+                    self.collapse()
                 return
             if self._state in ("compact", "toast"):
                 if self._state == "compact" and self.media.snapshot.source != "none":

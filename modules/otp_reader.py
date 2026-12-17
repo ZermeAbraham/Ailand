@@ -215,6 +215,10 @@ _user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_in
 _user32.SendInput.restype = wintypes.UINT
 _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 _user32.SetForegroundWindow.restype = wintypes.BOOL
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = wintypes.SHORT
+_user32.IsWindow.argtypes = [wintypes.HWND]
+_user32.IsWindow.restype = wintypes.BOOL
 
 _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 _kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -398,20 +402,30 @@ def restore_clipboard_text_win32(prev_text: Optional[str]) -> bool:
 
 
 def send_ctrl_v_win32() -> bool:
-    """Inyecta Ctrl+V mediante SendInput nativo de Windows."""
-    inputs = (_INPUT * 4)()
-    seq = (
-        (_VK_CONTROL, 0),
-        (_VK_V, 0),
-        (_VK_V, _KEYEVENTF_KEYUP),
-        (_VK_CONTROL, _KEYEVENTF_KEYUP),
+    """Inyecta Ctrl+V mediante SendInput nativo liberando antes modificadores residuales."""
+    events: list[tuple[int, int]] = []
+    # Si el usuario aún sostiene Alt/Shift/Win tras pulsar el atajo, soltarlos antes de Ctrl+V
+    for mod_vk in (0x10, 0x12, 0x5B, 0x5C):  # VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN
+        try:
+            if int(_user32.GetAsyncKeyState(mod_vk)) & 0x8000:
+                events.append((mod_vk, _KEYEVENTF_KEYUP))
+        except Exception:
+            pass
+    events.extend(
+        (
+            (_VK_CONTROL, 0),
+            (_VK_V, 0),
+            (_VK_V, _KEYEVENTF_KEYUP),
+            (_VK_CONTROL, _KEYEVENTF_KEYUP),
+        )
     )
-    for i, (vk, flags) in enumerate(seq):
+    inputs = (_INPUT * len(events))()
+    for i, (vk, flags) in enumerate(events):
         inputs[i].type = _INPUT_KEYBOARD
         inputs[i].union.ki.wVk = vk
         inputs[i].union.ki.dwFlags = flags
-    sent = int(_user32.SendInput(4, inputs, ctypes.sizeof(_INPUT)))
-    return sent == 4
+    sent = int(_user32.SendInput(len(events), inputs, ctypes.sizeof(_INPUT)))
+    return sent == len(events)
 
 
 class OtpReader(QObject):
@@ -428,6 +442,7 @@ class OtpReader(QObject):
         self._target_hwnd: int = 0
         self._backup_clipboard: Optional[str] = None
         self._clipboard_dirty = False
+        self._paste_in_progress = False
 
         self._ttl_timer = QTimer(self)
         self._ttl_timer.setSingleShot(True)
@@ -493,13 +508,15 @@ class OtpReader(QObject):
     def paste_active_otp(self, target_hwnd: int = 0) -> bool:
         """Copia el OTP excluyendo historial Win+V, enfoca la ventana activa y pega Ctrl+V bajo acción del usuario."""
         code = self._active_code
-        if not code or self._suspended:
+        if not code or self._suspended or self._paste_in_progress:
             return False
 
-        self._ttl_timer.stop()
-        self._backup_clipboard = read_clipboard_text_win32()
+        backup = read_clipboard_text_win32()
         if not write_clipboard_excluded_from_history(code):
             return False
+        self._paste_in_progress = True
+        self._ttl_timer.stop()
+        self._backup_clipboard = backup
         self._clipboard_dirty = True
 
         fg_now = 0
@@ -508,7 +525,7 @@ class OtpReader(QObject):
         except Exception:
             fg_now = 0
 
-        eff_hwnd = int(target_hwnd or 0) or fg_now
+        eff_hwnd = int(target_hwnd or 0) or self._target_hwnd or fg_now
         if eff_hwnd and eff_hwnd != fg_now:
             try:
                 _user32.SetForegroundWindow(wintypes.HWND(eff_hwnd))
@@ -521,6 +538,7 @@ class OtpReader(QObject):
 
     def expire_and_wipe(self) -> None:
         self._ttl_timer.stop()
+        self._paste_in_progress = False
         if self._clipboard_dirty:
             try:
                 restore_clipboard_text_win32(self._backup_clipboard)

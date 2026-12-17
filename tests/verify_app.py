@@ -2633,6 +2633,7 @@ def test_otp_fase2_delivery_and_hotkey(tmp_dir: Path) -> None:
     p_off = parse_hotkey_spec("Desactivado")
     assert p_off == (0, 0, "Desactivado")
     assert parse_hotkey_spec("V") is None  # sin modificador no válido
+    assert parse_hotkey_spec("Ctrl+F²") is None  # dígito no ASCII rechazado
 
     # 2) Entrega en la isla, botón Pegar, nunca auto-pega y conserva exclusión Win+V + restauración
     st = StorageManager(tmp_dir / "fase2_otp.db")
@@ -2702,15 +2703,43 @@ def test_otp_fase2_delivery_and_hotkey(tmp_dir: Path) -> None:
         assert len(sent_ctrl_v) == 2
         assert read_clipboard_text_win32() == "previo_usuario_123"
 
-        # Atajo configurable en SettingsTab + persistencia
-        sw = island.open_settings_window(open_integrations=True)
+        # Doble clic / doble llamada en < 450ms no sobrescribe respaldo con el OTP ni lo deja en portapapeles
+        island.otp_reader.on_notification("YourPhone", "Enlace Móvil", "SMS", "Tu código OTP es 654321")
         QApplication.processEvents()
-        sw.settings_tab.otp_hotkey_combo.setCurrentText("Ctrl+Alt+Shift+P")
-        sw.settings_tab._save_otp_paste_hotkey()
-        assert st.get_setting("otp_paste_hotkey", "") == "Ctrl+Alt+Shift+P"
-        assert sw.settings_tab.sys_otp_hotkey_cap.text() == "Ctrl+Alt+Shift+P"
-        sw.close()
-        QApplication.processEvents()
+        assert island.otp_reader.paste_active_otp() is True
+        assert island.otp_reader.paste_active_otp() is False  # bloqueado mientras pegado en curso
+        t_dbl = time.monotonic()
+        while time.monotonic() - t_dbl < 0.65:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert read_clipboard_text_win32() == "previo_usuario_123"
+
+        # Atajo configurable en SettingsTab + rollback si Windows rechaza colisión
+        import ctypes as _ct
+
+        orig_reg = _ct.windll.user32.RegisterHotKey
+        orig_unreg = _ct.windll.user32.UnregisterHotKey
+        reg_result = {"ok": True}
+        _ct.windll.user32.RegisterHotKey = lambda *_a: reg_result["ok"]
+        _ct.windll.user32.UnregisterHotKey = lambda *_a: True
+        try:
+            sw = island.open_settings_window(open_integrations=True)
+            QApplication.processEvents()
+            sw.settings_tab.otp_hotkey_combo.setCurrentText("Ctrl+Alt+Shift+P")
+            sw.settings_tab._save_otp_paste_hotkey()
+            assert st.get_setting("otp_paste_hotkey", "") == "Ctrl+Alt+Shift+P"
+            assert sw.settings_tab.sys_otp_hotkey_cap.text() == "Ctrl+Alt+Shift+P"
+
+            reg_result["ok"] = False
+            sw.settings_tab.otp_hotkey_combo.setCurrentText("Ctrl+Alt+V")
+            sw.settings_tab._save_otp_paste_hotkey()
+            assert st.get_setting("otp_paste_hotkey", "") == "Ctrl+Alt+Shift+P"
+            assert sw.settings_tab.sys_otp_hotkey_cap.text() == "Ctrl+Alt+Shift+P"
+            sw.close()
+            QApplication.processEvents()
+        finally:
+            _ct.windll.user32.RegisterHotKey = orig_reg
+            _ct.windll.user32.UnregisterHotKey = orig_unreg
     finally:
         otp_mod.send_ctrl_v_win32 = orig_send
         restore_clipboard_text_win32(orig_clip)

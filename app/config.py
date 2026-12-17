@@ -184,7 +184,7 @@ def parse_hotkey_spec(spec: str) -> tuple[int, int, str] | None:
     elif ku in ("INSERT", "INS"):
         vk = 0x2D
         key_disp = "Insert"
-    elif ku.startswith("F") and ku[1:].isdigit():
+    elif ku.startswith("F") and ku[1:].isascii() and ku[1:].isdigit():
         fn = int(ku[1:])
         if 1 <= fn <= 12:
             vk = 0x70 + fn - 1

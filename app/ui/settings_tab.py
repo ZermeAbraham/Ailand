@@ -1505,15 +1505,17 @@ class SettingsTab(QWidget):
 
     def _save_otp_paste_hotkey(self) -> None:
         raw = self.otp_hotkey_combo.currentText().strip()
-        parsed = parse_hotkey_spec(raw)
-        if parsed is not None:
-            canonical = parsed[2]
-            self._otp_paste_hotkey = canonical
-            self.otp_hotkey_combo.setCurrentText(canonical)
-            if hasattr(self, "sys_otp_hotkey_cap"):
-                self.sys_otp_hotkey_cap.setText(canonical)
         if self._on_otp_paste_hotkey_changed is not None:
-            _ok, msg = self._on_otp_paste_hotkey_changed(raw)
+            ok, msg = self._on_otp_paste_hotkey_changed(raw)
+            if ok:
+                parsed = parse_hotkey_spec(raw)
+                canonical = parsed[2] if parsed is not None else "Desactivado"
+                self._otp_paste_hotkey = canonical
+                self.otp_hotkey_combo.setCurrentText(canonical)
+                if hasattr(self, "sys_otp_hotkey_cap"):
+                    self.sys_otp_hotkey_cap.setText(canonical)
+            else:
+                self.otp_hotkey_combo.setCurrentText(self._otp_paste_hotkey)
             self._on_toast("Atajo OTP", msg)
 
     def _current_imap_provider_and_host(self) -> tuple[str, str, int]:
