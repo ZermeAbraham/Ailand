@@ -2289,6 +2289,13 @@ def test_fase3_unrestricted_and_onboarding(tmp_dir: Path) -> None:
         assert hasattr(sw_int.settings_tab, "_otp_reader_sw")
         assert not sw_int.settings_tab._notif_listener_sw.isChecked()
         assert not sw_int.settings_tab._otp_reader_sw.isChecked()
+        assert sw_int.settings_tab.otp_win_badge.text() == "Desactivado"
+        sw_int.settings_tab._otp_reader_sw.setChecked(True)
+        QApplication.processEvents()
+        assert sw_int.settings_tab.otp_win_badge.text() == "Activo"
+        sw_int.settings_tab._otp_reader_sw.setChecked(False)
+        sw_int.settings_tab._notif_listener_sw.setChecked(False)
+        QApplication.processEvents()
         sw_int.close()
         QApplication.processEvents()
 
@@ -2322,6 +2329,144 @@ def test_fase3_unrestricted_and_onboarding(tmp_dir: Path) -> None:
     st_skip.close()
     st_save.close()
     print("[PASS] Fase 3: Uso sin restricciones, defaults regionales y onboarding omitible")
+
+
+def test_fase4_security_and_privacy(tmp_dir: Path) -> None:
+    import hashlib
+    import io
+    from app.services import updater_service as upd_mod
+    from app.services.gemini_service import GeminiService
+    from app.services.updater_service import UpdateInfo, UpdaterService, _verify_sha256_text, select_release_asset
+
+    # 1) Defaults seguros: auto_close_launchers=False, notif/OTP opt-in=False, auto_close_on_leave=True
+    st = StorageManager(db_path=tmp_dir / "fase4.db")
+    island = IslandWindow(st)
+    try:
+        assert island._auto_close_launchers is False
+        assert island._auto_close_on_leave is True
+        assert island.notifications.listener_enabled is False
+        assert island._otp_reader_enabled is False
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+
+    # 2) Migración automática de clave Gemini en texto plano -> DPAPI + almacenamiento cifrado
+    st_gem = StorageManager(db_path=tmp_dir / "fase4_gem.db")
+    old_env = (os.environ.pop("GEMINI_API_KEY", None), os.environ.pop("GOOGLE_API_KEY", None))
+    try:
+        st_gem.set_setting("gemini_api_key", "AIzaLegacyPlainExampleKey001")
+        gem = GeminiService(st_gem)
+        migrated_val = gem.get_api_key()
+        assert migrated_val == "AIzaLegacyPlainExampleKey001"
+        assert st_gem.get_setting("gemini_api_key", "") == ""
+        dpapi_blob = st_gem.get_setting("gemini_api_key_dpapi", "")
+        assert dpapi_blob and dpapi_blob != "AIzaLegacyPlainExampleKey001"
+        assert GeminiService(st_gem).get_api_key() == "AIzaLegacyPlainExampleKey001"
+
+        gem.set_api_key("AIzaNewDpapiExampleKey002")
+        assert st_gem.get_setting("gemini_api_key", "") == ""
+        assert gem.get_api_key() == "AIzaNewDpapiExampleKey002"
+    finally:
+        st_gem.close()
+        if old_env[0] is not None:
+            os.environ["GEMINI_API_KEY"] = old_env[0]
+        if old_env[1] is not None:
+            os.environ["GOOGLE_API_KEY"] = old_env[1]
+
+    # 3) Actualizador fail-closed: selección exacta de .sha256 y verificación estricta
+    chosen_no_sha, sha_no = select_release_asset(
+        [
+            {"name": "Ailand.exe", "browser_download_url": "https://example/Ailand.exe"},
+            {"name": "other_file.zip.sha256", "browser_download_url": "https://example/other_file.zip.sha256"},
+        ],
+        prefer_onefile_exe=True,
+    )
+    assert chosen_no_sha is not None and chosen_no_sha["name"] == "Ailand.exe"
+    assert sha_no == "", "No debe aceptar un .sha256 de otro archivo distinto"
+
+    chosen_sums, sha_sums = select_release_asset(
+        [
+            {"name": "Ailand-Windows.zip", "browser_download_url": "https://example/Ailand-Windows.zip"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://example/SHA256SUMS.txt"},
+        ],
+        prefer_onefile_exe=False,
+    )
+    assert chosen_sums is not None and sha_sums.endswith("SHA256SUMS.txt")
+
+    sample_bin = tmp_dir / "Ailand-Windows.zip"
+    payload_bytes = b"PK\x03\x04ailand-release-payload"
+    sample_bin.write_bytes(payload_bytes)
+    real_hex = hashlib.sha256(payload_bytes).hexdigest()
+    wrong_hex = "0" * 64
+
+    assert _verify_sha256_text(sample_bin, f"{real_hex}  release/Ailand-Windows.zip", "Ailand-Windows.zip")
+    assert _verify_sha256_text(sample_bin, real_hex, "Ailand-Windows.zip")
+    assert not _verify_sha256_text(sample_bin, "", "Ailand-Windows.zip")
+    assert not _verify_sha256_text(sample_bin, "sin hash valido", "Ailand-Windows.zip")
+    assert not _verify_sha256_text(sample_bin, f"{wrong_hex}  Ailand-Windows.zip", "Ailand-Windows.zip")
+    assert not _verify_sha256_text(sample_bin, f"{real_hex}  otro_archivo.zip", "Ailand-Windows.zip")
+
+    # Prueba completa de _download_worker fail-closed (sin URL SHA, error HTTP en SHA, mismatch y éxito)
+    class _FakeResp(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.headers = {"Content-Length": str(len(data))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.close()
+
+    orig_urlopen = upd_mod.urllib.request.urlopen
+    orig_get_bytes = upd_mod.http_get_bytes
+    try:
+        upd_mod.urllib.request.urlopen = lambda _req, timeout=45.0: _FakeResp(payload_bytes)
+        upd = UpdaterService()
+        ready_paths: list[str] = []
+        failed_msgs: list[str] = []
+        upd.download_ready.connect(lambda p: ready_paths.append(p))
+        upd.download_failed.connect(lambda m: failed_msgs.append(m))
+
+        # Caso A: sin sha256_url -> cancela
+        upd._download_worker(UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", "https://example/dl.zip", sha256_url=""))
+        QApplication.processEvents()
+        assert len(failed_msgs) == 1 and len(ready_paths) == 0
+
+        # Caso B: fallo HTTP al descargar SHA-256 -> cancela
+        def _fail_sha(*_a, **_kw):
+            raise upd_mod.HttpClientError(404, "Not Found")
+
+        upd_mod.http_get_bytes = _fail_sha
+        upd._download_worker(
+            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", "https://example/dl.zip", sha256_url="https://example/s.sha256")
+        )
+        QApplication.processEvents()
+        assert len(failed_msgs) == 2 and len(ready_paths) == 0
+
+        # Caso C: SHA-256 de otro archivo -> cancela
+        upd_mod.http_get_bytes = lambda *_a, **_kw: (200, f"{real_hex}  otro.zip".encode("utf-8"))
+        upd._download_worker(
+            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", "https://example/dl.zip", sha256_url="https://example/s.sha256")
+        )
+        QApplication.processEvents()
+        assert len(failed_msgs) == 3 and len(ready_paths) == 0
+
+        # Caso D: SHA-256 válido del archivo exacto -> aprueba
+        upd_mod.http_get_bytes = lambda *_a, **_kw: (200, f"{real_hex}  release/Ailand-Windows.zip".encode("utf-8"))
+        upd._download_worker(
+            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", "https://example/dl.zip", sha256_url="https://example/s.sha256")
+        )
+        QApplication.processEvents()
+        assert len(ready_paths) == 1 and Path(ready_paths[0]).exists()
+        Path(ready_paths[0]).unlink(missing_ok=True)
+    finally:
+        upd_mod.urllib.request.urlopen = orig_urlopen
+        upd_mod.http_get_bytes = orig_get_bytes
+
+    st.close()
+    print("[PASS] Fase 4: DPAPI Gemini, defaults seguros y actualizador SHA-256 fail-closed")
 
 
 def main() -> int:
@@ -2364,6 +2509,8 @@ def main() -> int:
         test_fase1_generic_display_profiles(tmp_dir)
         gc.collect()
         test_fase3_unrestricted_and_onboarding(tmp_dir)
+        gc.collect()
+        test_fase4_security_and_privacy(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")
