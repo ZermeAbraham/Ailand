@@ -1928,6 +1928,157 @@ def test_v35_final_touches(tmp_dir: Path) -> None:
     print("[PASS] v3.5.0: Háptica, Rebote, HDR, Launchers, Ondas FFT, Robot y OTP Windows-only")
 
 
+def test_fase0_music_pill_and_resize(tmp_dir: Path) -> None:
+    from app.services.download_monitor import DownloadProgress
+    from app.services.lyrics_service import LyricLine
+    from app.services.media_service import MediaSnapshot
+
+    # 1) Slider de intensidad (default 35%), parte superior oscura y aura discreta inferior
+    from app.glass import LiquidGlassRenderer
+
+    gl = LiquidGlassRenderer()
+    aura = extract_album_palette_and_wash(_generate_demo_artwork())
+    gl.set_album_aura(aura.primary, aura.secondary, aura.wash_pixmap, tertiary=aura.tertiary)
+
+    img_def = QImage(340, 46, QImage.Format.Format_ARGB32_Premultiplied)
+    img_def.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img_def)
+    gl.paint_island_shell(
+        painter=p,
+        rect=QRectF(6.0, 3.0, 328.0, 40.0),
+        radius=20.0,
+        theme=get_theme("album_aura"),
+        is_compact=True,
+        oled_mix=1.0,
+        audio_bass=0.80,
+        audio_mid=0.55,
+        audio_high=0.45,
+        audio_phase=1.2,
+        audio_reactive=True,
+        audio_intensity=0.35,
+    )
+    p.end()
+    top_lum = img_def.pixelColor(260, 8)
+    bot_lum = img_def.pixelColor(260, 37)
+    assert (top_lum.red() + top_lum.green() + top_lum.blue()) < 75, f"Parte superior debe seguir oscura: {top_lum}"
+    assert (bot_lum.red() + bot_lum.green() + bot_lum.blue()) >= (
+        top_lum.red() + top_lum.green() + top_lum.blue()
+    ), "El resplandor debe concentrarse en la franja inferior"
+
+    img_zero = QImage(340, 46, QImage.Format.Format_ARGB32_Premultiplied)
+    img_zero.fill(Qt.GlobalColor.transparent)
+    pz = QPainter(img_zero)
+    gl.paint_island_shell(
+        painter=pz,
+        rect=QRectF(6.0, 3.0, 328.0, 40.0),
+        radius=20.0,
+        theme=get_theme("album_aura"),
+        is_compact=True,
+        oled_mix=1.0,
+        audio_bass=0.90,
+        audio_mid=0.80,
+        audio_high=0.70,
+        audio_phase=1.2,
+        audio_reactive=True,
+        audio_intensity=0.0,
+    )
+    pz.end()
+    zero_bot = img_zero.pixelColor(260, 37)
+    assert (bot_lum.red() + bot_lum.green() + bot_lum.blue()) > (
+        zero_bot.red() + zero_bot.green() + zero_bot.blue()
+    ), "Con intensidad 35% debe ser más luminoso abajo que con intensidad 0%"
+
+    # 2) Slider en Settings + redimensionado por longitud de verso + aura continua durante compact_resize
+    st = StorageManager(db_path=tmp_dir / "fase0.db")
+    island = IslandWindow(st)
+    island.show()
+    QApplication.processEvents()
+    try:
+        assert island._music_aura_intensity == 35
+        sw = island.open_settings_window(open_integrations=False)
+        QApplication.processEvents()
+        assert sw.settings_tab.music_intensity_slider.value() == 35
+        sw.settings_tab.music_intensity_slider.setValue(68)
+        QApplication.processEvents()
+        assert island._music_aura_intensity == 68
+        assert int(st.get_setting("music_aura_intensity", -1)) == 68
+        sw.close()
+        QApplication.processEvents()
+
+        island.collapse()
+        _wait_morph(island)
+        if island._state == "toast":
+            island._end_toast()
+            _wait_morph(island)
+
+        snap = MediaSnapshot(
+            source="smtc",
+            app_name="Spotify",
+            title="Jigsaw Falling Into Place",
+            artist="Radiohead",
+            is_playing=True,
+            position_ms=100,
+            duration_ms=240000,
+        )
+        island.media.inject_preview(snap, _generate_demo_artwork())
+        island._active_lyrics = [
+            LyricLine(0, "Ya"),
+            LyricLine(2000, "Just as you take my hand"),
+            LyricLine(4000, "The beat goes round and round and I never really got it before"),
+        ]
+        # Incluso con descarga activa en segundo plano, la letra debe seguir redimensionando la píldora
+        island._active_download = DownloadProgress(
+            source="chrome",
+            name="archivo.zip",
+            progress=0.5,
+            downloaded_mb=50.0,
+            total_mb=100.0,
+            speed_mbps=12.5,
+            active=True,
+        )
+        island._oled_mix = 1.0
+        island._aura_bass = 0.6
+
+        island.media.seek_ms(150)
+        _wait_morph(island)
+        w_short = island._current_rect.width()
+
+        island.media.seek_ms(2100)
+        _wait_morph(island)
+        w_mid = island._current_rect.width()
+
+        captured_reactive: list[bool] = []
+        orig_paint_shell = island._glass.paint_island_shell
+
+        def _spy_paint_shell(*args, **kwargs):
+            if island._compact_resizing:
+                captured_reactive.append(bool(kwargs.get("audio_reactive", False)))
+            return orig_paint_shell(*args, **kwargs)
+
+        island._glass.paint_island_shell = _spy_paint_shell
+        island.media.seek_ms(4100)
+        assert island._compact_resizing and island._morph_kind == "compact_resize"
+        surf = QImage(island.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        surf.fill(Qt.GlobalColor.transparent)
+        sp = QPainter(surf)
+        island._paint_surface(sp, island.width(), island.height())
+        sp.end()
+        island._glass.paint_island_shell = orig_paint_shell
+
+        _wait_morph(island)
+        w_long = island._current_rect.width()
+
+        assert w_short < w_mid < w_long, f"Se esperaba w_short < w_mid < w_long, obtuvo {(w_short, w_mid, w_long)}"
+        assert captured_reactive and all(captured_reactive), (
+            f"aura_reactive debe mantenerse True durante compact_resize: {captured_reactive}"
+        )
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+    print("[PASS] Fase 0: Estética discreta oscura, slider intensidad, aura en resize y ancho dinámico por verso")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -1962,6 +2113,8 @@ def main() -> int:
         test_v341_fixes(tmp_dir)
         gc.collect()
         test_v35_final_touches(tmp_dir)
+        gc.collect()
+        test_fase0_music_pill_and_resize(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")
