@@ -111,11 +111,11 @@ HOTKEY_ID_SCREENSHOT = 1001    # Alt + Shift + S
 HOTKEY_ID_GEMINI_QUICK = 1003  # Ctrl + Alt + Espacio
 HOTKEY_ID_UI_MODE = 1004       # Ctrl + Alt + V (Completa <-> Minimalista)
 HOTKEY_ID_ORB_MODE = 1005      # Ctrl + Alt + S (Modo Bolita / Orb)
-HOTKEY_ID_DISP_1 = 1011        # Ctrl + Alt + Shift + 1 (Solo LG)
-HOTKEY_ID_DISP_2 = 1012        # Ctrl + Alt + Shift + 2 (Solo Samsung)
-HOTKEY_ID_DISP_3 = 1013        # Ctrl + Alt + Shift + 3 (Modo Sillón TV)
-HOTKEY_ID_DISP_4 = 1014        # Ctrl + Alt + Shift + 4 (Dual)
-HOTKEY_ID_DISP_5 = 1015        # Ctrl + Alt + Shift + 5 (3 Monitores)
+HOTKEY_ID_DISP_1 = 1011        # Ctrl + Alt + Shift + 1 (Perfil de pantalla 1)
+HOTKEY_ID_DISP_2 = 1012        # Ctrl + Alt + Shift + 2 (Perfil de pantalla 2)
+HOTKEY_ID_DISP_3 = 1013        # Ctrl + Alt + Shift + 3 (Perfil de pantalla 3)
+HOTKEY_ID_DISP_4 = 1014        # Ctrl + Alt + Shift + 4 (Perfil de pantalla 4)
+HOTKEY_ID_DISP_5 = 1015        # Ctrl + Alt + Shift + 5 (Perfil de pantalla 5)
 HOTKEY_ID_PERF_OVERLAY = 1016  # Ctrl + Alt + O (Overlay Rendimiento Adrenalin-lite)
 HOTKEY_ID_HDR_TOGGLE = 1017    # Ctrl + Alt + Shift + H (Alternar HDR Monitores)
 

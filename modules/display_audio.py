@@ -1,11 +1,11 @@
 """Módulo 4 de Ailand: gestor asíncrono de perfiles de pantalla y audio.
 
-Integra y evoluciona en Python puro (``ctypes`` + ``PySide6.QtCore``) la lógica
-de conmutación segura de topología Win32 de ``MonitorSwitch`` (``QueryDisplayConfig``
-/ ``SetDisplayConfig`` en cascada de 3 intentos, ``EnsurePrimary`` y verificación
-de disponibilidad de destino) junto con cambio automático del dispositivo de
-audio predeterminado vía COM ``IPolicyConfig::SetDefaultEndpoint`` tras esperar
-1500 ms a la negociación EDID HDMI/DisplayPort.
+Implementa conmutación segura de topología Win32 en Python puro (``ctypes`` +
+``PySide6.QtCore``) mediante ``QueryDisplayConfig`` / ``SetDisplayConfig`` en
+cascada de 3 intentos, ``EnsurePrimary`` y verificación de disponibilidad de
+destino, junto con cambio automático del dispositivo de audio predeterminado vía
+COM ``IPolicyConfig::SetDefaultEndpoint`` tras esperar 1500 ms a la negociación
+EDID HDMI/DisplayPort.
 """
 
 from __future__ import annotations
@@ -15,15 +15,13 @@ import json
 import logging
 import os
 import re
-import signal
 import struct
-import sys
-import winreg
+import uuid
 from ctypes import wintypes
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 log = logging.getLogger("ailand.display_audio")
 
@@ -31,23 +29,11 @@ log = logging.getLogger("ailand.display_audio")
 # Constantes de perfiles y temporización
 # ---------------------------------------------------------------------------
 
-PROFILE_LG = "lg"
-PROFILE_SAMSUNG = "samsung"
-PROFILE_TV = "tv_couch"
-PROFILE_DUAL = "dual"
-PROFILE_DESKTOP = "desktop_3mon"
-
-PROFILE_LABELS: dict[str, str] = {
-    PROFILE_LG: "Solo LG 240Hz",
-    PROFILE_SAMSUNG: "Solo Samsung 200Hz",
-    PROFILE_TV: "Modo Sillón TV",
-    PROFILE_DUAL: "Escritorio Dual",
-    PROFILE_DESKTOP: "Escritorio 3 Monitores",
+_LEGACY_MIGRATED_LABELS: dict[str, str] = {
+    "tv_couch": "TV",
+    "desktop_3mon": "3 Monitores",
+    "dual": "Dual",
 }
-
-
-def profile_display_label(profile_name: str) -> str:
-    return PROFILE_LABELS.get(profile_name, profile_name)
 
 
 _OLED_EXACT_TOKENS = (
@@ -113,13 +99,6 @@ def detect_screen_is_oled(screen_name: str = "", screen_model: str = "") -> tupl
 
 EDID_SETTLE_DELAY_MS = 1500
 TRANSIENT_RETRY_DELAY_MS = 1000
-
-_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_LEGACY_MONITORSWITCH_VAL = "MonitorSwitch"
-_DEFAULT_LEGACY_CMD = (
-    f'"{Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "MonitorSwitch" / "MonitorSwitch.exe"}" '
-    "--daemon --autolg --delay 3000"
-)
 
 # ---------------------------------------------------------------------------
 # Constantes y estructuras Win32 DisplayConfig (user32.dll)
@@ -539,17 +518,53 @@ def capture_active_displays() -> list[dict[str, object]]:
     ]
 
 
-def _monitor_matches_target(saved_mon: dict[str, object], device_path: str) -> bool:
-    hw_id = str(saved_mon.get("hw_id") or "").strip().lower()
-    saved_path = str(saved_mon.get("device_path") or "").strip().lower()
-    live_lower = (device_path or "").lower()
-    if not live_lower:
-        return False
-    if hw_id and hw_id in live_lower:
-        return True
-    if saved_path and saved_path == live_lower:
-        return True
-    return False
+def match_monitors_to_targets(
+    saved_monitors: list[dict[str, object]],
+    live_targets: list[dict[str, object]],
+) -> list[tuple[dict[str, object], dict[str, object]]]:
+    """Empareja monitores guardados con destinos físicos sin reutilizar ningún destino.
+
+    Paso 1: coincidencia exacta por ``device_path`` normalizado.
+    Paso 2: coincidencia por ``hw_id`` únicamente sobre destinos aún no asignados
+    (evita colisiones cuando hay dos monitores idénticos del mismo modelo).
+    """
+    used_keys: set[object] = set()
+    matched_by_idx: dict[int, dict[str, object]] = {}
+
+    # Paso 1: identificar por device_path exacto
+    for idx, mon in enumerate(saved_monitors):
+        saved_path = str(mon.get("device_path") or "").strip().lower()
+        if not saved_path:
+            continue
+        for target in live_targets:
+            t_key = target.get("key")
+            if t_key in used_keys:
+                continue
+            live_path = str(target.get("device_path") or "").strip().lower()
+            if live_path and live_path == saved_path:
+                matched_by_idx[idx] = target
+                used_keys.add(t_key)
+                break
+
+    # Paso 2: identificar restantes por hw_id sin repetir destino
+    for idx, mon in enumerate(saved_monitors):
+        if idx in matched_by_idx:
+            continue
+        hw_id = str(mon.get("hw_id") or "").strip().lower()
+        if not hw_id:
+            continue
+        for target in live_targets:
+            t_key = target.get("key")
+            if t_key in used_keys:
+                continue
+            t_hw = str(target.get("hw_id") or "").strip().lower()
+            live_path = str(target.get("device_path") or "").strip().lower()
+            if (t_hw and t_hw == hw_id) or (live_path and hw_id in live_path):
+                matched_by_idx[idx] = target
+                used_keys.add(t_key)
+                break
+
+    return [(saved_monitors[i], matched_by_idx[i]) for i in range(len(saved_monitors)) if i in matched_by_idx]
 
 
 def _is_topology_already_active(saved_monitors: list[dict[str, object]]) -> bool:
@@ -557,35 +572,36 @@ def _is_topology_already_active(saved_monitors: list[dict[str, object]]) -> bool
     if not ok or len(act_paths) != len(saved_monitors) or not saved_monitors:
         return False
 
-    matched = [False] * len(saved_monitors)
-    primary_idx = next(
-        (idx for idx, m in enumerate(saved_monitors) if m.get("primary")),
-        0,
-    )
-    primary_at_origin = False
-
+    live_targets: list[dict[str, object]] = []
     for p in act_paths:
-        _name, dev_path = _try_get_target_name(p.targetInfo.adapterId, int(p.targetInfo.id))
+        tid = int(p.targetInfo.id)
+        aid = p.targetInfo.adapterId
+        _name, dev_path = _try_get_target_name(aid, tid)
         if not dev_path:
             return False
+        live_targets.append(
+            {
+                "key": (int(aid.LowPart), int(aid.HighPart), tid),
+                "device_path": dev_path,
+                "hw_id": _extract_hw_id(dev_path),
+                "mode_idx": int(p.sourceInfo.modeInfoIdx),
+            }
+        )
 
-        found_idx = -1
-        for idx, m in enumerate(saved_monitors):
-            if not matched[idx] and _monitor_matches_target(m, dev_path):
-                found_idx = idx
-                break
-        if found_idx < 0:
-            return False
+    pairs = match_monitors_to_targets(saved_monitors, live_targets)
+    if len(pairs) != len(saved_monitors):
+        return False
 
-        matched[found_idx] = True
-        if found_idx == primary_idx:
-            midx = int(p.sourceInfo.modeInfoIdx)
-            if midx < len(act_modes):
-                unpacked = _unpack_source_mode(act_modes[midx])
-                if unpacked is not None and unpacked[2] == 0 and unpacked[3] == 0:
-                    primary_at_origin = True
+    primary_spec = next((m for m in saved_monitors if m.get("primary")), saved_monitors[0])
+    primary_target = next((t for m, t in pairs if m is primary_spec), None)
+    if primary_target is None:
+        return False
 
-    return all(matched) and primary_at_origin
+    midx = int(primary_target["mode_idx"])
+    if midx >= len(act_modes):
+        return False
+    unpacked = _unpack_source_mode(act_modes[midx])
+    return unpacked is not None and unpacked[2] == 0 and unpacked[3] == 0
 
 
 def _ensure_primary_monitor(primary_mon: dict[str, object]) -> int:
@@ -593,12 +609,24 @@ def _ensure_primary_monitor(primary_mon: dict[str, object]) -> int:
     if not ok:
         return rc
 
-    primary_mode_idx = _INVALID_MODE_IDX
+    live_targets: list[dict[str, object]] = []
     for p in act_paths:
-        _name, dev_path = _try_get_target_name(p.targetInfo.adapterId, int(p.targetInfo.id))
-        if _monitor_matches_target(primary_mon, dev_path):
-            primary_mode_idx = int(p.sourceInfo.modeInfoIdx)
-            break
+        tid = int(p.targetInfo.id)
+        aid = p.targetInfo.adapterId
+        _name, dev_path = _try_get_target_name(aid, tid)
+        live_targets.append(
+            {
+                "key": (int(aid.LowPart), int(aid.HighPart), tid),
+                "device_path": dev_path,
+                "hw_id": _extract_hw_id(dev_path),
+                "mode_idx": int(p.sourceInfo.modeInfoIdx),
+            }
+        )
+
+    pairs = match_monitors_to_targets([primary_mon], live_targets)
+    if not pairs:
+        return 0
+    primary_mode_idx = int(pairs[0][1]["mode_idx"])
 
     if primary_mode_idx >= len(act_modes):
         return 0
@@ -633,7 +661,7 @@ def _apply_display_topology(
     saved_monitors: list[dict[str, object]],
     force: bool = False,
 ) -> tuple[bool, int, str]:
-    """Aplica topología mediante cascada de 3 intentos (equivalente a MonitorSwitch)."""
+    """Aplica topología mediante cascada de 3 intentos sobre Win32 DisplayConfig."""
     if not saved_monitors:
         return False, 2, "Perfil sin monitores configurados."
 
@@ -644,38 +672,37 @@ def _apply_display_topology(
     if not ok_all:
         return False, rc_q, f"QueryDisplayConfig(QDC_ALL_PATHS) falló (rc={rc_q})"
 
-    target_paths: dict[int, str] = {}
+    targets_by_key: dict[tuple[int, int, int], dict[str, object]] = {}
     for p in all_paths:
         if not p.targetInfo.targetAvailable:
             continue
         tid = int(p.targetInfo.id)
-        if tid not in target_paths:
-            _name, dev_path = _try_get_target_name(p.targetInfo.adapterId, tid)
-            if dev_path:
-                target_paths[tid] = dev_path
+        aid = p.targetInfo.adapterId
+        t_key = (int(aid.LowPart), int(aid.HighPart), tid)
+        entry = targets_by_key.get(t_key)
+        if entry is None:
+            _name, dev_path = _try_get_target_name(aid, tid)
+            if not dev_path:
+                continue
+            entry = {
+                "key": t_key,
+                "device_path": dev_path,
+                "hw_id": _extract_hw_id(dev_path),
+                "paths": [],
+            }
+            targets_by_key[t_key] = entry
+        entry["paths"].append(p)
 
+    pairs = match_monitors_to_targets(saved_monitors, list(targets_by_key.values()))
     chosen_paths: list[_DISPLAYCONFIG_PATH_INFO] = []
     chosen_specs: list[dict[str, object]] = []
 
-    for idx, mon_spec in enumerate(saved_monitors):
+    for idx, (mon_spec, target) in enumerate(pairs):
         desired_source_id = idx
-        exact_match: Optional[_DISPLAYCONFIG_PATH_INFO] = None
-        fallback_match: Optional[_DISPLAYCONFIG_PATH_INFO] = None
-
-        for p in all_paths:
-            if not p.targetInfo.targetAvailable:
-                continue
-            dev_path = target_paths.get(int(p.targetInfo.id), "")
-            if not _monitor_matches_target(mon_spec, dev_path):
-                continue
-
-            if int(p.sourceInfo.id) == desired_source_id:
-                exact_match = p
-                break
-            if fallback_match is None:
-                fallback_match = p
-
-        picked = exact_match or fallback_match
+        t_paths = list(target.get("paths") or [])
+        picked = next((p for p in t_paths if int(p.sourceInfo.id) == desired_source_id), None)
+        if picked is None and t_paths:
+            picked = t_paths[0]
         if picked is not None:
             copied = _DISPLAYCONFIG_PATH_INFO()
             ctypes.memmove(
@@ -1162,52 +1189,42 @@ def set_default_audio_device(
 
 
 # ---------------------------------------------------------------------------
-# Integración opcional con el inicio del antiguo MonitorSwitch
+# DisplayAudioManager (QObject asíncrono y perfiles genéricos v2)
 # ---------------------------------------------------------------------------
 
 
-def is_legacy_monitorswitch_autostart_enabled() -> bool:
-    """Indica si MonitorSwitch.exe sigue registrado al inicio de Windows."""
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_READ) as key:
-            val, _ = winreg.QueryValueEx(key, _LEGACY_MONITORSWITCH_VAL)
-            return bool(str(val).strip())
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return False
+def _slugify_profile_id(name: str, used_ids: set[str]) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", (name or "").strip().lower()).strip("_")
+    if not base:
+        base = f"perfil_{uuid.uuid4().hex[:6]}"
+    cand = base
+    suffix = 2
+    while cand in used_ids:
+        cand = f"{base}_{suffix}"
+        suffix += 1
+    return cand
 
 
-def set_legacy_monitorswitch_autostart(enabled: bool) -> bool:
-    """Habilita o deshabilita el inicio automático del MonitorSwitch anterior."""
-    try:
-        with winreg.CreateKeyEx(
-            winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            if enabled:
-                winreg.SetValueEx(
-                    key, _LEGACY_MONITORSWITCH_VAL, 0, winreg.REG_SZ, _DEFAULT_LEGACY_CMD
-                )
-            else:
-                try:
-                    winreg.DeleteValue(key, _LEGACY_MONITORSWITCH_VAL)
-                except FileNotFoundError:
-                    pass
-        return True
-    except OSError as exc:
-        log.warning("No se pudo actualizar clave Run de MonitorSwitch: %s", exc)
-        return False
-
-
-# ---------------------------------------------------------------------------
-# DisplayAudioManager (QObject asíncrono)
-# ---------------------------------------------------------------------------
+def _friendly_legacy_name(raw_key: str, val: dict[str, object]) -> str:
+    explicit = str(val.get("name") or "").strip()
+    if explicit:
+        return explicit
+    low = raw_key.strip().lower()
+    if low in _LEGACY_MIGRATED_LABELS:
+        return _LEGACY_MIGRATED_LABELS[low]
+    mons = val.get("monitors")
+    if isinstance(mons, list) and len(mons) == 1 and isinstance(mons[0], dict):
+        mname = str(mons[0].get("name") or "").strip()
+        if mname:
+            return mname
+    return raw_key.strip() or "Perfil"
 
 
 class DisplayAudioManager(QObject):
-    """Gestor ligero y asíncrono de perfiles de monitores + audio predeterminado."""
+    """Gestor ligero y asíncrono de perfiles genéricos de monitores + audio predeterminado."""
 
     profile_switched = Signal(bool, str)
+    profiles_changed = Signal()
 
     def __init__(
         self,
@@ -1242,53 +1259,231 @@ class DisplayAudioManager(QObject):
     def is_switching(self) -> bool:
         return self._pending_profile_name is not None
 
-    def load_profiles(self) -> dict[str, dict[str, object]]:
+    def list_profile_entries(self) -> list[dict[str, object]]:
+        """Carga perfiles v2 ordenados, migrando automáticamente el formato JSON v1 sin pérdida."""
         if not self._profiles_path.exists():
-            return {}
+            return []
         try:
-            data = json.loads(self._profiles_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            raw = json.loads(self._profiles_path.read_text(encoding="utf-8"))
         except Exception as exc:
             log.warning("No se pudo leer %s: %s", self._profiles_path, exc)
-            return {}
+            return []
 
-    def save_profiles(self, profiles: dict[str, dict[str, object]]) -> None:
+        if not isinstance(raw, dict):
+            return []
+
+        entries: list[dict[str, object]] = []
+        used_ids: set[str] = set()
+        needs_migration = False
+
+        if isinstance(raw.get("profiles"), list):
+            for item in raw["profiles"]:
+                if not isinstance(item, dict):
+                    continue
+                pid = str(item.get("id") or "").strip()
+                pname = str(item.get("name") or pid or "Perfil").strip()
+                if not pid or pid in used_ids:
+                    pid = _slugify_profile_id(pname, used_ids)
+                used_ids.add(pid)
+                mons = list(item.get("monitors") or []) if isinstance(item.get("monitors"), list) else []
+                audio = item.get("audio") if isinstance(item.get("audio"), dict) else None
+                entries.append(
+                    {
+                        "id": pid,
+                        "name": pname,
+                        "monitors": mons,
+                        "audio": audio,
+                    }
+                )
+        else:
+            # Migración automática desde JSON legado v1 (diccionario plano clave -> {monitors, audio})
+            for k, v in raw.items():
+                if not isinstance(v, dict):
+                    continue
+                pid = str(k).strip()
+                if not pid or pid in used_ids:
+                    pid = _slugify_profile_id(str(k), used_ids)
+                used_ids.add(pid)
+                pname = _friendly_legacy_name(str(k), v)
+                mons = list(v.get("monitors") or []) if isinstance(v.get("monitors"), list) else []
+                audio = v.get("audio") if isinstance(v.get("audio"), dict) else None
+                entries.append(
+                    {
+                        "id": pid,
+                        "name": pname,
+                        "monitors": mons,
+                        "audio": audio,
+                    }
+                )
+            needs_migration = True
+
+        if needs_migration and entries:
+            self._write_v2(entries)
+        return entries
+
+    def _write_v2(self, entries: list[dict[str, object]]) -> None:
         self._profiles_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"version": 2, "profiles": entries}
         self._profiles_path.write_text(
-            json.dumps(profiles, indent=2, ensure_ascii=False),
+            json.dumps(payload, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
 
-    def list_profiles(self) -> list[str]:
-        return list(self.load_profiles().keys())
+    def save_profile_entries(self, entries: list[dict[str, object]]) -> None:
+        self._write_v2(entries)
+        self.profiles_changed.emit()
 
-    def get_profile(self, profile_name: str) -> Optional[dict[str, object]]:
-        return self.load_profiles().get(profile_name)
+    def load_profiles(self) -> dict[str, dict[str, object]]:
+        return {str(e["id"]): e for e in self.list_profile_entries()}
+
+    def save_profiles(self, profiles: dict[str, dict[str, object]]) -> None:
+        entries: list[dict[str, object]] = []
+        used_ids: set[str] = set()
+        if isinstance(profiles, dict) and isinstance(profiles.get("profiles"), list):
+            for item in profiles["profiles"]:
+                if isinstance(item, dict):
+                    pid = str(item.get("id") or _slugify_profile_id(str(item.get("name") or "perfil"), used_ids))
+                    used_ids.add(pid)
+                    entries.append(
+                        {
+                            "id": pid,
+                            "name": str(item.get("name") or pid),
+                            "monitors": list(item.get("monitors") or []),
+                            "audio": item.get("audio") if isinstance(item.get("audio"), dict) else None,
+                        }
+                    )
+        elif isinstance(profiles, dict):
+            for k, v in profiles.items():
+                if not isinstance(v, dict):
+                    continue
+                pid = str(v.get("id") or k).strip()
+                if not pid or pid in used_ids:
+                    pid = _slugify_profile_id(str(k), used_ids)
+                used_ids.add(pid)
+                entries.append(
+                    {
+                        "id": pid,
+                        "name": _friendly_legacy_name(str(k), v),
+                        "monitors": list(v.get("monitors") or []),
+                        "audio": v.get("audio") if isinstance(v.get("audio"), dict) else None,
+                    }
+                )
+        self.save_profile_entries(entries)
+
+    def list_profiles(self) -> list[str]:
+        return [str(e["id"]) for e in self.list_profile_entries()]
+
+    def get_profile(self, profile_id_or_name: str) -> Optional[dict[str, object]]:
+        needle = (profile_id_or_name or "").strip()
+        if not needle:
+            return None
+        entries = self.list_profile_entries()
+        for e in entries:
+            if str(e["id"]) == needle:
+                return e
+        low = needle.lower()
+        for e in entries:
+            if str(e["name"]).strip().lower() == low:
+                return e
+        return None
+
+    def get_profile_by_slot(self, slot_index: int) -> Optional[dict[str, object]]:
+        entries = self.list_profile_entries()
+        if 0 <= int(slot_index) < len(entries):
+            return entries[int(slot_index)]
+        return None
+
+    def profile_label(self, profile_id_or_name: str) -> str:
+        prof = self.get_profile(profile_id_or_name)
+        if prof is not None:
+            return str(prof.get("name") or profile_id_or_name)
+        return profile_id_or_name
+
+    def _resolve_audio_entry(self, audio_id: Optional[str]) -> Optional[dict[str, str]]:
+        if audio_id:
+            for dev in list_audio_devices():
+                if str(dev["id"]).lower() == audio_id.strip().lower():
+                    return {"id": str(dev["id"]), "name": str(dev["name"])}
+        return get_default_audio_device()
 
     def capture_profile(
         self,
         profile_name: str,
         audio_id: Optional[str] = None,
+        profile_id: Optional[str] = None,
     ) -> dict[str, object]:
-        """Captura monitores activos y audio actual/seleccionado al JSON local."""
+        """Guarda o actualiza un perfil con los monitores activos y salida de audio seleccionada."""
+        clean_name = (profile_name or "").strip() or "Mi perfil"
         monitors = capture_active_displays()
-        audio_entry: Optional[dict[str, str]] = None
-        if audio_id:
-            for dev in list_audio_devices():
-                if str(dev["id"]).lower() == audio_id.strip().lower():
-                    audio_entry = {"id": str(dev["id"]), "name": str(dev["name"])}
-                    break
-        if audio_entry is None:
-            audio_entry = get_default_audio_device()
+        audio_entry = self._resolve_audio_entry(audio_id)
 
-        profile = {
+        entries = self.list_profile_entries()
+        if profile_id:
+            for idx, existing in enumerate(entries):
+                if str(existing["id"]) == profile_id:
+                    updated = {
+                        "id": str(existing["id"]),
+                        "name": clean_name,
+                        "monitors": monitors,
+                        "audio": audio_entry,
+                    }
+                    entries[idx] = updated
+                    self.save_profile_entries(entries)
+                    return updated
+
+        used_ids = {str(e["id"]) for e in entries}
+        pid = _slugify_profile_id(clean_name, used_ids)
+        entry = {
+            "id": pid,
+            "name": clean_name,
             "monitors": monitors,
             "audio": audio_entry,
         }
-        profiles = self.load_profiles()
-        profiles[profile_name] = profile
-        self.save_profiles(profiles)
-        return profile
+        entries.append(entry)
+        self.save_profile_entries(entries)
+        return entry
+
+    def overwrite_profile(
+        self,
+        profile_id: str,
+        audio_id: Optional[str] = None,
+    ) -> Optional[dict[str, object]]:
+        """Sobrescribe monitores y audio de un perfil existente con la disposición actual."""
+        entries = self.list_profile_entries()
+        for idx, existing in enumerate(entries):
+            if str(existing["id"]) == profile_id:
+                monitors = capture_active_displays()
+                audio_entry = self._resolve_audio_entry(audio_id)
+                updated = {
+                    "id": str(existing["id"]),
+                    "name": str(existing["name"]),
+                    "monitors": monitors,
+                    "audio": audio_entry,
+                }
+                entries[idx] = updated
+                self.save_profile_entries(entries)
+                return updated
+        return None
+
+    def rename_profile(self, profile_id: str, new_name: str) -> bool:
+        clean = (new_name or "").strip()
+        if not clean:
+            return False
+        entries = self.list_profile_entries()
+        for e in entries:
+            if str(e["id"]) == profile_id:
+                e["name"] = clean
+                self.save_profile_entries(entries)
+                return True
+        return False
+
+    def delete_profile(self, profile_id: str) -> bool:
+        entries = self.list_profile_entries()
+        kept = [e for e in entries if str(e["id"]) != profile_id]
+        if len(kept) == len(entries):
+            return False
+        self.save_profile_entries(kept)
+        return True
 
     @Slot()
     def stop(self) -> None:
@@ -1306,33 +1501,25 @@ class DisplayAudioManager(QObject):
         self.stop()
         profile = self.get_profile(profile_name)
         if not profile or not profile.get("monitors"):
+            label = str(profile.get("name")) if profile else profile_name
             self.profile_switched.emit(
-                False, f"Perfil '{profile_name}' no encontrado o sin monitores."
+                False, f"Perfil '{label}' no encontrado o sin monitores."
             )
             return False
 
-        self._pending_profile_name = profile_name
+        self._pending_profile_name = str(profile.get("id") or profile_name)
         self._pending_profile_data = profile
         self._pending_force = bool(force)
         self._pending_attempt = 0
         QTimer.singleShot(0, self, self._execute_display_attempt)
         return True
 
-    @Slot()
-    def toggle_desktop_tv(self) -> bool:
-        """Alterna entre 'desktop_3mon' y 'tv_couch' según el estado actual."""
-        tv_prof = self.get_profile(PROFILE_TV)
-        if tv_prof and _is_topology_already_active(list(tv_prof.get("monitors") or [])):
-            return self.switch_profile(PROFILE_DESKTOP)
-        return self.switch_profile(PROFILE_TV)
-
     def detect_active_profile(self) -> str:
         """Identifica cuál de los perfiles guardados coincide con la topología activa."""
-        profiles = self.load_profiles()
-        for name in (PROFILE_TV, PROFILE_DESKTOP, PROFILE_DUAL, PROFILE_LG, PROFILE_SAMSUNG):
-            prof = profiles.get(name)
-            if prof and prof.get("monitors") and _is_topology_already_active(list(prof.get("monitors") or [])):
-                return name
+        for entry in self.list_profile_entries():
+            mons = list(entry.get("monitors") or [])
+            if mons and _is_topology_already_active(mons):
+                return str(entry["id"])
         return ""
 
     @staticmethod
@@ -1369,19 +1556,20 @@ class DisplayAudioManager(QObject):
             self._retry_timer.start(self._retry_delay_ms)
             return
 
-        profile_name = self._pending_profile_name
+        profile_label = str(self._pending_profile_data.get("name") or self._pending_profile_name)
         self.stop()
-        self.profile_switched.emit(False, f"{profile_name}: {msg}")
+        self.profile_switched.emit(False, f"{profile_label}: {msg}")
 
     @Slot()
     def _apply_pending_audio(self) -> None:
-        profile_name = self._pending_profile_name or ""
+        profile_id = self._pending_profile_name or ""
         profile_data = self._pending_profile_data
         self.stop()
 
-        if not profile_name or not profile_data:
+        if not profile_id or not profile_data:
             return
 
+        profile_label = str(profile_data.get("name") or profile_id)
         audio_info = profile_data.get("audio")
         if isinstance(audio_info, dict) and (audio_info.get("id") or audio_info.get("name")):
             ok, detail = set_default_audio_device(
@@ -1389,102 +1577,7 @@ class DisplayAudioManager(QObject):
                 fallback_name=str(audio_info.get("name") or ""),
             )
             if not ok:
-                self.profile_switched.emit(False, f"{profile_name}: {detail}")
+                self.profile_switched.emit(False, f"{profile_label}: {detail}")
                 return
 
-        self.profile_switched.emit(True, profile_name)
-
-
-# ---------------------------------------------------------------------------
-# Menú interactivo en consola (__main__)
-# ---------------------------------------------------------------------------
-
-
-def _print_system_snapshot(manager: DisplayAudioManager) -> None:
-    print("=== Estado actual de pantallas y audio ===")
-    for d in list_displays():
-        state = "ACTIVA" if d["active"] else "inactiva"
-        pri = " [PRINCIPAL]" if d["primary"] else ""
-        mode = (
-            f"{d['width']}x{d['height']}@{d['refresh_hz']}Hz ({d['x']},{d['y']})"
-            if d["active"]
-            else "sin señal activa"
-        )
-        print(f"  - [{state}] {d['name']} ({d['hw_id']}){pri} -> {mode}")
-
-    print("Dispositivos de reproducción:")
-    for a in list_audio_devices():
-        mark = " [PREDETERMINADO]" if a["is_default"] else ""
-        print(f"  - {a['name']}{mark}")
-
-    profiles = manager.load_profiles()
-    print(f"Perfiles JSON ({manager.profiles_path}): {list(profiles.keys()) or 'ninguno'}")
-    print(
-        f"MonitorSwitch.exe en inicio de Windows: "
-        f"{'ACTIVO' if is_legacy_monitorswitch_autostart_enabled() else 'desactivado'}"
-    )
-
-
-if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
-
-    app = QCoreApplication(sys.argv)
-    manager = DisplayAudioManager()
-    signal.signal(signal.SIGINT, lambda *_: app.quit())
-
-    if "--inspect" in sys.argv:
-        _print_system_snapshot(manager)
-        sys.exit(0)
-
-    def _on_switched(ok: bool, info: str) -> None:
-        print(f"[SIGNAL profile_switched] ok={ok}, detalle='{info}'")
-        app.quit()
-
-    manager.profile_switched.connect(_on_switched)
-    app.aboutToQuit.connect(manager.stop)
-
-    while True:
-        print("\n=== Ailand Display & Audio (Módulo 4) ===")
-        print("1. Ver monitores, audio y estado de MonitorSwitch")
-        print(f"2. Capturar configuración actual como '{PROFILE_DESKTOP}'")
-        print(f"3. Capturar configuración actual como '{PROFILE_TV}'")
-        print(f"4. Cambiar al perfil '{PROFILE_DESKTOP}'")
-        print(f"5. Cambiar al perfil '{PROFILE_TV}'")
-        print("6. Ver perfiles guardados en JSON")
-        print("7. Activar/desactivar inicio automático de MonitorSwitch.exe")
-        print("0. Salir")
-
-        try:
-            choice = input("Elige una opción: ").strip()
-        except EOFError:
-            break
-
-        if choice == "1":
-            _print_system_snapshot(manager)
-        elif choice == "2":
-            prof = manager.capture_profile(PROFILE_DESKTOP)
-            print(f"Guardado '{PROFILE_DESKTOP}': {len(prof['monitors'])} monitor(es), audio={prof['audio']}")
-        elif choice == "3":
-            prof = manager.capture_profile(PROFILE_TV)
-            print(f"Guardado '{PROFILE_TV}': {len(prof['monitors'])} monitor(es), audio={prof['audio']}")
-        elif choice in ("4", "5"):
-            target = PROFILE_DESKTOP if choice == "4" else PROFILE_TV
-            print(f"Aplicando '{target}' (1500 ms EDID antes de cambiar audio)...")
-            if manager.switch_profile(target):
-                app.exec()
-        elif choice == "6":
-            print(json.dumps(manager.load_profiles(), indent=2, ensure_ascii=False))
-        elif choice == "7":
-            cur = is_legacy_monitorswitch_autostart_enabled()
-            if set_legacy_monitorswitch_autostart(not cur):
-                print(
-                    f"Inicio de MonitorSwitch ahora: "
-                    f"{'ACTIVO' if not cur else 'DESACTIVADO'}"
-                )
-        elif choice == "0":
-            break
-        else:
-            print("Opción no válida.")
+        self.profile_switched.emit(True, profile_id)
