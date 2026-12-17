@@ -1745,7 +1745,9 @@ def test_v341_fixes(tmp_dir: Path) -> None:
     assert enc and dpapi_decrypt_b64(enc) == "clave-app-example-1234"
 
     otp_only = OtpReader()
-    assert otp_only.imap_watcher is None
+    assert otp_only.imap_watcher is not None
+    assert not otp_only.imap_watcher.is_running
+    assert not otp_only.imap_watcher.is_connected
     otp_only.shutdown()
 
     # 4) IslandWindow con OLED Dinámico: oled_mix=0 y windowOpacity=1.0 aunque esté dormido en monitor OLED
@@ -1912,10 +1914,11 @@ def test_v35_final_touches(tmp_dir: Path) -> None:
         island.collapse_game_bar()
         _wait_morph(island)
 
-        # Configuración: Integraciones sin IMAP y General con háptica + launchers
+        # Configuración: Integraciones con IMAP IDLE (sin cuenta activa por defecto) y General con háptica + launchers
         sw = island.open_settings_window(open_integrations=True)
         QApplication.processEvents()
-        assert not hasattr(sw.settings_tab, "otp_imap_status_lbl")
+        assert hasattr(sw.settings_tab, "otp_imap_status_lbl")
+        assert "Sin cuenta" in sw.settings_tab.otp_imap_status_lbl.text()
         assert hasattr(sw.settings_tab, "otp_win_badge")
         assert hasattr(sw.settings_tab, "_haptics_sw")
         assert hasattr(sw.settings_tab, "_launchers_sw")
@@ -2467,6 +2470,137 @@ def test_fase4_security_and_privacy(tmp_dir: Path) -> None:
     print("[PASS] Fase 4: DPAPI Gemini, defaults seguros y actualizador SHA-256 fail-closed")
 
 
+def test_otp_fase1_imap_idle(tmp_dir: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from modules.otp_reader import (
+        ImapOtpWatcher,
+        OtpReader,
+        _sanitize_imap_error,
+        dpapi_decrypt_b64,
+        is_imap_provider_available,
+        test_imap_connection,
+    )
+
+    # 1) Sin cuenta configurada no se abre ninguna conexión ni hilo
+    watcher = ImapOtpWatcher()
+    assert not watcher.is_running
+    assert not watcher.is_connected
+    watcher.configure(True, "imap.gmail.com", "", "", port=993, provider="gmail")
+    assert not watcher.is_running
+    watcher.stop()
+
+    # 2) Outlook bloqueado hasta implementar OAuth; contraseñas nunca en errores/logs
+    ok_out, msg_out = is_imap_provider_available("outlook", "outlook.office365.com")
+    assert not ok_out and "OAuth" in msg_out
+    ok_conn_out, msg_conn_out = test_imap_connection("outlook.office365.com", "user@outlook.com", "secret123", provider="outlook")
+    assert not ok_conn_out and "OAuth" in msg_conn_out
+    assert "SuperSecretPwd99" not in _sanitize_imap_error(RuntimeError("Fail SuperSecretPwd99 auth"), "SuperSecretPwd99")
+
+    # 3) Procesamiento de UIDs nuevos sin depender de UNSEEN, filtro >10 min y BODY.PEEK
+    now_dt = datetime.now(timezone.utc)
+    old_dt = now_dt - timedelta(minutes=25)
+    old_imap_date = old_dt.strftime("%d-%b-%Y %H:%M:%S +0000").encode("ascii")
+    new_imap_date = (now_dt - timedelta(seconds=12)).strftime("%d-%b-%Y %H:%M:%S +0000").encode("ascii")
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+
+        def uid(self, cmd, *args):
+            self.calls.append((cmd, *args))
+            if cmd == "SEARCH":
+                return ("OK", [b"10 11"])
+            if cmd == "FETCH":
+                uid_s = str(args[0])
+                spec = str(args[1])
+                if "HEADER.FIELDS" in spec:
+                    if uid_s == "10":
+                        hdr = b"Subject: Viejo codigo 111222\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                        return ("OK", [(b'10 (INTERNALDATE "' + old_imap_date + b'" BODY[HEADER.FIELDS (...)] {64}', hdr)])
+                    hdr = (
+                        b"Subject: Verificacion de acceso\r\n"
+                        b"Content-Type: multipart/alternative; boundary=\"bnd123\"\r\n"
+                    )
+                    return ("OK", [(b'11 (INTERNALDATE "' + new_imap_date + b'" BODY[HEADER.FIELDS (...)] {90}', hdr)])
+                if "BODY.PEEK[TEXT]" in spec:
+                    assert uid_s != "10", "No debe descargar cuerpo de correo > 10 min"
+                    body_bytes = (
+                        b"--bnd123\r\n"
+                        b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+                        b"<html><body><p>Tu c&oacute;digo de verificaci&oacute;n es <b>593-821</b>.</p></body></html>\r\n"
+                        b"--bnd123--\r\n"
+                    )
+                    return ("OK", [(b"11 (BODY[TEXT]<0> {140}", body_bytes)])
+            return ("NO", [])
+
+    reader = OtpReader()
+    detected: list[tuple[str, str, int]] = []
+    reader.otp_detected.connect(lambda c, s, h: detected.append((c, s, h)))
+    fake_conn = _FakeConn()
+    reader.imap_watcher._last_uid = 9
+    reader.imap_watcher._fetch_new_uids(fake_conn, "imap.gmail.com")
+    QApplication.processEvents()
+
+    assert detected and detected[-1][0] == "593821" and detected[-1][1] == "Gmail"
+    fetch_specs = [str(c[2]) for c in fake_conn.calls if c[0] == "FETCH"]
+    assert all("BODY.PEEK" in s for s in fetch_specs)
+    assert not any("UNSEEN" in str(c) for c in fake_conn.calls)
+    reader.shutdown()
+
+    # 4) Persistencia DPAPI en IslandWindow, UI en Ajustes/Onboarding y limpieza de cuenta (sin red real)
+    st = StorageManager(tmp_dir / "fase1_imap.db")
+    island = IslandWindow(st)
+    orig_connect = island.otp_reader.imap_watcher._connect_and_login
+    try:
+        assert not island.otp_reader.imap_watcher.is_running
+        # Guardar como Outlook debe rechazarse
+        island.configure_otp_imap({"enabled": True, "provider": "outlook", "host": "outlook.office365.com", "email": "a@outlook.com", "password": "abc"})
+        assert st.get_setting("otp_imap_enabled", False) is False
+        assert not island.otp_reader.imap_watcher.is_running
+
+        # Evitar socket real en test offline al activar cuenta válida
+        def _fake_connect(*_args, **_kwargs):
+            raise OSError("offline test")
+
+        island.otp_reader.imap_watcher._connect_and_login = _fake_connect
+        island.configure_otp_imap({"enabled": True, "provider": "gmail", "host": "imap.gmail.com", "port": 993, "email": "user@example.com", "password": "abcd efgh ijkl mnop"})
+        blob = st.get_setting("otp_imap_password_dpapi", "")
+        assert blob and blob != "abcd efgh ijkl mnop"
+        assert dpapi_decrypt_b64(blob) == "abcd efgh ijkl mnop"
+
+        # UI de Integraciones debe reflejar cuenta guardada sin exponer la contraseña
+        sw_imap = island.open_settings_window(open_integrations=True)
+        QApplication.processEvents()
+        assert sw_imap.settings_tab.imap_email_in.text() == "user@example.com"
+        assert sw_imap.settings_tab.imap_pass_in.text() == ""
+        assert sw_imap.settings_tab._imap_has_saved_password is True
+        sw_imap.settings_tab._clear_imap_config()
+        QApplication.processEvents()
+        sw_imap.close()
+        QApplication.processEvents()
+
+        assert st.get_setting("otp_imap_enabled", False) is False
+        assert st.get_setting("otp_imap_password_dpapi", "") == ""
+        assert not island.otp_reader.imap_watcher.is_running
+
+        # Onboarding paso 5 incluye IMAP opcional y sigue omitible
+        from app.ui.onboarding_dialog import OnboardingDialog
+
+        ob = OnboardingDialog(st, on_otp_imap_changed=island.configure_otp_imap, on_otp_imap_cleared=island.clear_otp_imap_account)
+        assert ob.stack.count() == 5
+        assert hasattr(ob, "ob_imap_provider") and hasattr(ob, "btn_ob_imap_test") and hasattr(ob, "btn_ob_imap_clear")
+        ob.skip_onboarding()
+        ob.close()
+        QApplication.processEvents()
+    finally:
+        island.otp_reader.imap_watcher._connect_and_login = orig_connect
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+        st.close()
+    print("[PASS] OTP Fase 1: IMAP IDLE, BODY.PEEK, filtro 10 min, Outlook bloqueado y DPAPI")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -2509,6 +2643,8 @@ def main() -> int:
         test_fase3_unrestricted_and_onboarding(tmp_dir)
         gc.collect()
         test_fase4_security_and_privacy(tmp_dir)
+        gc.collect()
+        test_otp_fase1_imap_idle(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

@@ -10,8 +10,11 @@ import html as _html_mod
 import imaplib
 import logging
 import re
+import select
+import socket
 import ssl
 import threading
+import time
 from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,13 +74,37 @@ _ALLOWED_AUMID_OR_APP = (
     "messages",
 )
 
+IMAP_UNAVAILABLE_PROVIDERS: dict[str, str] = {
+    "outlook": "Outlook / Hotmail retiró contraseñas por IMAP; requiere OAuth 2.0 (aún no disponible).",
+}
+
 IMAP_PRESETS: dict[str, tuple[str, str]] = {
     "gmail": ("Gmail (imap.gmail.com)", "imap.gmail.com"),
-    "outlook": ("Outlook / Hotmail (outlook.office365.com)", "outlook.office365.com"),
     "icloud": ("iCloud Mail (imap.mail.me.com)", "imap.mail.me.com"),
     "yahoo": ("Yahoo Mail (imap.mail.yahoo.com)", "imap.mail.yahoo.com"),
     "custom": ("Otro servidor IMAP", ""),
+    "outlook": ("Outlook / Hotmail (No disponible — requiere OAuth)", "outlook.office365.com"),
 }
+
+GMAIL_APP_PASSWORD_URL = "https://myaccount.google.com/apppasswords"
+
+
+def is_imap_provider_available(provider: str, host: str = "") -> tuple[bool, str]:
+    """Valida si el proveedor/host IMAP admite contraseña de aplicación sin OAuth."""
+    prov = (provider or "").strip().lower()
+    h = (host or "").strip().lower()
+    if prov in IMAP_UNAVAILABLE_PROVIDERS:
+        return False, IMAP_UNAVAILABLE_PROVIDERS[prov]
+    if "office365.com" in h or "outlook." in h or "hotmail." in h or "live.com" in h:
+        return False, IMAP_UNAVAILABLE_PROVIDERS["outlook"]
+    return True, ""
+
+
+def _sanitize_imap_error(exc: Exception, password: str = "") -> str:
+    msg = str(exc or "").strip()
+    if password and password in msg:
+        msg = msg.replace(password, "***")
+    return msg
 
 _BROWSER_EXES = {
     "chrome.exe",
@@ -407,8 +434,8 @@ class OtpReader(QObject):
         self._ttl_timer.setInterval(OTP_TTL_MS)
         self._ttl_timer.timeout.connect(self.expire_and_wipe)
 
-        # Modo solo lectura de notificaciones de Windows (sin cliente IMAP en segundo plano)
-        self.imap_watcher = None
+        self.imap_watcher = ImapOtpWatcher(parent=self)
+        self.imap_watcher.otp_email_arrived.connect(self._on_imap_email_arrived)
 
     @property
     def has_active_otp(self) -> bool:
@@ -426,8 +453,12 @@ class OtpReader(QObject):
         if sus:
             self.expire_and_wipe()
 
+    def notify_system_resume(self) -> None:
+        if self.imap_watcher is not None:
+            self.imap_watcher.notify_system_resume()
+
     def _on_imap_email_arrived(self, source_label: str, subject: str, body: str) -> None:
-        self.on_notification("imap_email", source_label, subject, body, require_login_foreground=True)
+        self.on_notification("imap_email", source_label, subject, body, require_login_foreground=False)
 
     def on_notification(
         self,
@@ -435,7 +466,7 @@ class OtpReader(QObject):
         app_name: str,
         title: str,
         body: str,
-        require_login_foreground: bool = True,
+        require_login_foreground: bool = False,
     ) -> Optional[str]:
         if self._suspended:
             return None
@@ -508,9 +539,12 @@ class OtpReader(QObject):
         email_addr: str,
         password: str,
         port: int = 993,
+        provider: str = "",
     ) -> None:
         if self.imap_watcher is not None:
-            self.imap_watcher.configure(enabled, host, email_addr, password, port=port)
+            self.imap_watcher.configure(
+                enabled, host, email_addr, password, port=port, provider=provider
+            )
 
     def shutdown(self) -> None:
         if self.imap_watcher is not None:
@@ -564,11 +598,79 @@ def _extract_email_body(msg: email.message.Message) -> str:
     return ""
 
 
-def test_imap_connection(host: str, email_addr: str, password: str, port: int = 993) -> tuple[bool, str]:
+def _parse_imap_message_age_seconds(
+    internaldate_raw: Optional[bytes],
+    date_hdr: str,
+    now_utc: Optional[datetime] = None,
+) -> Optional[float]:
+    """Devuelve antigüedad en segundos usando INTERNALDATE o Date header (sin descargar cuerpo)."""
+    ref = now_utc or datetime.now(timezone.utc)
+    if internaldate_raw:
+        try:
+            tt = imaplib.Internaldate2tuple(internaldate_raw)
+            if tt is not None:
+                ts = time.mktime(tt)
+                dt_int = datetime.fromtimestamp(ts, tz=timezone.utc)
+                return (ref - dt_int).total_seconds()
+        except Exception:
+            pass
+    if date_hdr:
+        try:
+            dt = email.utils.parsedate_to_datetime(date_hdr)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return (ref - dt.astimezone(timezone.utc)).total_seconds()
+        except Exception:
+            pass
+    return None
+
+
+def _extract_fetch_payload(fdata: object) -> bytes:
+    """Extrae el bloque de bytes principal de una respuesta IMAP FETCH."""
+    if not isinstance(fdata, (list, tuple)):
+        return b""
+    chunks: list[bytes] = []
+    for item in fdata:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            chunks.append(bytes(item[1]))
+    return b"\r\n".join(chunks)
+
+
+def _extract_internaldate_bytes(fdata: object) -> Optional[bytes]:
+    if not isinstance(fdata, (list, tuple)):
+        return None
+    for item in fdata:
+        head = item[0] if isinstance(item, tuple) and item else item
+        if isinstance(head, (bytes, bytearray)) and b"INTERNALDATE" in bytes(head).upper():
+            return bytes(head)
+    return None
+
+
+def _imap_source_label(host: str) -> str:
+    hl = (host or "").lower()
+    if "gmail" in hl:
+        return "Gmail"
+    if "mail.me.com" in hl or "icloud" in hl:
+        return "iCloud"
+    if "yahoo" in hl:
+        return "Yahoo"
+    return "Correo"
+
+
+def test_imap_connection(
+    host: str,
+    email_addr: str,
+    password: str,
+    port: int = 993,
+    provider: str = "",
+) -> tuple[bool, str]:
     """Prueba la conexión IMAP SSL sin marcar ni descargar correos."""
     h = (host or "").strip()
     u = (email_addr or "").strip()
     p = (password or "").strip()
+    ok_prov, prov_err = is_imap_provider_available(provider, h)
+    if not ok_prov:
+        return False, prov_err
     if not h or not u or not p:
         return False, "Completa servidor IMAP, correo y contraseña de aplicación."
     ctx = ssl.create_default_context()
@@ -580,11 +682,16 @@ def test_imap_connection(host: str, email_addr: str, password: str, port: int = 
         if typ != "OK":
             return False, "Autenticado, pero no se pudo abrir INBOX."
         count = data[0].decode("ascii", errors="ignore") if data and data[0] else "?"
-        return True, f"Conexión OK ({h} • {count} mensajes en INBOX)"
+        caps = {
+            (c.decode("ascii", "ignore") if isinstance(c, bytes) else str(c)).upper()
+            for c in getattr(conn, "capabilities", ())
+        }
+        idle_tag = "IDLE activo" if "IDLE" in caps else "sin IDLE"
+        return True, f"Conexión OK ({h} • {count} mensajes • {idle_tag})"
     except imaplib.IMAP4.error as exc:
-        return False, f"Credenciales o IMAP rechazados: {exc}"
+        return False, f"Credenciales o IMAP rechazados: {_sanitize_imap_error(exc, p)}"
     except Exception as exc:
-        return False, f"Error de red IMAP: {exc}"
+        return False, f"Error de red IMAP: {_sanitize_imap_error(exc, p)}"
     finally:
         if conn is not None:
             try:
@@ -594,26 +701,104 @@ def test_imap_connection(host: str, email_addr: str, password: str, port: int = 
 
 
 class ImapOtpWatcher(QObject):
-    """Consulta IMAP SSL solo cuando hay un navegador/login al frente y Desktop activo."""
+    """Cliente IMAP IDLE (RFC 2177) persistente en un hilo único; 0 conexiones sin cuenta."""
 
     otp_email_arrived = Signal(str, str, str)  # source_label, subject, body
+    status_changed = Signal(str, bool)  # status_text, is_connected
 
-    _POLL_MS = 7000
+    _IDLE_RENEW_SEC = 22 * 60  # < 29 min límite RFC 2177
+    _FALLBACK_WAIT_SEC = 15.0
+    _BACKOFF_STEPS = (2, 5, 15, 30, 60)
+    _MAX_EMAIL_AGE_SEC = 600.0
+    _MAX_BODY_BYTES = 32768
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
+        self._lock = threading.RLock()
+        self._wake_event = threading.Event()
+        self._stop_flag = False
         self._enabled = False
         self._suspended = False
+        self._provider = ""
         self._host = ""
         self._port = 993
         self._email = ""
         self._password = ""
-        self._busy = False
-        self._seen_uids: list[str] = []
+        self._config_gen = 0
+        self._force_reconnect = False
+        self._reset_backoff = False
+        self._last_uid = 0
+        self._uid_validity = ""
+        self._seen_uids: list[int] = []
+        self._thread: Optional[threading.Thread] = None
+        self._active_conn: Optional[imaplib.IMAP4_SSL] = None
+        self._connected = False
+        self._status_text = "Sin cuenta configurada"
 
-        self._timer = QTimer(self)
-        self._timer.setInterval(self._POLL_MS)
-        self._timer.timeout.connect(self._on_tick)
+    @property
+    def is_running(self) -> bool:
+        th = self._thread
+        return bool(th is not None and th.is_alive())
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    @property
+    def status_text(self) -> str:
+        return self._status_text
+
+    def _set_status(self, text: str, connected: bool) -> None:
+        clean = str(text or "").strip()
+        conn_b = bool(connected)
+        if clean != self._status_text or conn_b != self._connected:
+            self._status_text = clean
+            self._connected = conn_b
+            try:
+                self.status_changed.emit(clean, conn_b)
+            except RuntimeError:
+                pass
+
+    def _is_ready_locked(self) -> bool:
+        return bool(
+            not self._stop_flag
+            and self._enabled
+            and not self._suspended
+            and self._host
+            and self._email
+            and self._password
+        )
+
+    def _ensure_worker_locked(self) -> None:
+        if not self._is_ready_locked():
+            return
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._worker_loop,
+                name="AilandImapIdle",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _close_conn_quiet(self, conn: Optional[imaplib.IMAP4_SSL], send_logout: bool = False) -> None:
+        if conn is None:
+            return
+        if send_logout:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+        for attr in ("sock", "file"):
+            obj = getattr(conn, attr, None)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        try:
+            conn.shutdown()
+        except Exception:
+            pass
 
     def configure(
         self,
@@ -622,98 +807,372 @@ class ImapOtpWatcher(QObject):
         email_addr: str,
         password: str,
         port: int = 993,
+        provider: str = "",
     ) -> None:
-        self._enabled = bool(enabled)
-        self._host = (host or "").strip()
-        self._email = (email_addr or "").strip()
-        self._password = (password or "").strip()
-        self._port = max(1, int(port or 993))
-        self._seen_uids.clear()
-        self._sync_timer()
+        ok_prov, prov_err = is_imap_provider_available(provider, host)
+        with self._lock:
+            self._config_gen += 1
+            self._last_uid = 0
+            self._uid_validity = ""
+            self._seen_uids.clear()
+            self._force_reconnect = True
+            self._reset_backoff = True
+
+            if not ok_prov:
+                self._enabled = False
+                self._provider = (provider or "").strip().lower()
+                self._host = ""
+                self._email = ""
+                self._password = ""
+                self._stop_flag = False
+                self._wake_event.set()
+                self._close_conn_quiet(self._active_conn)
+                self._set_status(prov_err, False)
+                return
+
+            self._enabled = bool(enabled)
+            self._provider = (provider or "").strip().lower()
+            self._host = (host or "").strip()
+            self._email = (email_addr or "").strip()
+            self._password = (password or "").strip() if self._enabled else ""
+            self._port = max(1, int(port or 993))
+            self._stop_flag = False
+            self._wake_event.set()
+
+            if self._is_ready_locked():
+                self._set_status(f"Conectando a {self._host}...", False)
+                self._ensure_worker_locked()
+            else:
+                self._close_conn_quiet(self._active_conn)
+                if self._enabled and self._suspended:
+                    self._set_status("Pausado (Modo Juego)", False)
+                elif self._enabled:
+                    self._set_status("Completa correo y contraseña de aplicación", False)
+                else:
+                    self._set_status("Sin cuenta configurada", False)
 
     def set_suspended(self, suspended: bool) -> None:
-        self._suspended = bool(suspended)
-        self._sync_timer()
+        with self._lock:
+            sus = bool(suspended)
+            if sus == self._suspended:
+                return
+            self._suspended = sus
+            self._wake_event.set()
+            if sus:
+                self._close_conn_quiet(self._active_conn)
+                if self._enabled and self._host:
+                    self._set_status("Pausado (Modo Juego)", False)
+            elif self._is_ready_locked():
+                self._reset_backoff = True
+                self._set_status(f"Reconectando a {self._host}...", False)
+                self._ensure_worker_locked()
+
+    def notify_system_resume(self) -> None:
+        """Fuerza reconexión inmediata tras suspensión de Windows o cambio de red."""
+        with self._lock:
+            if not self._is_ready_locked():
+                return
+            self._force_reconnect = True
+            self._reset_backoff = True
+            self._wake_event.set()
+            self._close_conn_quiet(self._active_conn)
+            self._ensure_worker_locked()
 
     def stop(self) -> None:
-        self._enabled = False
-        self._timer.stop()
+        with self._lock:
+            self._stop_flag = True
+            self._enabled = False
+            if self._password:
+                self._password = ""
+            self._wake_event.set()
+            conn = self._active_conn
+            th = self._thread
+        self._close_conn_quiet(conn)
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.8)
+        self._set_status("Desconectado", False)
 
-    def _sync_timer(self) -> None:
-        ready = bool(self._enabled and not self._suspended and self._host and self._email and self._password)
-        if ready:
-            if not self._timer.isActive():
-                self._timer.start()
-        else:
-            self._timer.stop()
+    def _connect_and_login(self, host: str, port: int, user: str, pwd: str) -> imaplib.IMAP4_SSL:
+        ctx = ssl.create_default_context()
+        conn = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=15)
+        raw_sock = getattr(conn, "sock", None)
+        if raw_sock is not None:
+            try:
+                raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
+        conn.login(user, pwd)
+        typ, _ = conn.select("INBOX", readonly=True)
+        if typ != "OK":
+            raise imaplib.IMAP4.error("No se pudo abrir INBOX en modo solo lectura")
+        return conn
 
-    def _on_tick(self) -> None:
-        if self._busy or self._suspended or not self._enabled:
-            return
-        allowed_fg, _ = is_browser_or_login_foreground()
-        if not allowed_fg:
-            return
-        self._busy = True
-        threading.Thread(target=self._poll_worker, daemon=True).start()
-
-    def _poll_worker(self) -> None:
-        conn = None
+    def _read_uidvalidity_and_uidnext(self, conn: imaplib.IMAP4_SSL) -> tuple[str, int]:
+        uidv = ""
+        uidnext = 0
         try:
-            ctx = ssl.create_default_context()
-            conn = imaplib.IMAP4_SSL(self._host, self._port, ssl_context=ctx, timeout=6)
-            conn.login(self._email, self._password)
-            typ, _ = conn.select("INBOX", readonly=True)
-            if typ != "OK":
-                return
-            typ, data = conn.uid("SEARCH", None, "UNSEEN")
-            if typ != "OK" or not data or not data[0]:
-                return
-            uids = [u.decode("ascii", errors="ignore") for u in data[0].split()]
-            recent = uids[-3:]
-            now_utc = datetime.now(timezone.utc)
-            for uid in recent:
-                if not uid or uid in self._seen_uids:
+            _t, vdata = conn.response("UIDVALIDITY")
+            if vdata and vdata[0]:
+                uidv = vdata[0].decode("ascii", errors="ignore").strip()
+        except Exception:
+            pass
+        try:
+            _t, ndata = conn.response("UIDNEXT")
+            if ndata and ndata[0]:
+                uidnext = int(ndata[0].decode("ascii", errors="ignore").strip())
+        except Exception:
+            pass
+        return uidv, uidnext
+
+    def _mark_uid_seen(self, uid_int: int) -> bool:
+        if uid_int in self._seen_uids:
+            return False
+        self._seen_uids.append(uid_int)
+        if len(self._seen_uids) > 64:
+            self._seen_uids.pop(0)
+        return True
+
+    def _sync_mailbox_baseline(self, conn: imaplib.IMAP4_SSL, host: str) -> None:
+        uidv, uidnext = self._read_uidvalidity_and_uidnext(conn)
+        if uidv and uidv != self._uid_validity:
+            self._uid_validity = uidv
+            self._last_uid = 0
+            self._seen_uids.clear()
+
+        if self._last_uid == 0:
+            if uidnext > 1:
+                max_uid = uidnext - 1
+            else:
+                typ, data = conn.uid("SEARCH", None, "ALL")
+                max_uid = 0
+                if typ == "OK" and data and data[0]:
+                    nums = [int(x) for x in data[0].split() if x.isdigit()]
+                    if nums:
+                        max_uid = max(nums)
+            # Revisar solo los últimos 2 mensajes por si llegó un OTP segundos antes de conectar
+            self._last_uid = max(0, max_uid - 2)
+        self._fetch_new_uids(conn, host)
+
+    def _fetch_new_uids(self, conn: imaplib.IMAP4_SSL, host: str) -> None:
+        start_uid = max(1, self._last_uid + 1)
+        typ, data = conn.uid("SEARCH", None, f"UID {start_uid}:*")
+        if typ != "OK" or not data or not data[0]:
+            return
+        uids = sorted(
+            int(tok)
+            for tok in data[0].split()
+            if tok.isdigit() and int(tok) > self._last_uid
+        )
+        if not uids:
+            return
+        self._last_uid = max(self._last_uid, uids[-1])
+        for uid_int in uids[-5:]:
+            if not self._mark_uid_seen(uid_int):
+                continue
+            self._process_single_uid(conn, uid_int, host)
+
+    def _process_single_uid(self, conn: imaplib.IMAP4_SSL, uid_int: int, host: str) -> None:
+        uid_s = str(uid_int)
+        ftyp, hdata = conn.uid(
+            "FETCH",
+            uid_s,
+            "(INTERNALDATE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)])",
+        )
+        if ftyp != "OK" or not hdata:
+            return
+        hdr_bytes = _extract_fetch_payload(hdata)
+        if not hdr_bytes:
+            return
+        hdr_msg = email.message_from_bytes(hdr_bytes)
+        age_sec = _parse_imap_message_age_seconds(
+            _extract_internaldate_bytes(hdata),
+            hdr_msg.get("Date", ""),
+        )
+        if age_sec is not None and age_sec > self._MAX_EMAIL_AGE_SEC:
+            return
+
+        subject = _decode_mime_header(hdr_msg.get("Subject", ""))
+        body = ""
+        btyp, bdata = conn.uid(
+            "FETCH",
+            uid_s,
+            f"(BODY.PEEK[TEXT]<0.{self._MAX_BODY_BYTES}>)",
+        )
+        if btyp == "OK" and bdata:
+            text_bytes = _extract_fetch_payload(bdata)
+            if text_bytes:
+                full_partial = hdr_bytes.rstrip(b"\r\n") + b"\r\n\r\n" + text_bytes
+                body = _extract_email_body(email.message_from_bytes(full_partial))
+
+        if extract_otp_code(subject, body):
+            label = _imap_source_label(host)
+            self.otp_email_arrived.emit(label, subject, body)
+
+    def _idle_step(self, conn: imaplib.IMAP4_SSL, gen: int) -> str:
+        caps = {
+            (c.decode("ascii", "ignore") if isinstance(c, bytes) else str(c)).upper()
+            for c in getattr(conn, "capabilities", ())
+        }
+        raw_sock = getattr(conn, "sock", None)
+        if "IDLE" not in caps or raw_sock is None or not hasattr(conn, "_new_tag"):
+            deadline = time.monotonic() + self._FALLBACK_WAIT_SEC
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if (
+                        self._stop_flag
+                        or not self._enabled
+                        or self._suspended
+                        or self._force_reconnect
+                        or self._config_gen != gen
+                    ):
+                        return "wake"
+                self._wake_event.wait(timeout=0.5)
+                self._wake_event.clear()
+            conn.noop()
+            return "renew"
+
+        tag = conn._new_tag()
+        conn.send(tag + b" IDLE\r\n")
+
+        # Esperar confirmación '+' del servidor antes de entrar en espera pasiva
+        ack_deadline = time.monotonic() + 8.0
+        while time.monotonic() < ack_deadline:
+            pending = getattr(raw_sock, "pending", lambda: 0)()
+            if pending <= 0:
+                readable, _, _ = select.select([raw_sock], [], [], 1.0)
+                if not readable:
+                    with self._lock:
+                        if (
+                            self._stop_flag
+                            or not self._enabled
+                            or self._suspended
+                            or self._force_reconnect
+                            or self._config_gen != gen
+                        ):
+                            try:
+                                conn.send(b"DONE\r\n")
+                            except Exception:
+                                pass
+                            return "wake"
                     continue
-                self._seen_uids.append(uid)
-                if len(self._seen_uids) > 64:
-                    self._seen_uids.pop(0)
-                ftyp, fdata = conn.uid("FETCH", uid, "(BODY.PEEK[])")
-                if ftyp != "OK" or not fdata:
+            line = conn.readline()
+            if not line:
+                raise EOFError("Conexión IMAP cerrada durante IDLE")
+            if line.startswith(b"+"):
+                break
+            if line.startswith(tag):
+                raise imaplib.IMAP4.error("El servidor rechazó IDLE")
+
+        idle_deadline = time.monotonic() + self._IDLE_RENEW_SEC
+        reason = "renew"
+        while time.monotonic() < idle_deadline:
+            with self._lock:
+                if (
+                    self._stop_flag
+                    or not self._enabled
+                    or self._suspended
+                    or self._force_reconnect
+                    or self._config_gen != gen
+                ):
+                    reason = "wake"
+                    break
+            pending = getattr(raw_sock, "pending", lambda: 0)()
+            if pending <= 0:
+                readable, _, _ = select.select([raw_sock], [], [], 1.0)
+                if not readable:
                     continue
-                raw_bytes = b""
-                for item in fdata:
-                    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
-                        raw_bytes = bytes(item[1])
+            line = conn.readline()
+            if not line:
+                raise EOFError("Conexión IMAP cerrada en IDLE")
+            up = line.upper()
+            if up.startswith(b"* BYE"):
+                raise EOFError("Servidor cerró sesión IMAP (BYE)")
+            if up.startswith(b"* ") and (b" EXISTS" in up or b" RECENT" in up or b" FETCH" in up):
+                reason = "activity"
+                break
+
+        conn.send(b"DONE\r\n")
+        done_deadline = time.monotonic() + 8.0
+        while time.monotonic() < done_deadline:
+            line = conn.readline()
+            if not line:
+                raise EOFError("Conexión IMAP cerrada tras DONE")
+            if line.startswith(tag):
+                break
+        return reason
+
+    def _worker_loop(self) -> None:
+        backoff_idx = 0
+        while True:
+            with self._lock:
+                if not self._is_ready_locked():
+                    self._active_conn = None
+                    return
+                gen = self._config_gen
+                host = self._host
+                port = self._port
+                user = self._email
+                pwd = self._password
+                self._force_reconnect = False
+                if self._reset_backoff:
+                    backoff_idx = 0
+                    self._reset_backoff = False
+                self._wake_event.clear()
+
+            conn: Optional[imaplib.IMAP4_SSL] = None
+            auth_failed = False
+            try:
+                conn = self._connect_and_login(host, port, user, pwd)
+                with self._lock:
+                    if self._stop_flag or not self._enabled or self._suspended or self._config_gen != gen:
+                        self._close_conn_quiet(conn, send_logout=True)
+                        continue
+                    self._active_conn = conn
+                backoff_idx = 0
+                self._set_status(f"Conectado (IDLE) • {host}", True)
+                self._sync_mailbox_baseline(conn, host)
+
+                while True:
+                    with self._lock:
+                        if (
+                            self._stop_flag
+                            or not self._enabled
+                            or self._suspended
+                            or self._force_reconnect
+                            or self._config_gen != gen
+                        ):
+                            break
+                    outcome = self._idle_step(conn, gen)
+                    if outcome == "wake":
                         break
-                if not raw_bytes:
+                    self._fetch_new_uids(conn, host)
+            except imaplib.IMAP4.error as exc:
+                safe_err = _sanitize_imap_error(exc, pwd)
+                log.info("IMAP OTP error: %s", safe_err)
+                auth_failed = "AUTH" in safe_err.upper() or "LOGIN" in safe_err.upper() or "CRED" in safe_err.upper()
+                self._set_status(
+                    "Credenciales rechazadas en IMAP" if auth_failed else f"Error IMAP: {safe_err[:80]}",
+                    False,
+                )
+            except Exception as exc:
+                safe_err = _sanitize_imap_error(exc, pwd)
+                log.debug("IMAP OTP reconectando: %s", safe_err)
+                with self._lock:
+                    if self._is_ready_locked():
+                        self._set_status("Reconectando IMAP...", False)
+            finally:
+                with self._lock:
+                    if self._active_conn is conn:
+                        self._active_conn = None
+                self._close_conn_quiet(conn, send_logout=False)
+
+            with self._lock:
+                if not self._is_ready_locked():
+                    return
+                if self._force_reconnect or self._config_gen != gen:
                     continue
-                msg = email.message_from_bytes(raw_bytes)
-                date_hdr = msg.get("Date", "")
-                if date_hdr:
-                    try:
-                        dt = email.utils.parsedate_to_datetime(date_hdr)
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=timezone.utc)
-                        age_sec = (now_utc - dt.astimezone(timezone.utc)).total_seconds()
-                        if age_sec > 600:
-                            continue
-                    except Exception:
-                        pass
-                subject = _decode_mime_header(msg.get("Subject", ""))
-                body = _extract_email_body(msg)
-                if extract_otp_code(subject, body):
-                    label = "Correo"
-                    if "gmail" in self._host.lower():
-                        label = "Gmail"
-                    elif "office365" in self._host.lower() or "outlook" in self._host.lower():
-                        label = "Outlook"
-                    self.otp_email_arrived.emit(label, subject, body)
-        except Exception as exc:
-            log.debug("ImapOtpWatcher poll omitido: %s", exc)
-        finally:
-            if conn is not None:
-                try:
-                    conn.logout()
-                except Exception:
-                    pass
-            self._busy = False
+
+            wait_s = 60 if auth_failed else self._BACKOFF_STEPS[min(backoff_idx, len(self._BACKOFF_STEPS) - 1)]
+            backoff_idx = min(backoff_idx + 1, len(self._BACKOFF_STEPS) - 1)
+            self._wake_event.wait(timeout=wait_s)
+            self._wake_event.clear()

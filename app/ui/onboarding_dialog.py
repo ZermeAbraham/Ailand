@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QPixmap, QStandardItemModel
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -17,22 +18,33 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from app.config import APP_VERSION, resource_path
+from app.crypto import dpapi_encrypt_b64
 from app.icons import draw_icon_pixmap
 from app.services.converter_service import SUPPORTED_CURRENCIES, detect_system_currency
 from app.services.system_monitor import is_startup_enabled, set_startup_enabled
 from app.services.weather_service import default_city_from_locale
 from app.storage import StorageManager
 from modules.display_audio import list_displays
+from modules.otp_reader import (
+    GMAIL_APP_PASSWORD_URL,
+    IMAP_PRESETS,
+    IMAP_UNAVAILABLE_PROVIDERS,
+    is_imap_provider_available,
+    test_imap_connection,
+)
 
 
 class OnboardingDialog(QDialog):
     """Asistente inicial de 5 pasos (todos opcionales y omitibles)."""
+
+    _imap_test_done = Signal(bool, str)
 
     def __init__(
         self,
@@ -42,6 +54,8 @@ class OnboardingDialog(QDialog):
         gemini=None,
         display_audio=None,
         on_privacy_changed: Optional[Callable[[bool, bool], None]] = None,
+        on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
+        on_otp_imap_cleared: Optional[Callable[[], None]] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -51,6 +65,11 @@ class OnboardingDialog(QDialog):
         self._gemini = gemini
         self._display_audio = display_audio
         self._on_privacy_changed = on_privacy_changed
+        self._on_otp_imap_changed = on_otp_imap_changed
+        self._on_otp_imap_cleared = on_otp_imap_cleared
+        self._imap_testing = False
+        self._imap_cleared = False
+        self._imap_test_done.connect(self._on_ob_imap_test_finished)
         self._initial_startup = is_startup_enabled()
         self._selected_city: Optional[dict] = None
 
@@ -422,16 +441,23 @@ class OnboardingDialog(QDialog):
         self.stack.addWidget(page)
 
     def _build_step_privacy(self, parent: QWidget) -> None:
-        page = QWidget(parent)
+        scroll = QScrollArea(parent)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setAutoFillBackground(False)
+
+        page = QWidget()
+        page.setStyleSheet("background: transparent;")
         vl = QVBoxLayout(page)
-        vl.setContentsMargins(0, 4, 0, 0)
-        vl.setSpacing(10)
+        vl.setContentsMargins(0, 2, 4, 2)
+        vl.setSpacing(8)
 
         box = QFrame(page)
         box.setObjectName("TipCard")
         bl = QVBoxLayout(box)
-        bl.setContentsMargins(12, 12, 12, 12)
-        bl.setSpacing(8)
+        bl.setContentsMargins(12, 10, 12, 10)
+        bl.setSpacing(6)
         t = QLabel("Privacidad: lectura de notificaciones y códigos OTP", box)
         t.setStyleSheet("font-size: 13px; font-weight: 600;")
         d = QLabel(
@@ -440,7 +466,7 @@ class OnboardingDialog(QDialog):
             box,
         )
         d.setWordWrap(True)
-        d.setStyleSheet("font-size: 11.5px; color: #94A3B8;")
+        d.setStyleSheet("font-size: 11px; color: #94A3B8;")
 
         self.chk_notif_optin = QCheckBox("Activar lector de notificaciones de Windows", box)
         self.chk_notif_optin.setChecked(bool(self.storage.get_setting("notif_listener_enabled", False)))
@@ -453,8 +479,122 @@ class OnboardingDialog(QDialog):
         bl.addWidget(self.chk_notif_optin)
         bl.addWidget(self.chk_otp_optin)
         vl.addWidget(box)
+
+        imap_box = QFrame(page)
+        imap_box.setObjectName("TipCard")
+        il = QVBoxLayout(imap_box)
+        il.setContentsMargins(12, 10, 12, 10)
+        il.setSpacing(6)
+        it_lbl = QLabel("Correo OTP por IMAP IDLE (opcional y omitible)", imap_box)
+        it_lbl.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+        il.addWidget(it_lbl)
+
+        cur_prov = str(self.storage.get_setting("otp_imap_provider", "gmail") or "gmail").strip().lower()
+        if cur_prov not in IMAP_PRESETS or cur_prov in IMAP_UNAVAILABLE_PROVIDERS:
+            cur_prov = "gmail"
+
+        prov_row = QHBoxLayout()
+        prov_lbl = QLabel("Proveedor:", imap_box)
+        prov_lbl.setStyleSheet("font-size: 11.5px;")
+        self.ob_imap_provider = QComboBox(imap_box)
+        for pid, (plabel, _phost) in IMAP_PRESETS.items():
+            self.ob_imap_provider.addItem(plabel, pid)
+        model = self.ob_imap_provider.model()
+        if isinstance(model, QStandardItemModel):
+            for idx in range(self.ob_imap_provider.count()):
+                pid = str(self.ob_imap_provider.itemData(idx) or "")
+                if pid in IMAP_UNAVAILABLE_PROVIDERS:
+                    item = model.item(idx)
+                    if item is not None:
+                        item.setEnabled(False)
+        pidx = self.ob_imap_provider.findData(cur_prov)
+        if pidx >= 0:
+            self.ob_imap_provider.setCurrentIndex(pidx)
+        self.ob_imap_provider.currentIndexChanged.connect(self._on_ob_imap_provider_changed)
+        prov_row.addWidget(prov_lbl)
+        prov_row.addWidget(self.ob_imap_provider, 1)
+        il.addLayout(prov_row)
+
+        self.ob_imap_custom_row = QWidget(imap_box)
+        cr = QHBoxLayout(self.ob_imap_custom_row)
+        cr.setContentsMargins(0, 0, 0, 0)
+        cr.setSpacing(6)
+        self.ob_imap_host = QLineEdit(self.ob_imap_custom_row)
+        self.ob_imap_host.setPlaceholderText("imap.servidor.com")
+        self.ob_imap_host.setText(str(self.storage.get_setting("otp_imap_host", "") or ""))
+        self.ob_imap_port = QLineEdit(self.ob_imap_custom_row)
+        self.ob_imap_port.setFixedWidth(56)
+        self.ob_imap_port.setText(str(self.storage.get_setting("otp_imap_port", 993) or 993))
+        cr.addWidget(self.ob_imap_host, 1)
+        cr.addWidget(self.ob_imap_port)
+        il.addWidget(self.ob_imap_custom_row)
+
+        self.ob_imap_email = QLineEdit(imap_box)
+        self.ob_imap_email.setPlaceholderText("Correo electrónico (opcional)")
+        self.ob_imap_email.setText(str(self.storage.get_setting("otp_imap_email", "") or ""))
+        il.addWidget(self.ob_imap_email)
+
+        pw_row = QHBoxLayout()
+        pw_row.setSpacing(6)
+        self.ob_imap_pass = QLineEdit(imap_box)
+        self.ob_imap_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self._ob_has_saved_pwd = bool(self.storage.get_setting("otp_imap_password_dpapi", ""))
+        self.ob_imap_pass.setPlaceholderText(
+            "Guardada con DPAPI (escribe para cambiarla)"
+            if self._ob_has_saved_pwd
+            else "Contraseña de aplicación (opcional)"
+        )
+        btn_ob_eye = QPushButton("Ver", imap_box)
+        btn_ob_eye.setObjectName("BtnSec")
+        btn_ob_eye.clicked.connect(
+            lambda: self.ob_imap_pass.setEchoMode(
+                QLineEdit.EchoMode.Normal
+                if self.ob_imap_pass.echoMode() == QLineEdit.EchoMode.Password
+                else QLineEdit.EchoMode.Password
+            )
+        )
+        pw_row.addWidget(self.ob_imap_pass, 1)
+        pw_row.addWidget(btn_ob_eye)
+        il.addLayout(pw_row)
+
+        help_lbl = QLabel(
+            f'Gmail exige <b>Verificación en 2 pasos</b> y '
+            f'<a style="color:#C084FC;" href="{GMAIL_APP_PASSWORD_URL}">Contraseña de aplicación</a>. '
+            "Cuentas de trabajo/escuela pueden bloquearla. Se guarda con Windows DPAPI.",
+            imap_box,
+        )
+        help_lbl.setWordWrap(True)
+        help_lbl.setOpenExternalLinks(True)
+        help_lbl.setTextFormat(Qt.TextFormat.RichText)
+        help_lbl.setStyleSheet("font-size: 10.5px; color: #94A3B8;")
+        il.addWidget(help_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.btn_ob_imap_test = QPushButton("Probar conexión", imap_box)
+        self.btn_ob_imap_test.setObjectName("BtnSec")
+        self.btn_ob_imap_test.clicked.connect(self._test_ob_imap)
+        self.btn_ob_imap_clear = QPushButton("Borrar cuenta", imap_box)
+        self.btn_ob_imap_clear.setObjectName("BtnSec")
+        self.btn_ob_imap_clear.clicked.connect(self._clear_ob_imap)
+        btn_row.addWidget(self.btn_ob_imap_test)
+        btn_row.addWidget(self.btn_ob_imap_clear)
+        btn_row.addStretch()
+        il.addLayout(btn_row)
+
+        self.ob_imap_status = QLabel(
+            "Cuenta guardada" if self._ob_has_saved_pwd else "Opcional • Sin cuenta configurada",
+            imap_box,
+        )
+        self.ob_imap_status.setWordWrap(True)
+        self.ob_imap_status.setStyleSheet("font-size: 11px; color: #C084FC;")
+        il.addWidget(self.ob_imap_status)
+
+        self._on_ob_imap_provider_changed()
+        vl.addWidget(imap_box)
         vl.addStretch()
-        self.stack.addWidget(page)
+        scroll.setWidget(page)
+        self.stack.addWidget(scroll)
 
     def _sync_step_ui(self) -> None:
         idx = self.stack.currentIndex()
@@ -526,6 +666,71 @@ class OnboardingDialog(QDialog):
         self.storage.set_setting("onboarding_done", True)
         self.reject()
 
+    def _current_ob_imap_fields(self) -> tuple[str, str, int]:
+        prov = str(self.ob_imap_provider.currentData() or "gmail").strip().lower()
+        preset_host = IMAP_PRESETS.get(prov, ("", ""))[1]
+        host = self.ob_imap_host.text().strip() if prov == "custom" else preset_host
+        try:
+            port = max(1, min(65535, int(self.ob_imap_port.text().strip() or "993")))
+        except ValueError:
+            port = 993
+        return prov, host, port
+
+    def _on_ob_imap_provider_changed(self) -> None:
+        if not hasattr(self, "ob_imap_provider"):
+            return
+        prov = str(self.ob_imap_provider.currentData() or "gmail").strip().lower()
+        is_custom = prov == "custom"
+        self.ob_imap_custom_row.setVisible(is_custom)
+        if not is_custom:
+            self.ob_imap_host.setText(IMAP_PRESETS.get(prov, ("", ""))[1])
+            self.ob_imap_port.setText("993")
+
+    def _test_ob_imap(self) -> None:
+        if self._imap_testing:
+            return
+        prov, host, port = self._current_ob_imap_fields()
+        ok_prov, prov_err = is_imap_provider_available(prov, host)
+        if not ok_prov:
+            self.ob_imap_status.setText(prov_err)
+            return
+        email_addr = self.ob_imap_email.text().strip()
+        pwd = self.ob_imap_pass.text().strip()
+        if not host or not email_addr or not pwd:
+            self.ob_imap_status.setText("Escribe correo y contraseña de aplicación para probar.")
+            return
+        self._imap_testing = True
+        self.btn_ob_imap_test.setEnabled(False)
+        self.ob_imap_status.setText("Probando conexión...")
+
+        def _worker() -> None:
+            ok, msg = test_imap_connection(host, email_addr, pwd, port=port, provider=prov)
+            self._imap_test_done.emit(bool(ok), str(msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ob_imap_test_finished(self, _ok: bool, msg: str) -> None:
+        self._imap_testing = False
+        if hasattr(self, "btn_ob_imap_test"):
+            self.btn_ob_imap_test.setEnabled(True)
+        if hasattr(self, "ob_imap_status"):
+            self.ob_imap_status.setText(msg)
+
+    def _clear_ob_imap(self) -> None:
+        self._imap_cleared = True
+        self._ob_has_saved_pwd = False
+        self.ob_imap_email.clear()
+        self.ob_imap_pass.clear()
+        self.ob_imap_pass.setPlaceholderText("Contraseña de aplicación (opcional)")
+        self.ob_imap_status.setText("Cuenta borrada")
+        if self._on_otp_imap_cleared is not None:
+            self._on_otp_imap_cleared()
+        else:
+            self.storage.set_setting("otp_imap_enabled", False)
+            self.storage.set_setting("otp_imap_host", "")
+            self.storage.set_setting("otp_imap_email", "")
+            self.storage.set_setting("otp_imap_password_dpapi", "")
+
     def _on_confirm(self) -> None:
         self.storage.set_setting("onboarding_done", True)
         desired_startup = bool(self.chk_startup.isChecked())
@@ -556,10 +761,41 @@ class OnboardingDialog(QDialog):
 
         notif_opt = bool(self.chk_notif_optin.isChecked())
         otp_opt = bool(self.chk_otp_optin.isChecked())
+        prov, host, port = self._current_ob_imap_fields()
+        imap_email = self.ob_imap_email.text().strip()
+        imap_pwd = self.ob_imap_pass.text().strip()
+        has_imap_creds = bool(host and imap_email and (imap_pwd or self._ob_has_saved_pwd))
+        if has_imap_creds and not self._imap_cleared and is_imap_provider_available(prov, host)[0]:
+            otp_opt = True
+
         if self._on_privacy_changed is not None:
             self._on_privacy_changed(notif_opt, otp_opt)
         else:
             self.storage.set_setting("notif_listener_enabled", notif_opt)
             self.storage.set_setting("otp_reader_enabled", otp_opt)
+
+        if has_imap_creds and not self._imap_cleared and is_imap_provider_available(prov, host)[0]:
+            payload = {
+                "enabled": True,
+                "provider": prov,
+                "host": host,
+                "port": port,
+                "email": imap_email,
+                "password": imap_pwd,
+                "keep_existing_password": bool(not imap_pwd and self._ob_has_saved_pwd),
+            }
+            if self._on_otp_imap_changed is not None:
+                self._on_otp_imap_changed(payload)
+            else:
+                self.storage.set_setting("otp_imap_enabled", True)
+                self.storage.set_setting("otp_imap_provider", prov)
+                self.storage.set_setting("otp_imap_host", host)
+                self.storage.set_setting("otp_imap_port", port)
+                self.storage.set_setting("otp_imap_email", imap_email)
+                if imap_pwd:
+                    self.storage.set_setting(
+                        "otp_imap_password_dpapi",
+                        dpapi_encrypt_b64(imap_pwd, description="AilandImapAppPassword"),
+                    )
 
         self.accept()

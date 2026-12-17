@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QRectF, Qt, QVariantAnimation
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPixmap
+from PySide6.QtCore import QEasingCurve, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPixmap, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractButton,
     QComboBox,
@@ -33,6 +34,13 @@ from app.services.system_monitor import is_startup_enabled, set_startup_enabled
 from app.services.telemetry_service import ProcessTelemetry
 from app.themes import FONT_SCALE_LABELS, FONT_SCALES, THEMES, ThemeSpec
 from modules.display_audio import DisplayAudioManager, list_audio_devices, list_displays
+from modules.otp_reader import (
+    GMAIL_APP_PASSWORD_URL,
+    IMAP_PRESETS,
+    IMAP_UNAVAILABLE_PROVIDERS,
+    is_imap_provider_available,
+    test_imap_connection,
+)
 
 
 class MacToggleSwitch(QAbstractButton):
@@ -223,6 +231,8 @@ class MacSettingsGroup(QFrame):
 class SettingsTab(QWidget):
     """Panel de configuración sobrio tipo macOS System Settings (con sidebar y módulos)."""
 
+    _imap_test_done = Signal(bool, str)
+
     _SECTIONS = (
         ("general", "General", "gear"),
         ("appearance", "Apariencia", "palette"),
@@ -271,6 +281,8 @@ class SettingsTab(QWidget):
         on_install_update: Optional[Callable[[], None]] = None,
         otp_imap_config: Optional[dict] = None,
         on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
+        on_otp_imap_cleared: Optional[Callable[[], None]] = None,
+        on_otp_imap_test: Optional[Callable[[str, str, int, str, str], tuple[bool, str]]] = None,
         gamepad_haptics: bool = True,
         on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
         auto_close_launchers: bool = False,
@@ -325,7 +337,12 @@ class SettingsTab(QWidget):
         self._on_notif_listener_enabled = on_notif_listener_enabled
         self._otp_reader_enabled = bool(otp_reader_enabled)
         self._on_otp_reader_enabled = on_otp_reader_enabled
-        _ = (otp_imap_config, on_otp_imap_changed)
+        self._otp_imap_config: dict = dict(otp_imap_config or {})
+        self._on_otp_imap_changed = on_otp_imap_changed
+        self._on_otp_imap_cleared = on_otp_imap_cleared
+        self._on_otp_imap_test = on_otp_imap_test
+        self._imap_testing = False
+        self._imap_test_done.connect(self._on_imap_test_finished)
         self._theme: Optional[ThemeSpec] = None
         self._current_section = "general"
         self._switches: list[MacToggleSwitch] = []
@@ -1126,6 +1143,141 @@ class SettingsTab(QWidget):
             "Qué sale de tu equipo: nada de notificaciones/OTP; solo salen consultas explícitas a Gemini, Clima, Divisas, Letras y GitHub Releases.",
         )
         vl.addWidget(go)
+
+        vl.addWidget(self._section_label("Correo OTP en tiempo real (IMAP IDLE)"))
+        gm = MacSettingsGroup()
+
+        imap_cfg = self._otp_imap_config
+        cur_prov = str(imap_cfg.get("provider") or "gmail").strip().lower()
+        if cur_prov not in IMAP_PRESETS or cur_prov in IMAP_UNAVAILABLE_PROVIDERS:
+            cur_prov = "gmail"
+
+        self.imap_provider_combo = QComboBox()
+        for pid, (plabel, _phost) in IMAP_PRESETS.items():
+            self.imap_provider_combo.addItem(plabel, pid)
+        model = self.imap_provider_combo.model()
+        if isinstance(model, QStandardItemModel):
+            for idx in range(self.imap_provider_combo.count()):
+                pid = str(self.imap_provider_combo.itemData(idx) or "")
+                if pid in IMAP_UNAVAILABLE_PROVIDERS:
+                    item = model.item(idx)
+                    if item is not None:
+                        item.setEnabled(False)
+        pidx = self.imap_provider_combo.findData(cur_prov)
+        if pidx >= 0:
+            self.imap_provider_combo.setCurrentIndex(pidx)
+        self.imap_provider_combo.currentIndexChanged.connect(self._on_imap_provider_changed)
+        gm.add_row(
+            "Proveedor de correo",
+            self.imap_provider_combo,
+            "Conexión persistente IMAP IDLE (< 10s, sin cliente abierto, sin marcar como leído).",
+        )
+
+        self._imap_server_row_widget = QWidget()
+        srw = QHBoxLayout(self._imap_server_row_widget)
+        srw.setContentsMargins(14, 9, 14, 9)
+        srw.setSpacing(8)
+        s_lbl = QLabel("Servidor:")
+        s_lbl.setObjectName("MacRowTitle")
+        self.imap_host_in = QLineEdit()
+        self.imap_host_in.setPlaceholderText("imap.tu-dominio.com")
+        preset_host = IMAP_PRESETS.get(cur_prov, ("", ""))[1]
+        self.imap_host_in.setText(str(imap_cfg.get("host") or preset_host))
+        p_lbl = QLabel("Puerto:")
+        p_lbl.setObjectName("MacRowTitle")
+        self.imap_port_in = QLineEdit()
+        self.imap_port_in.setFixedWidth(64)
+        self.imap_port_in.setPlaceholderText("993")
+        self.imap_port_in.setText(str(imap_cfg.get("port") or 993))
+        srw.addWidget(s_lbl)
+        srw.addWidget(self.imap_host_in, 1)
+        srw.addWidget(p_lbl)
+        srw.addWidget(self.imap_port_in)
+        gm.add_custom_row(self._imap_server_row_widget)
+
+        email_wrap = QWidget()
+        ew = QHBoxLayout(email_wrap)
+        ew.setContentsMargins(14, 9, 14, 9)
+        ew.setSpacing(8)
+        e_lbl = QLabel("Correo:")
+        e_lbl.setObjectName("MacRowTitle")
+        self.imap_email_in = QLineEdit()
+        self.imap_email_in.setPlaceholderText("tu_correo@gmail.com")
+        self.imap_email_in.setText(str(imap_cfg.get("email") or ""))
+        ew.addWidget(e_lbl)
+        ew.addWidget(self.imap_email_in, 1)
+        gm.add_custom_row(email_wrap)
+
+        pass_wrap = QWidget()
+        pw = QHBoxLayout(pass_wrap)
+        pw.setContentsMargins(14, 9, 14, 9)
+        pw.setSpacing(8)
+        pass_lbl = QLabel("Contraseña app:")
+        pass_lbl.setObjectName("MacRowTitle")
+        self.imap_pass_in = QLineEdit()
+        self.imap_pass_in.setEchoMode(QLineEdit.EchoMode.Password)
+        self._imap_has_saved_password = bool(imap_cfg.get("has_password", False))
+        self.imap_pass_in.setPlaceholderText(
+            "Guardada con DPAPI (escribe para cambiarla)"
+            if self._imap_has_saved_password
+            else "Contraseña de aplicación de 16 caracteres"
+        )
+        self.btn_eye_imap = QPushButton()
+        self.btn_eye_imap.setObjectName("GhostBtn")
+        self.btn_eye_imap.setFixedSize(28, 28)
+        self.btn_eye_imap.setToolTip("Mostrar / ocultar contraseña")
+        self.btn_eye_imap.clicked.connect(lambda: self._toggle_echo(self.imap_pass_in))
+        pw.addWidget(pass_lbl)
+        pw.addWidget(self.imap_pass_in, 1)
+        pw.addWidget(self.btn_eye_imap)
+        gm.add_custom_row(pass_wrap)
+
+        help_wrap = QWidget()
+        hw = QVBoxLayout(help_wrap)
+        hw.setContentsMargins(14, 8, 14, 8)
+        hw.setSpacing(4)
+        self.imap_help_lbl = QLabel(
+            f'Gmail requiere <b>Verificación en 2 pasos</b> activa y una '
+            f'<a href="{GMAIL_APP_PASSWORD_URL}">Contraseña de aplicación de Gmail</a>. '
+            "Las cuentas de trabajo o escuela (Google Workspace) pueden bloquear esta opción. "
+            "Se cifra localmente con Windows DPAPI y nunca se guarda en logs."
+        )
+        self.imap_help_lbl.setObjectName("MacRowSub")
+        self.imap_help_lbl.setWordWrap(True)
+        self.imap_help_lbl.setOpenExternalLinks(True)
+        self.imap_help_lbl.setTextFormat(Qt.TextFormat.RichText)
+        hw.addWidget(self.imap_help_lbl)
+        gm.add_custom_row(help_wrap)
+
+        act_wrap = QWidget()
+        aw = QHBoxLayout(act_wrap)
+        aw.setContentsMargins(14, 9, 14, 10)
+        aw.setSpacing(8)
+        status_init = str(imap_cfg.get("status_text") or "Sin cuenta configurada")
+        self.otp_imap_status_lbl = QLabel(status_init)
+        self.otp_imap_status_lbl.setObjectName("MacRowSub")
+        self.otp_imap_status_lbl.setWordWrap(True)
+
+        self.btn_imap_test = QPushButton("Probar conexión")
+        self.btn_imap_test.setObjectName("ChipBtn")
+        self.btn_imap_test.clicked.connect(self._test_imap_connection_ui)
+
+        self.btn_imap_save = QPushButton("Guardar")
+        self.btn_imap_save.setObjectName("AccentBtn")
+        self.btn_imap_save.clicked.connect(self._save_imap_config)
+
+        self.btn_imap_clear = QPushButton("Borrar cuenta")
+        self.btn_imap_clear.setObjectName("ChipBtn")
+        self.btn_imap_clear.clicked.connect(self._clear_imap_config)
+
+        aw.addWidget(self.otp_imap_status_lbl, 1)
+        aw.addWidget(self.btn_imap_test)
+        aw.addWidget(self.btn_imap_save)
+        aw.addWidget(self.btn_imap_clear)
+        gm.add_custom_row(act_wrap)
+
+        self._on_imap_provider_changed()
+        vl.addWidget(gm)
         vl.addStretch()
         self._update_integrations_summary()
         self._section_indices["integrations"] = self.stack.addWidget(self._wrap_scroll(inner))
@@ -1317,6 +1469,104 @@ class SettingsTab(QWidget):
         if hasattr(self, "otp_win_badge"):
             self.otp_win_badge.setText("Activo" if self._otp_reader_enabled else "Desactivado")
 
+    def _current_imap_provider_and_host(self) -> tuple[str, str, int]:
+        prov = str(self.imap_provider_combo.currentData() or "gmail").strip().lower()
+        preset_host = IMAP_PRESETS.get(prov, ("", ""))[1]
+        host = self.imap_host_in.text().strip() if prov == "custom" else preset_host
+        try:
+            port = max(1, min(65535, int(self.imap_port_in.text().strip() or "993")))
+        except ValueError:
+            port = 993
+        return prov, host, port
+
+    def _on_imap_provider_changed(self) -> None:
+        if not hasattr(self, "imap_provider_combo"):
+            return
+        prov = str(self.imap_provider_combo.currentData() or "gmail").strip().lower()
+        is_custom = prov == "custom"
+        self._imap_server_row_widget.setVisible(is_custom)
+        if not is_custom:
+            preset_host = IMAP_PRESETS.get(prov, ("", ""))[1]
+            self.imap_host_in.setText(preset_host)
+            self.imap_port_in.setText("993")
+
+    def set_imap_status(self, text: str, _connected: bool = False) -> None:
+        if hasattr(self, "otp_imap_status_lbl"):
+            self.otp_imap_status_lbl.setText(str(text or "").strip())
+
+    def _test_imap_connection_ui(self) -> None:
+        if self._imap_testing:
+            return
+        prov, host, port = self._current_imap_provider_and_host()
+        ok_prov, prov_err = is_imap_provider_available(prov, host)
+        if not ok_prov:
+            self.set_imap_status(prov_err, False)
+            return
+        email_addr = self.imap_email_in.text().strip()
+        pwd = self.imap_pass_in.text().strip()
+        if not host or not email_addr or (not pwd and not self._imap_has_saved_password):
+            self.set_imap_status("Completa correo y contraseña de aplicación para probar.", False)
+            return
+        self._imap_testing = True
+        self.btn_imap_test.setEnabled(False)
+        self.set_imap_status("Probando conexión IMAP...", False)
+
+        def _worker() -> None:
+            if self._on_otp_imap_test is not None:
+                ok, msg = self._on_otp_imap_test(prov, host, port, email_addr, pwd)
+            else:
+                ok, msg = test_imap_connection(host, email_addr, pwd, port=port, provider=prov)
+            self._imap_test_done.emit(bool(ok), str(msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_imap_test_finished(self, ok: bool, msg: str) -> None:
+        self._imap_testing = False
+        if hasattr(self, "btn_imap_test"):
+            self.btn_imap_test.setEnabled(True)
+        self.set_imap_status(msg, ok)
+
+    def _save_imap_config(self) -> None:
+        prov, host, port = self._current_imap_provider_and_host()
+        ok_prov, prov_err = is_imap_provider_available(prov, host)
+        if not ok_prov:
+            self.set_imap_status(prov_err, False)
+            self._on_toast("Correo OTP", prov_err)
+            return
+        email_addr = self.imap_email_in.text().strip()
+        pwd = self.imap_pass_in.text().strip()
+        if not host or not email_addr or (not pwd and not self._imap_has_saved_password):
+            self.set_imap_status("Completa correo y contraseña de aplicación.", False)
+            return
+        keep_existing = bool(not pwd and self._imap_has_saved_password)
+        payload = {
+            "enabled": True,
+            "provider": prov,
+            "host": host,
+            "port": port,
+            "email": email_addr,
+            "password": pwd,
+            "keep_existing_password": keep_existing,
+        }
+        self._imap_has_saved_password = True
+        self.imap_pass_in.clear()
+        self.imap_pass_in.setPlaceholderText("Guardada con DPAPI (escribe para cambiarla)")
+        if self._on_otp_imap_changed is not None:
+            self._on_otp_imap_changed(payload)
+        self._on_toast("Correo OTP (IMAP)", "Cuenta guardada cifrada con DPAPI.")
+
+    def _clear_imap_config(self) -> None:
+        self._imap_has_saved_password = False
+        self.imap_email_in.clear()
+        self.imap_pass_in.clear()
+        self.imap_pass_in.setPlaceholderText("Contraseña de aplicación de 16 caracteres")
+        self.set_imap_status("Sin cuenta configurada", False)
+        if self._on_otp_imap_cleared is not None:
+            self._on_otp_imap_cleared()
+        elif self._on_otp_imap_changed is not None:
+            self._on_otp_imap_changed({"enabled": False, "provider": "gmail", "host": "", "port": 993, "email": "", "password": ""})
+        self._on_toast("Correo OTP (IMAP)", "Cuenta eliminada.")
+
     def _on_currency_changed(self, code: str) -> None:
         clean = (code or "").strip().upper()
         if not clean:
@@ -1420,6 +1670,8 @@ class SettingsTab(QWidget):
         else:
             self.brand_ico.setPixmap(get_icon("gemini", 15, theme.accent).pixmap(15, 15))
         self.btn_eye_key.setIcon(get_icon("eye", 14, theme.text_secondary))
+        if hasattr(self, "btn_eye_imap"):
+            self.btn_eye_imap.setIcon(get_icon("eye", 14, theme.text_secondary))
         self._refresh_sidebar_icons()
 
         for sw in self._switches:

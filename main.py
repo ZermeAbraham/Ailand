@@ -257,6 +257,7 @@ def main() -> int:
         on_switch_display_profile=island.switch_display_profile_slot,
         on_toggle_perf_overlay=island.toggle_perf_overlay,
         on_toggle_hdr=island.toggle_monitor_hdr,
+        on_power_resume=island.otp_reader.notify_system_resume,
     )
     app.installNativeEventFilter(hotkey_filter)
     hwnd = int(island.winId())
@@ -317,6 +318,8 @@ def main() -> int:
             gemini=island.gemini,
             display_audio=island.display_audio,
             on_privacy_changed=island.apply_privacy_preferences,
+            on_otp_imap_changed=island.configure_otp_imap,
+            on_otp_imap_cleared=island.clear_otp_imap_account,
         )
         dlg.exec()
 

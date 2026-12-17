@@ -154,6 +154,7 @@ from app.services.win32_windows import (
     focus_app_by_aumid,
     launch_or_focus_playnite,
 )
+from app.crypto import dpapi_decrypt_b64, dpapi_encrypt_b64
 from app.storage import StorageManager
 from app.themes import FONT_SCALES, ThemeSpec, build_stylesheet, get_theme, make_oled_gaming_theme
 from app.ui.compact_pill import (
@@ -184,7 +185,12 @@ from modules.display_audio import (
 from modules.game_library import GameLibraryScanner, launch_game
 from modules.game_tracker import GameTracker
 from modules.gamepad_monitor import GamepadMonitor
-from modules.otp_reader import OTP_TTL_MS, OtpReader
+from modules.otp_reader import (
+    OTP_TTL_MS,
+    OtpReader,
+    is_imap_provider_available,
+    test_imap_connection,
+)
 from modules.vram_guard import VramGuard
 
 log = logging.getLogger("ailand.island")
@@ -232,6 +238,7 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         on_switch_display_profile=None,
         on_toggle_perf_overlay=None,
         on_toggle_hdr=None,
+        on_power_resume=None,
     ) -> None:
         super().__init__()
         self._on_shot = on_screenshot_hotkey
@@ -241,10 +248,14 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         self._on_switch_display_profile = on_switch_display_profile
         self._on_toggle_perf_overlay = on_toggle_perf_overlay
         self._on_toggle_hdr = on_toggle_hdr
+        self._on_power_resume = on_power_resume
 
     def nativeEventFilter(self, eventType, message):
         if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0218 and int(msg.wParam) in (7, 18):  # WM_POWERBROADCAST (Resume)
+                if self._on_power_resume is not None:
+                    QTimer.singleShot(250, self._on_power_resume)
             if msg.message == 0x0312:  # WM_HOTKEY
                 if msg.wParam == HOTKEY_ID_SCREENSHOT:
                     QTimer.singleShot(0, self._on_shot)
@@ -621,6 +632,7 @@ class IslandWindow(QWidget):
         self.stack = None
 
         self._connect_services()
+        self._apply_stored_imap_config()
         QApplication.instance().installEventFilter(self)
 
         self._apply_theme_everywhere()
@@ -1252,6 +1264,10 @@ class IslandWindow(QWidget):
                 on_notif_listener_enabled=self.set_notif_listener_enabled,
                 otp_reader_enabled=self._otp_reader_enabled,
                 on_otp_reader_enabled=self.set_otp_reader_enabled,
+                otp_imap_config=self.get_otp_imap_config_summary(),
+                on_otp_imap_changed=self.configure_otp_imap,
+                on_otp_imap_cleared=self.clear_otp_imap_account,
+                on_otp_imap_test=self.test_otp_imap_connection,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -1344,6 +1360,8 @@ class IslandWindow(QWidget):
         self.notifications.listener_status_changed.connect(self._on_listener_status_changed)
         self.otp_reader.otp_detected.connect(self._on_otp_detected)
         self.otp_reader.otp_expired.connect(self._on_otp_expired)
+        if self.otp_reader.imap_watcher is not None:
+            self.otp_reader.imap_watcher.status_changed.connect(self._on_imap_status_changed)
 
         self.sys_monitor.fullscreen_changed.connect(self._on_fullscreen_changed)
         self.sys_monitor.heavy_game_changed.connect(self._on_heavy_game_changed)
@@ -2281,11 +2299,100 @@ class IslandWindow(QWidget):
             self.notifications.set_listener_enabled(True)
         if not enabled:
             self.otp_reader.expire_and_wipe()
+        self._apply_stored_imap_config()
         if self._settings_window is not None:
             self._settings_window.settings_tab.sync_privacy_switches(
                 self.notifications.listener_enabled,
                 self._otp_reader_enabled,
             )
+
+    def get_otp_imap_config_summary(self) -> dict:
+        watcher = self.otp_reader.imap_watcher
+        return {
+            "enabled": bool(self.storage.get_setting("otp_imap_enabled", False)),
+            "provider": str(self.storage.get_setting("otp_imap_provider", "gmail") or "gmail"),
+            "host": str(self.storage.get_setting("otp_imap_host", "") or ""),
+            "port": int(self.storage.get_setting("otp_imap_port", 993) or 993),
+            "email": str(self.storage.get_setting("otp_imap_email", "") or ""),
+            "has_password": bool(self.storage.get_setting("otp_imap_password_dpapi", "")),
+            "status_text": watcher.status_text if watcher is not None else "Sin cuenta configurada",
+            "connected": bool(watcher.is_connected) if watcher is not None else False,
+        }
+
+    def _apply_stored_imap_config(self) -> None:
+        imap_enabled = bool(self.storage.get_setting("otp_imap_enabled", False))
+        prov = str(self.storage.get_setting("otp_imap_provider", "gmail") or "gmail").strip().lower()
+        host = str(self.storage.get_setting("otp_imap_host", "") or "").strip()
+        port = int(self.storage.get_setting("otp_imap_port", 993) or 993)
+        email_addr = str(self.storage.get_setting("otp_imap_email", "") or "").strip()
+        pwd_blob = str(self.storage.get_setting("otp_imap_password_dpapi", "") or "")
+        pwd = dpapi_decrypt_b64(pwd_blob) if pwd_blob else ""
+        active = bool(self._otp_reader_enabled and imap_enabled and host and email_addr and pwd)
+        if active and not is_imap_provider_available(prov, host)[0]:
+            active = False
+        self.otp_reader.configure_imap(active, host, email_addr, pwd, port=port, provider=prov)
+
+    def configure_otp_imap(self, cfg: dict) -> None:
+        prov = str(cfg.get("provider") or "gmail").strip().lower()
+        host = str(cfg.get("host") or "").strip()
+        port = max(1, min(65535, int(cfg.get("port") or 993)))
+        email_addr = str(cfg.get("email") or "").strip()
+        enabled = bool(cfg.get("enabled", True))
+        ok_prov, _err = is_imap_provider_available(prov, host)
+        if not ok_prov or not enabled:
+            self.clear_otp_imap_account()
+            return
+
+        raw_pwd = str(cfg.get("password") or "").strip()
+        keep_existing = bool(cfg.get("keep_existing_password", False))
+        if raw_pwd:
+            blob = dpapi_encrypt_b64(raw_pwd, description="AilandImapAppPassword")
+            if blob:
+                self.storage.set_setting("otp_imap_password_dpapi", blob)
+        elif not keep_existing:
+            self.storage.set_setting("otp_imap_password_dpapi", "")
+
+        self.storage.set_setting("otp_imap_enabled", True)
+        self.storage.set_setting("otp_imap_provider", prov)
+        self.storage.set_setting("otp_imap_host", host)
+        self.storage.set_setting("otp_imap_port", port)
+        self.storage.set_setting("otp_imap_email", email_addr)
+
+        if not self._otp_reader_enabled:
+            self._otp_reader_enabled = True
+            self.storage.set_setting("otp_reader_enabled", True)
+            if self._settings_window is not None:
+                self._settings_window.settings_tab.sync_privacy_switches(
+                    self.notifications.listener_enabled,
+                    self._otp_reader_enabled,
+                )
+
+        self._apply_stored_imap_config()
+
+    def clear_otp_imap_account(self) -> None:
+        self.storage.set_setting("otp_imap_enabled", False)
+        self.storage.set_setting("otp_imap_host", "")
+        self.storage.set_setting("otp_imap_email", "")
+        self.storage.set_setting("otp_imap_password_dpapi", "")
+        self.otp_reader.configure_imap(False, "", "", "", port=993, provider="")
+
+    def test_otp_imap_connection(
+        self,
+        provider: str,
+        host: str,
+        port: int,
+        email_addr: str,
+        password: str,
+    ) -> tuple[bool, str]:
+        pwd = (password or "").strip()
+        if not pwd:
+            blob = str(self.storage.get_setting("otp_imap_password_dpapi", "") or "")
+            pwd = dpapi_decrypt_b64(blob) if blob else ""
+        return test_imap_connection(host, email_addr, pwd, port=port, provider=provider)
+
+    def _on_imap_status_changed(self, text: str, connected: bool) -> None:
+        if self._settings_window is not None:
+            self._settings_window.settings_tab.set_imap_status(text, connected)
 
     def apply_privacy_preferences(self, notif_enabled: bool, otp_enabled: bool) -> None:
         self.set_notif_listener_enabled(bool(notif_enabled))
