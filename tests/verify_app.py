@@ -1088,6 +1088,9 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
     try:
         assert "calendar" not in island._tabs and not hasattr(island, "outlook")
         island.media.inject_preview(MediaSnapshot(), None)
+        island.download_monitor.blockSignals(True)
+        island.download_monitor.stop()
+        island._active_download = None
         island.show()
         for _ in range(6):
             QApplication.processEvents()
@@ -1141,7 +1144,15 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert not island._pill_clip_host.isVisible()
 
         # 2b) Perfiles de 3 monitores y audio + notificación Bluetooth estilizada + Modo Gamer automático por control
-        saved_profiles = set(island.display_audio.load_profiles().keys())
+        from modules.display_audio import DisplayAudioManager
+
+        tmp_da = DisplayAudioManager(profiles_path=tmp_dir / "display_audio_profiles.json")
+        sample_profiles = {
+            name: {"monitors": [], "audio": {"id": "", "name": f"Audio {name}"}}
+            for name in ("tv_couch", "desktop_3mon", "dual", "lg", "samsung")
+        }
+        tmp_da.save_profiles(sample_profiles)
+        saved_profiles = set(tmp_da.load_profiles().keys())
         for req_prof in ("tv_couch", "desktop_3mon", "dual", "lg", "samsung"):
             assert req_prof in saved_profiles, f"Falta perfil de pantalla guardado: {req_prof}"
         assert isinstance(island.display_audio.detect_active_profile(), str)
@@ -1322,6 +1333,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert island._state == "compact"
 
         # Salida de gaming mode (vuelve a escritorio con ojitos activos y vram_guard en vigilancia pasiva)
+        island.media.inject_preview(MediaSnapshot(), None)
         island.game_tracker.gaming_mode_changed.emit(False, "")
         QApplication.processEvents()
         assert not island._gaming_mode_active

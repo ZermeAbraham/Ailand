@@ -117,8 +117,8 @@ TRANSIENT_RETRY_DELAY_MS = 1000
 _RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _LEGACY_MONITORSWITCH_VAL = "MonitorSwitch"
 _DEFAULT_LEGACY_CMD = (
-    r'"C:\Users\abrah\AppData\Local\MonitorSwitch\MonitorSwitch.exe" '
-    r"--daemon --autolg --delay 3000"
+    f'"{Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "MonitorSwitch" / "MonitorSwitch.exe"}" '
+    "--daemon --autolg --delay 3000"
 )
 
 # ---------------------------------------------------------------------------
