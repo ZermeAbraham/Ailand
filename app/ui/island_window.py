@@ -645,6 +645,7 @@ class IslandWindow(QWidget):
         self.stack = None
 
         self._connect_services()
+        self.otp_reader.set_notification_permission(self.notifications.access_status_label)
         self._apply_stored_imap_config()
         QApplication.instance().installEventFilter(self)
 
@@ -1283,6 +1284,7 @@ class IslandWindow(QWidget):
                 on_otp_imap_test=self.test_otp_imap_connection,
                 otp_paste_hotkey=self._otp_paste_hotkey,
                 on_otp_paste_hotkey_changed=self.set_otp_paste_hotkey,
+                otp_diagnostic=self.otp_reader.get_diagnostic_snapshot(),
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -1373,8 +1375,10 @@ class IslandWindow(QWidget):
         self.notifications.raw_toast_with_aumid.connect(self._on_raw_toast_for_otp)
         self.notifications.notifications_changed.connect(self._on_notifications_count_changed)
         self.notifications.listener_status_changed.connect(self._on_listener_status_changed)
+        self.notifications.access_status_changed.connect(self.otp_reader.set_notification_permission)
         self.otp_reader.otp_detected.connect(self._on_otp_detected)
         self.otp_reader.otp_expired.connect(self._on_otp_expired)
+        self.otp_reader.diagnostic_updated.connect(self._on_otp_diagnostic_updated)
         if self.otp_reader.imap_watcher is not None:
             self.otp_reader.imap_watcher.status_changed.connect(self._on_imap_status_changed)
 
@@ -2493,6 +2497,10 @@ class IslandWindow(QWidget):
     def _on_imap_status_changed(self, text: str, connected: bool) -> None:
         if self._settings_window is not None:
             self._settings_window.settings_tab.set_imap_status(text, connected)
+
+    def _on_otp_diagnostic_updated(self, diag: dict) -> None:
+        if self._settings_window is not None:
+            self._settings_window.settings_tab.update_otp_diagnostic(diag)
 
     def apply_privacy_preferences(self, notif_enabled: bool, otp_enabled: bool) -> None:
         self.set_notif_listener_enabled(bool(notif_enabled))

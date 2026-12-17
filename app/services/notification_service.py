@@ -47,6 +47,7 @@ class NotificationService(QObject):
     notification_arrived = Signal(object)  # NotificationItem
     notifications_changed = Signal(int)    # unread_count
     listener_status_changed = Signal(str, bool)  # status_text, is_connected
+    access_status_changed = Signal(str)  # "Desactivado" | "Concedido" | "Denegado" | "No disponible" | "Verificando..."
 
     MAX_ITEMS = 40
 
@@ -63,6 +64,7 @@ class NotificationService(QObject):
             else "Lector de notificaciones desactivado (actívalo en Configuración → Integraciones)"
         )
         self.listener_connected = False
+        self.access_status_label = "Verificando..." if self.listener_enabled else "Desactivado"
 
         self._last_ac_status: Optional[int] = None
         self._low_battery_alerted = False
@@ -75,6 +77,7 @@ class NotificationService(QObject):
         # Señal interna para cruzar del hilo WinRT al hilo principal Qt de forma segura
         self._raw_system_toast.connect(self._on_system_toast_ui)
         self._raw_listener_status.connect(self._on_listener_status_ui)
+        self._raw_access_status.connect(self._on_access_status_ui)
 
         # Monitor de energía / batería cada 20s (se auto-desactiva en PC de escritorio sin batería)
         self._power_timer = QTimer(self)
@@ -88,6 +91,7 @@ class NotificationService(QObject):
 
     _raw_system_toast = Signal(str, str, str)  # source_app, title, body
     _raw_listener_status = Signal(str, bool)
+    _raw_access_status = Signal(str)
     raw_toast_with_aumid = Signal(str, str, str, str)  # aumid, app_name, title, body
 
     def _start_listener_thread(self) -> None:
@@ -105,11 +109,13 @@ class NotificationService(QObject):
         self.listener_enabled = enabled
         self.storage.set_setting("notif_listener_enabled", enabled)
         if enabled:
+            self._on_access_status_ui("Verificando...")
             self._on_listener_status_ui("Iniciando monitor de notificaciones...", False)
             self._start_listener_thread()
         else:
             self._stop_flag = True
             self._wake_listener()
+            self._on_access_status_ui("Desactivado")
             self._on_listener_status_ui(
                 "Lector de notificaciones desactivado (actívalo en Configuración → Integraciones)",
                 False,
@@ -263,6 +269,12 @@ class NotificationService(QObject):
         self.listener_connected = connected
         self.listener_status_changed.emit(text, connected)
 
+    def _on_access_status_ui(self, label: str) -> None:
+        clean = str(label or "").strip() or "Desactivado"
+        if clean != self.access_status_label:
+            self.access_status_label = clean
+            self.access_status_changed.emit(clean)
+
     # ── Hilo secundario WinRT UserNotificationListener ───────────────────────
     def _run_winrt_listener(self) -> None:
         loop = asyncio.new_event_loop()
@@ -273,6 +285,7 @@ class NotificationService(QObject):
             loop.run_until_complete(self._winrt_listener_worker())
         except Exception as exc:
             log.info("Monitor WinRT de notificaciones no disponible: %s", exc)
+            self._raw_access_status.emit("No disponible")
             self._raw_listener_status.emit(
                 "Alertas internas activas (Bluetooth, Música y Sistema)", False
             )
@@ -297,6 +310,7 @@ class NotificationService(QObject):
             )
         except Exception as exc:
             log.info("WinRT Notification Management no cargado: %s", exc)
+            self._raw_access_status.emit("No disponible")
             self._raw_listener_status.emit(
                 "Alertas internas activas (Bluetooth, Música y Sistema)", False
             )
@@ -309,12 +323,14 @@ class NotificationService(QObject):
             status = listener.get_access_status()
 
         if status != UserNotificationListenerAccessStatus.ALLOWED:
+            self._raw_access_status.emit("Denegado")
             self._raw_listener_status.emit(
                 "Alertas internas activas • Activa 'Acceso a notificaciones' en Windows para leer apps externas",
                 False,
             )
             return
 
+        self._raw_access_status.emit("Concedido")
         self._raw_listener_status.emit("Conectado al centro de notificaciones de Windows 11", True)
         loop = asyncio.get_running_loop()
         wake_ev = self._listener_wake or asyncio.Event()

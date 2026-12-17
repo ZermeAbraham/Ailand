@@ -291,6 +291,7 @@ class SettingsTab(QWidget):
         on_otp_imap_test: Optional[Callable[[str, str, int, str, str], tuple[bool, str]]] = None,
         otp_paste_hotkey: str = DEFAULT_OTP_PASTE_HOTKEY,
         on_otp_paste_hotkey_changed: Optional[Callable[[str], tuple[bool, str]]] = None,
+        otp_diagnostic: Optional[dict] = None,
         gamepad_haptics: bool = True,
         on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
         auto_close_launchers: bool = False,
@@ -351,6 +352,7 @@ class SettingsTab(QWidget):
         self._on_otp_imap_test = on_otp_imap_test
         self._otp_paste_hotkey = (otp_paste_hotkey or DEFAULT_OTP_PASTE_HOTKEY).strip()
         self._on_otp_paste_hotkey_changed = on_otp_paste_hotkey_changed
+        self._otp_diagnostic: dict = dict(otp_diagnostic or {})
         self._imap_testing = False
         self._imap_test_done.connect(self._on_imap_test_finished)
         self._theme: Optional[ThemeSpec] = None
@@ -1309,6 +1311,33 @@ class SettingsTab(QWidget):
 
         self._on_imap_provider_changed()
         vl.addWidget(gm)
+
+        vl.addWidget(self._section_label("Diagnóstico OTP (Enlace Móvil / Web — sin contenido)"))
+        gd = MacSettingsGroup()
+        self.diag_perm_lbl = QLabel("—")
+        self.diag_perm_lbl.setObjectName("Badge")
+        gd.add_row(
+            "Permiso de notificaciones Windows",
+            self.diag_perm_lbl,
+            "Se activa en Configuración de Windows → Privacidad → Notificaciones.",
+        )
+        self.diag_app_lbl = QLabel("—")
+        self.diag_app_lbl.setObjectName("MacRowSub")
+        gd.add_row("Última app de origen", self.diag_app_lbl)
+        self.diag_allow_lbl = QLabel("—")
+        self.diag_allow_lbl.setObjectName("Badge")
+        gd.add_row("Pasó lista permitida", self.diag_allow_lbl)
+        self.diag_outcome_lbl = QLabel("Sin eventos aún")
+        self.diag_outcome_lbl.setObjectName("MacRowSub")
+        self.diag_outcome_lbl.setWordWrap(True)
+        gd.add_row(
+            "Resultado del análisis",
+            self.diag_outcome_lbl,
+            "Solo muestra estado técnico; nunca guarda asuntos, mensajes ni códigos.",
+        )
+        vl.addWidget(gd)
+        self.update_otp_diagnostic(self._otp_diagnostic)
+
         vl.addStretch()
         self._update_integrations_summary()
         self._section_indices["integrations"] = self.stack.addWidget(self._wrap_scroll(inner))
@@ -1542,6 +1571,26 @@ class SettingsTab(QWidget):
     def set_imap_status(self, text: str, _connected: bool = False) -> None:
         if hasattr(self, "otp_imap_status_lbl"):
             self.otp_imap_status_lbl.setText(str(text or "").strip())
+
+    def update_otp_diagnostic(self, diag: dict) -> None:
+        self._otp_diagnostic = dict(diag or {})
+        if not hasattr(self, "diag_perm_lbl"):
+            return
+        perm = str(self._otp_diagnostic.get("permission") or "Desactivado")
+        app_src = str(self._otp_diagnostic.get("source_app") or "—")
+        allowed = self._otp_diagnostic.get("allowed_source")
+        if allowed is True:
+            allow_txt = "Sí"
+        elif allowed is False:
+            allow_txt = "No"
+        else:
+            allow_txt = "—"
+        outcome = str(self._otp_diagnostic.get("outcome") or "Sin eventos aún")
+        ts = str(self._otp_diagnostic.get("timestamp") or "")
+        self.diag_perm_lbl.setText(perm)
+        self.diag_app_lbl.setText(f"{app_src} ({ts})" if ts and app_src != "—" else app_src)
+        self.diag_allow_lbl.setText(allow_txt)
+        self.diag_outcome_lbl.setText(outcome)
 
     def _test_imap_connection_ui(self) -> None:
         if self._imap_testing:

@@ -145,9 +145,16 @@ _OTP_ANCHORS_RE = re.compile(
     r"temporal|autenticaci[oó]n|ingresar|inicio\s+de\s+sesi[oó]n|pin\b)",
     re.IGNORECASE,
 )
-_OTP_TOKEN_RE = re.compile(r"\b([A-Z0-9]{4,8}|\d{3}[-\s]\d{3,4})\b")
-_CURRENCY_BEFORE_RE = re.compile(r"[$€£¥]\s*$")
-_CURRENCY_AFTER_RE = re.compile(r"^\s*(?:MXN|USD|EUR|GBP|CAD)\b", re.IGNORECASE)
+_OTP_TOKEN_RE = re.compile(
+    r"(?<![#\w])([A-Z0-9]{4,8}|\d{3}[-\s]\d{3,4}|\d{2}[-\s]\d{2}[-\s]\d{2}|[A-Z0-9]{3}[-\s][A-Z0-9]{3})(?![\w])"
+)
+_CURRENCY_BEFORE_RE = re.compile(r"(?:[$€£¥]\s*|(?:MXN|USD|EUR|GBP|CAD)\s*)$", re.IGNORECASE)
+_CURRENCY_AFTER_RE = re.compile(r"^\s*(?:MXN|USD|EUR|GBP|CAD|pesos|d[oó]lares|euros)\b", re.IGNORECASE)
+_FALSE_POSITIVE_BEFORE_RE = re.compile(
+    r"(?:pedido|orden|order|factura|invoice|ticket|folio|gu[ií]a|env[ií]o|tracking|"
+    r"ref(?:erencia)?|compra|total|importe|monto|precio|pago|color|background)\s*[#:\-Nn°º.\s]*$",
+    re.IGNORECASE,
+)
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -238,37 +245,52 @@ def is_allowed_otp_source(aumid: str, app_name: str = "") -> bool:
     return any(tok in combined for tok in _ALLOWED_AUMID_OR_APP)
 
 
-def extract_otp_code(title: str, body: str) -> Optional[str]:
-    """Extrae códigos OTP (4-8 chars) exigiendo palabra ancla cercana y descartando montos."""
+def diagnose_otp_extraction(title: str, body: str) -> tuple[Optional[str], str]:
+    """Extrae código OTP y devuelve motivo legible sin exponer contenido ni códigos."""
     text = f"{title or ''} {body or ''}".strip()
     if not text:
-        return None
+        return None, "Notificación vacía"
     anchors = [m for m in _OTP_ANCHORS_RE.finditer(text)]
     if not anchors:
-        return None
+        return None, "Sin palabra ancla OTP (código, verificación, 2FA, PIN...)"
 
+    saw_candidate = False
     for m in _OTP_TOKEN_RE.finditer(text):
         raw_tok = m.group(1)
         tok = raw_tok.replace("-", "").replace(" ", "")
         digit_count = sum(1 for c in tok if c.isdigit())
         if digit_count < 3 or len(tok) < 4 or len(tok) > 8:
             continue
+        saw_candidate = True
         start, end = m.span()
         before = text[max(0, start - 6) : start]
-        after = text[end : min(len(text), end + 8)]
-        if _CURRENCY_BEFORE_RE.search(before) or _CURRENCY_AFTER_RE.search(after):
+        before_wide = text[max(0, start - 32) : start]
+        after = text[end : min(len(text), end + 12)]
+        if _CURRENCY_BEFORE_RE.search(before_wide) or _CURRENCY_AFTER_RE.search(after):
+            continue
+        if before.endswith(",") or after.startswith(","):
             continue
         if after.startswith(".") and len(after) > 1 and after[1].isdigit():
+            continue
+        if _FALSE_POSITIVE_BEFORE_RE.search(before_wide):
             continue
         # Exigir cercanía real (<= 75 chars) con la palabra ancla OTP
         near_anchor = any(min(abs(start - a.end()), abs(a.start() - end)) <= 75 for a in anchors)
         if not near_anchor:
             continue
         # Descartar años calendarios comunes salvo si están pegados a "código/otp/pin:"
-        if tok in {"2024", "2025", "2026", "2027", "2028"} and ":" not in before:
+        if tok in {"2020", "2021", "2022", "2023", "2024", "2025", "2026", "2027", "2028", "2029", "2030"} and ":" not in before:
             continue
-        return tok
-    return None
+        return tok, "Código extraído"
+    if saw_candidate:
+        return None, "Descartado como falso positivo (monto, año, pedido o lejos del ancla)"
+    return None, "No se encontró secuencia válida de 4-8 dígitos"
+
+
+def extract_otp_code(title: str, body: str) -> Optional[str]:
+    """Extrae códigos OTP (4-8 chars) exigiendo palabra ancla cercana y descartando montos/pedidos/años."""
+    code, _reason = diagnose_otp_extraction(title, body)
+    return code
 
 
 def is_clipboard_excluded_from_monitor() -> bool:
@@ -433,6 +455,9 @@ class OtpReader(QObject):
 
     otp_detected = Signal(str, str, int)  # code, source_app, target_hwnd
     otp_expired = Signal()
+    diagnostic_updated = Signal(dict)  # metadatos seguros sin contenido ni códigos
+
+    _DEDUP_TTL_SEC = 60.0
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -443,6 +468,16 @@ class OtpReader(QObject):
         self._backup_clipboard: Optional[str] = None
         self._clipboard_dirty = False
         self._paste_in_progress = False
+        self._recent_codes: dict[str, float] = {}
+        self._notification_permission = "Desactivado"
+        self._last_diagnostic: dict = {
+            "permission": self._notification_permission,
+            "channel": "",
+            "source_app": "—",
+            "allowed_source": None,
+            "outcome": "Sin eventos aún",
+            "timestamp": "",
+        }
 
         self._ttl_timer = QTimer(self)
         self._ttl_timer.setSingleShot(True)
@@ -472,6 +507,32 @@ class OtpReader(QObject):
         if self.imap_watcher is not None:
             self.imap_watcher.notify_system_resume()
 
+    def set_notification_permission(self, label: str) -> None:
+        clean = str(label or "").strip() or "Desactivado"
+        self._notification_permission = clean
+        self._last_diagnostic["permission"] = clean
+        self.diagnostic_updated.emit(dict(self._last_diagnostic))
+
+    def get_diagnostic_snapshot(self) -> dict:
+        return dict(self._last_diagnostic)
+
+    def _record_diagnostic(
+        self,
+        channel: str,
+        source_app: str,
+        allowed_source: Optional[bool],
+        outcome: str,
+    ) -> None:
+        self._last_diagnostic = {
+            "permission": self._notification_permission,
+            "channel": channel,
+            "source_app": (source_app or "Desconocida")[:64],
+            "allowed_source": allowed_source,
+            "outcome": outcome,
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+        }
+        self.diagnostic_updated.emit(dict(self._last_diagnostic))
+
     def _on_imap_email_arrived(self, source_label: str, subject: str, body: str) -> None:
         self.on_notification("imap_email", source_label, subject, body, require_login_foreground=False)
 
@@ -483,25 +544,42 @@ class OtpReader(QObject):
         body: str,
         require_login_foreground: bool = False,
     ) -> Optional[str]:
+        channel = "imap" if aumid == "imap_email" else "notification"
+        src_label = (app_name or aumid or "Desconocida").strip()
         if self._suspended:
+            self._record_diagnostic(channel, src_label, None, "Suspendido por Modo Juego")
             return None
-        if not is_allowed_otp_source(aumid, app_name):
+        allowed = is_allowed_otp_source(aumid, app_name)
+        if not allowed:
+            self._record_diagnostic(channel, src_label, False, "App fuera de la lista permitida")
             return None
-        code = extract_otp_code(title, body)
+        code, reason = diagnose_otp_extraction(title, body)
         if not code:
+            self._record_diagnostic(channel, src_label, True, reason)
+            return None
+
+        now_m = time.monotonic()
+        expired_keys = [k for k, ts in self._recent_codes.items() if (now_m - ts) >= self._DEDUP_TTL_SEC]
+        for k in expired_keys:
+            self._recent_codes.pop(k, None)
+        if code in self._recent_codes:
+            self._record_diagnostic(channel, src_label, True, "Duplicado reciente (ya avisado)")
             return None
 
         target_hwnd = 0
         if require_login_foreground:
             allowed_fg, fg_hwnd = is_browser_or_login_foreground()
             if not allowed_fg:
+                self._record_diagnostic(channel, src_label, True, "Ventana de destino no activa")
                 return None
             target_hwnd = fg_hwnd
 
+        self._recent_codes[code] = now_m
         self._active_code = code
         self._active_source = app_name or aumid or "OTP"
         self._target_hwnd = target_hwnd
         self._ttl_timer.start(OTP_TTL_MS)
+        self._record_diagnostic(channel, src_label, True, "Código extraído")
         self.otp_detected.emit(code, self._active_source, target_hwnd)
         return code
 
@@ -573,6 +651,7 @@ class OtpReader(QObject):
     def shutdown(self) -> None:
         if self.imap_watcher is not None:
             self.imap_watcher.stop()
+        self._recent_codes.clear()
         self.expire_and_wipe()
 
 
@@ -589,6 +668,16 @@ def _decode_mime_header(val: str) -> str:
         else:
             parts.append(str(chunk))
     return "".join(parts).strip()
+
+
+def _clean_html_fragment(raw_html: str) -> str:
+    cleaned = re.sub(r"<!--.*?-->", " ", raw_html, flags=re.DOTALL)
+    cleaned = re.sub(r"<head[^>]*>.*?</head>", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<style[^>]*>.*?</style>", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<script[^>]*>.*?</script>", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = _html_mod.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _extract_email_body(msg: email.message.Message) -> str:
@@ -611,14 +700,14 @@ def _extract_email_body(msg: email.message.Message) -> str:
         else:
             html_parts.append(decoded)
 
-    if plain_parts:
-        return "\n".join(plain_parts)[:4000]
-    if html_parts:
-        cleaned = re.sub(r"<style[^>]*>.*?</style>", " ", html_parts[0], flags=re.IGNORECASE | re.DOTALL)
-        cleaned = re.sub(r"<script[^>]*>.*?</script>", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
-        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-        cleaned = _html_mod.unescape(cleaned)
-        return re.sub(r"\s+", " ", cleaned).strip()[:4000]
+    plain_text = "\n".join(plain_parts).strip() if plain_parts else ""
+    html_text = _clean_html_fragment(html_parts[0]) if html_parts else ""
+    if plain_text:
+        if html_text and not extract_otp_code("", plain_text):
+            return f"{plain_text}\n{html_text}"[:4000]
+        return plain_text[:4000]
+    if html_text:
+        return html_text[:4000]
     return ""
 
 

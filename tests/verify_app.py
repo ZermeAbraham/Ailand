@@ -2750,6 +2750,89 @@ def test_otp_fase2_delivery_and_hotkey(tmp_dir: Path) -> None:
     print("[PASS] OTP Fase 2: Isla con Pegar, clic en isla, atajo configurable, Win+V excluido y restauración")
 
 
+def test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir: Path) -> None:
+    import email as _email
+    from modules.otp_reader import _extract_email_body, extract_otp_code
+
+    # 1) Pruebas ampliadas de extract_otp_code con datos inventados
+    # Asuntos con código
+    assert extract_otp_code("482910 es tu código de verificación", "No compartas este código.") == "482910"
+    assert extract_otp_code("Tu código de acceso: 901-284", "") == "901284"
+    # Espacios y guiones
+    assert extract_otp_code("Verificación", "Tu código temporal es 482 910") == "482910"
+    assert extract_otp_code("Security code", "Use passcode 12 34 56 to sign in") == "123456"
+    assert extract_otp_code("Acceso 2FA", "Tu token es AB1-23C") == "AB123C"
+    # Correos HTML (y multipart donde text/plain no trae código pero HTML sí)
+    raw_html_mail = (
+        b"Content-Type: multipart/alternative; boundary=\"b3\"\r\n\r\n"
+        b"--b3\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+        b"Abre este correo en HTML.\r\n"
+        b"--b3\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        b"<html><head><style>.c{color:#123456;}</style></head><body>"
+        b"<!-- 999888 --><div>Tu c&oacute;digo de confirmaci&oacute;n es "
+        b"<span style=\"color:#654321\">734 912</span>.</div></body></html>\r\n--b3--\r\n"
+    )
+    msg_html = _email.message_from_bytes(raw_html_mail)
+    clean_body = _extract_email_body(msg_html)
+    assert extract_otp_code("Acceso", clean_body) == "734912"
+
+    # Falsos positivos: montos, años, pedidos, facturas, hex
+    assert extract_otp_code("Confirmación de compra", "Pago aprobado por $1,250.00 MXN") is None
+    assert extract_otp_code("Confirmación de pago", "Total 4500 MXN en tu tarjeta") is None
+    assert extract_otp_code("Confirmación", "Cargos por USD 1999 autorizados") is None
+    assert extract_otp_code("Confirmación 2026", "Resumen anual de cuenta 2026") is None
+    assert extract_otp_code("Confirmación de pedido", "Pedido #849201 confirmado hoy") is None
+    assert extract_otp_code("Confirmación de orden", "Order #998123 enviado; Factura 445566") is None
+    # Falso positivo seguido de código real
+    assert extract_otp_code("Confirmación 2026", "Pedido #849201 • Tu código de verificación es 619-402") == "619402"
+
+    # 2) Deduplicación correo + notificación y diagnóstico visible sin contenido ni códigos
+    st = StorageManager(tmp_dir / "fase3_diag.db")
+    island = IslandWindow(st)
+    try:
+        island.set_otp_reader_enabled(True)
+        detected_events: list[tuple[str, str]] = []
+        island.otp_reader.otp_detected.connect(lambda c, s, _h: detected_events.append((c, s)))
+
+        # Llega primero por Gmail IMAP
+        c1 = island.otp_reader.on_notification("imap_email", "Gmail", "Tu código OTP es 884422", "")
+        assert c1 == "884422"
+        assert len(detected_events) == 1
+
+        # Mismo código llega segundos después por Enlace Móvil -> se deduplica (solo 1 aviso)
+        c2 = island.otp_reader.on_notification("YourPhone", "Enlace Móvil", "SMS", "Tu código OTP es 884422")
+        assert c2 is None
+        assert len(detected_events) == 1
+        snap = island.otp_reader.get_diagnostic_snapshot()
+        assert snap["source_app"] == "Enlace Móvil"
+        assert snap["allowed_source"] is True
+        assert "Duplicado" in snap["outcome"]
+        assert "884422" not in str(snap) and "Tu código OTP" not in str(snap)
+
+        # App fuera de lista permitida -> registrado sin contenido
+        island.otp_reader.on_notification("Steam.exe", "Steam", "Oferta", "Tu código es 123456")
+        snap_blk = island.otp_reader.get_diagnostic_snapshot()
+        assert snap_blk["allowed_source"] is False
+        assert "lista permitida" in snap_blk["outcome"]
+        assert "123456" not in str(snap_blk)
+
+        # UI en Ajustes -> Integraciones refleja diagnóstico
+        sw = island.open_settings_window(open_integrations=True)
+        QApplication.processEvents()
+        assert sw.settings_tab.diag_allow_lbl.text() == "No"
+        assert "Steam" in sw.settings_tab.diag_app_lbl.text()
+        assert "lista permitida" in sw.settings_tab.diag_outcome_lbl.text()
+        assert "123456" not in sw.settings_tab.diag_outcome_lbl.text()
+        sw.close()
+        QApplication.processEvents()
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+        st.close()
+    print("[PASS] OTP Fase 3: Diagnóstico sin secretos, deduplicación y extract_otp_code ampliado")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -2796,6 +2879,8 @@ def main() -> int:
         test_otp_fase1_imap_idle(tmp_dir)
         gc.collect()
         test_otp_fase2_delivery_and_hotkey(tmp_dir)
+        gc.collect()
+        test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")
