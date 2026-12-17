@@ -2185,6 +2185,115 @@ def test_fase1_generic_display_profiles(tmp_dir: Path) -> None:
     print("[PASS] Fase 1: Perfiles genéricos, migración JSON, monitores idénticos y UI sin perfiles fijos")
 
 
+def test_fase3_unrestricted_and_onboarding(tmp_dir: Path) -> None:
+    from app.config import APP_VERSION
+    from app.services.converter_service import SUPPORTED_CURRENCIES, SmartConverterService, detect_system_currency
+    from app.services.gemini_service import GeminiService
+    from app.services.notification_service import NotificationService
+    from app.services.weather_service import WeatherService, default_city_from_locale
+    from app.ui.game_bar_widget import GamerHubWidget
+    from app.ui.gemini_tab import GeminiTab
+    from app.ui.notifications_tab import NotificationsTab
+    from app.ui.onboarding_dialog import OnboardingDialog
+    from app.ui.quick_ask_widget import QuickAskWidget
+    from modules.display_audio import DisplayAudioManager
+
+    # 1) Valores regionales por defecto (ciudad y moneda) + MXN conservado como opción
+    city = default_city_from_locale()
+    assert isinstance(city, dict) and city.get("name") and "latitude" in city and "longitude" in city
+    sys_cur = detect_system_currency()
+    assert sys_cur in SUPPORTED_CURRENCIES
+    assert "MXN" in SUPPORTED_CURRENCIES
+
+    st = StorageManager(db_path=tmp_dir / "fase3.db")
+    conv = SmartConverterService(st)
+    assert conv.get_default_currency() == sys_cur
+    assert conv.set_default_currency("EUR") == "EUR"
+    assert conv.get_default_currency() == "EUR"
+    assert conv.evaluate("10usd to mxn=", require_equals=True) is not None
+
+    # 2) NotificationsTab sin errores y guía cuando falta permiso / está desactivado
+    ns = NotificationService(st)
+    ntab = NotificationsTab(ns)
+    ntab.show()
+    QApplication.processEvents()
+    assert hasattr(ntab, "btn_test") and hasattr(ntab, "perm_guide_banner")
+    ntab.set_listener_status("Desactivado", False)
+    assert ntab.perm_guide_banner.isVisible()
+    ntab.set_listener_status("Conectado", True)
+    assert not ntab.perm_guide_banner.isVisible()
+    ns.shutdown()
+    ntab.close()
+
+    # 3) HDR oculto si no hay monitores HDR activos
+    gb = GamerHubWidget(
+        on_select_profile=lambda _p: None,
+        on_open_playnite=lambda: None,
+        on_close=lambda: None,
+    )
+    gb.show()
+    gb.set_hdr_monitors([{"target_id": 1, "name": "NoHDR", "hdr_supported": False, "hdr_enabled": False}])
+    QApplication.processEvents()
+    assert not gb._hdr_container.isVisible()
+    gb.close()
+
+    # 4) GeminiTab y QuickAsk sin API key: guía visible y conversor local operativo
+    gem = GeminiService(st)
+    old_env = (os.environ.pop("GEMINI_API_KEY", None), os.environ.pop("GOOGLE_API_KEY", None))
+    try:
+        gtab = GeminiTab(gem, conv, lambda: {}, lambda: None, lambda _t, _s: None)
+        gtab.show()
+        QApplication.processEvents()
+        assert gtab.key_missing_banner.isVisible()
+        gtab.prompt_in.setText("hola")
+        gtab._send_prompt()
+        assert "Google AI Studio" in gtab.msgs_layout.itemAt(gtab.msgs_layout.count() - 2).widget()._body_lbl.text()
+        gtab.close()
+
+        qa = QuickAskWidget(gem, conv, lambda: {}, lambda: None, lambda: None, lambda _t, _s: None, on_open_settings=lambda: None)
+        qa.show()
+        qa.prompt_in.setText("quién eres")
+        qa._on_submit()
+        assert "API Key pendiente" in qa.reply_meta_lbl.text()
+        qa.close()
+    finally:
+        if old_env[0] is not None:
+            os.environ["GEMINI_API_KEY"] = old_env[0]
+        if old_env[1] is not None:
+            os.environ["GOOGLE_API_KEY"] = old_env[1]
+
+    # 5) Onboarding de 5 pasos omitible y funcional sin datos previos
+    st_skip = StorageManager(db_path=tmp_dir / "fase3_skip.db")
+    dlg_skip = OnboardingDialog(st_skip)
+    assert f"v{APP_VERSION}" in dlg_skip.windowTitle()
+    assert dlg_skip.stack.count() == 5
+    assert not dlg_skip.chk_notif_optin.isChecked()
+    assert not dlg_skip.chk_otp_optin.isChecked()
+    dlg_skip.skip_onboarding()
+    assert st_skip.get_setting("onboarding_done", False) is True
+
+    st_save = StorageManager(db_path=tmp_dir / "fase3_save.db")
+    ws = WeatherService(st_save)
+    conv2 = SmartConverterService(st_save)
+    gem2 = GeminiService(st_save)
+    da2 = DisplayAudioManager(profiles_path=tmp_dir / "ob_profiles.json")
+    dlg_ok = OnboardingDialog(st_save, weather=ws, converter=conv2, gemini=gem2, display_audio=da2)
+    idx_eur = dlg_ok.currency_combo.findData("EUR")
+    if idx_eur >= 0:
+        dlg_ok.currency_combo.setCurrentIndex(idx_eur)
+    dlg_ok.ob_prof_name_in.setText("Inicial")
+    dlg_ok._save_first_profile()
+    assert len(da2.list_profile_entries()) == 1
+    dlg_ok._on_confirm()
+    assert conv2.get_default_currency() == "EUR"
+    assert st_save.get_setting("onboarding_done", False) is True
+
+    st.close()
+    st_skip.close()
+    st_save.close()
+    print("[PASS] Fase 3: Uso sin restricciones, defaults regionales y onboarding omitible")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -2223,6 +2332,8 @@ def main() -> int:
         test_fase0_music_pill_and_resize(tmp_dir)
         gc.collect()
         test_fase1_generic_display_profiles(tmp_dir)
+        gc.collect()
+        test_fase3_unrestricted_and_onboarding(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")
