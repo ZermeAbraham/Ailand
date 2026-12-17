@@ -2762,6 +2762,8 @@ def test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir: Path) -> None:
     assert extract_otp_code("Verificación", "Tu código temporal es 482 910") == "482910"
     assert extract_otp_code("Security code", "Use passcode 12 34 56 to sign in") == "123456"
     assert extract_otp_code("Acceso 2FA", "Tu token es AB1-23C") == "AB123C"
+    assert extract_otp_code("Verificación", "Código de acceso: 1234-5678") == "12345678"
+    assert extract_otp_code("Banco", "Código de pago: 482910") == "482910"
     # Correos HTML (y multipart donde text/plain no trae código pero HTML sí)
     raw_html_mail = (
         b"Content-Type: multipart/alternative; boundary=\"b3\"\r\n\r\n"
@@ -2785,6 +2787,7 @@ def test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir: Path) -> None:
     assert extract_otp_code("Confirmación de orden", "Order #998123 enviado; Factura 445566") is None
     # Falso positivo seguido de código real
     assert extract_otp_code("Confirmación 2026", "Pedido #849201 • Tu código de verificación es 619-402") == "619402"
+    assert extract_otp_code("Confirmación: 2026 resumen anual", "Si dudas llama al 555-1234. Código: 719304") == "719304"
 
     # 2) Deduplicación correo + notificación y diagnóstico visible sin contenido ni códigos
     st = StorageManager(tmp_dir / "fase3_diag.db")

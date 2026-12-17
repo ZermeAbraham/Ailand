@@ -6,9 +6,11 @@ import ctypes
 import email
 import email.header
 import email.utils
+import hashlib
 import html as _html_mod
 import imaplib
 import logging
+import os
 import re
 import select
 import socket
@@ -146,15 +148,16 @@ _OTP_ANCHORS_RE = re.compile(
     re.IGNORECASE,
 )
 _OTP_TOKEN_RE = re.compile(
-    r"(?<![#\w])([A-Z0-9]{4,8}|\d{3}[-\s]\d{3,4}|\d{2}[-\s]\d{2}[-\s]\d{2}|[A-Z0-9]{3}[-\s][A-Z0-9]{3})(?![\w])"
+    r"(?<![#\w])(\d{4}[-\s]\d{4}|\d{3}[-\s]\d{3,4}|\d{2}[-\s]\d{2}[-\s]\d{2}|[A-Z0-9]{3}[-\s][A-Z0-9]{3}|[A-Z0-9]{4,8})(?![\w])"
 )
 _CURRENCY_BEFORE_RE = re.compile(r"(?:[$€£¥]\s*|(?:MXN|USD|EUR|GBP|CAD)\s*)$", re.IGNORECASE)
 _CURRENCY_AFTER_RE = re.compile(r"^\s*(?:MXN|USD|EUR|GBP|CAD|pesos|d[oó]lares|euros)\b", re.IGNORECASE)
 _FALSE_POSITIVE_BEFORE_RE = re.compile(
-    r"(?:pedido|orden|order|factura|invoice|ticket|folio|gu[ií]a|env[ií]o|tracking|"
-    r"ref(?:erencia)?|compra|total|importe|monto|precio|pago|color|background)\s*[#:\-Nn°º.\s]*$",
+    r"(?:pedido|orden|order|factura|invoice|ticket|folio|gu[ií]a|tracking|"
+    r"ref(?:erencia)?|total|importe|monto|precio|tel[eé]fono|llama\s+al|call|color|background)\s*[#:\-Nn°º.\s]*$",
     re.IGNORECASE,
 )
+_EXPLICIT_PIN_COLON_RE = re.compile(r"(?:c[oó]digo|otp|pin|passcode)\s*:\s*$", re.IGNORECASE)
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -279,7 +282,7 @@ def diagnose_otp_extraction(title: str, body: str) -> tuple[Optional[str], str]:
         if not near_anchor:
             continue
         # Descartar años calendarios comunes salvo si están pegados a "código/otp/pin:"
-        if tok in {"2020", "2021", "2022", "2023", "2024", "2025", "2026", "2027", "2028", "2029", "2030"} and ":" not in before:
+        if tok in {"2020", "2021", "2022", "2023", "2024", "2025", "2026", "2027", "2028", "2029", "2030"} and not _EXPLICIT_PIN_COLON_RE.search(before_wide):
             continue
         return tok, "Código extraído"
     if saw_candidate:
@@ -468,6 +471,7 @@ class OtpReader(QObject):
         self._backup_clipboard: Optional[str] = None
         self._clipboard_dirty = False
         self._paste_in_progress = False
+        self._recent_salt = os.urandom(16)
         self._recent_codes: dict[str, float] = {}
         self._notification_permission = "Desactivado"
         self._last_diagnostic: dict = {
@@ -533,6 +537,15 @@ class OtpReader(QObject):
         }
         self.diagnostic_updated.emit(dict(self._last_diagnostic))
 
+    def _code_dedup_key(self, code: str) -> str:
+        return hashlib.sha256(self._recent_salt + code.encode("utf-8")).hexdigest()
+
+    def _prune_recent_codes(self, now_m: Optional[float] = None) -> None:
+        ref = time.monotonic() if now_m is None else now_m
+        expired_keys = [k for k, ts in self._recent_codes.items() if (ref - ts) >= self._DEDUP_TTL_SEC]
+        for k in expired_keys:
+            self._recent_codes.pop(k, None)
+
     def _on_imap_email_arrived(self, source_label: str, subject: str, body: str) -> None:
         self.on_notification("imap_email", source_label, subject, body, require_login_foreground=False)
 
@@ -559,10 +572,9 @@ class OtpReader(QObject):
             return None
 
         now_m = time.monotonic()
-        expired_keys = [k for k, ts in self._recent_codes.items() if (now_m - ts) >= self._DEDUP_TTL_SEC]
-        for k in expired_keys:
-            self._recent_codes.pop(k, None)
-        if code in self._recent_codes:
+        self._prune_recent_codes(now_m)
+        dedup_key = self._code_dedup_key(code)
+        if dedup_key in self._recent_codes:
             self._record_diagnostic(channel, src_label, True, "Duplicado reciente (ya avisado)")
             return None
 
@@ -574,7 +586,7 @@ class OtpReader(QObject):
                 return None
             target_hwnd = fg_hwnd
 
-        self._recent_codes[code] = now_m
+        self._recent_codes[dedup_key] = now_m
         self._active_code = code
         self._active_source = app_name or aumid or "OTP"
         self._target_hwnd = target_hwnd
@@ -617,6 +629,7 @@ class OtpReader(QObject):
     def expire_and_wipe(self) -> None:
         self._ttl_timer.stop()
         self._paste_in_progress = False
+        self._prune_recent_codes()
         if self._clipboard_dirty:
             try:
                 restore_clipboard_text_win32(self._backup_clipboard)
@@ -704,7 +717,7 @@ def _extract_email_body(msg: email.message.Message) -> str:
     html_text = _clean_html_fragment(html_parts[0]) if html_parts else ""
     if plain_text:
         if html_text and not extract_otp_code("", plain_text):
-            return f"{plain_text}\n{html_text}"[:4000]
+            return f"{html_text}\n{plain_text}"[:4000]
         return plain_text[:4000]
     if html_text:
         return html_text[:4000]
