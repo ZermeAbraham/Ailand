@@ -49,7 +49,15 @@ if (-not $SkipPyInstaller) {
     }
 }
 
-Write-Host "[3/4] Ejecutando --smoke-test y empaquetando Ailand-Windows.zip..."
+Write-Host "[3/4] Copiando avisos legales, ejecutando --smoke-test y empaquetando Ailand-Windows.zip..."
+foreach ($LegalFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+    $SrcLegal = Join-Path $Root $LegalFile
+    if (-not (Test-Path $SrcLegal)) {
+        throw "Falta archivo legal obligatorio: $SrcLegal"
+    }
+    Copy-Item -Path $SrcLegal -Destination (Join-Path $AppDist $LegalFile) -Force
+}
+
 $env:AILAND_NO_AUTO_UPDATE = "1"
 $SmokeOut = & $DistExe --smoke-test 2>&1 | Out-String
 $SmokeExit = $LASTEXITCODE

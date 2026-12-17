@@ -25,6 +25,7 @@ hidden_imports = sorted(
             "app.ui.game_bar_widget",
             "app.ui.perf_overlay",
             "app.ui.mascot",
+            "app.crypto",
             "app.services.win32_windows",
             "app.services.updater_service",
             "app.services.download_monitor",

@@ -20,6 +20,7 @@ PrivilegesRequired=lowest
 DisableProgramGroupPage=yes
 OutputDir=..\release
 OutputBaseFilename=Ailand-{#MyAppVersion}-Setup
+LicenseFile=..\LICENSE
 SetupIconFile=..\assets\ailand.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
@@ -38,6 +39,8 @@ Name: "startup"; Description: "Iniciar Ailand automáticamente con Windows"; Gro
 
 [Files]
 Source: "{#AppDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
