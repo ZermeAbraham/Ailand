@@ -1101,8 +1101,8 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert island._hover_timer.interval() <= 20, f"Hover delay excesivo: {island._hover_timer.interval()}"
         assert isinstance(island._morph_anim, QPropertyAnimation)
         assert island._morph_anim.easingCurve().type() == QEasingCurve.Type.OutCubic
-        assert 33 <= island._eyes_timer.interval() <= 42
-        assert island._eyes_timer.isActive(), "Ojitos deben animar a 24-30 FPS en escritorio en reposo"
+        assert 33 <= island._eyes_timer.interval() <= 250
+        assert island._eyes_timer.isActive(), "Monitor bajo demanda de ojitos debe estar activo en escritorio"
         island._eye_phase_until = 0.0
         island._on_eyes_tick()
         assert island._eye_mood in ("normal", "curious", "alert", "sleep")
@@ -2836,6 +2836,106 @@ def test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir: Path) -> None:
     print("[PASS] OTP Fase 3: Diagnóstico sin secretos, deduplicación y extract_otp_code ampliado")
 
 
+def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
+    from app.themes import get_theme
+    from app.ui import mascot as mascot_mod
+    from app.ui.mascot import MascotWidget
+
+    # 1) MascotWidget: en reposo con cursor quieto no redibuja a 25 FPS y se detiene al desactivar
+    from app.ui import island_window as iw_mod
+
+    orig_blink = mascot_mod._blink_openness
+    orig_idle_m = mascot_mod.get_idle_seconds
+    orig_idle_iw = iw_mod.get_idle_seconds
+    mascot_mod._blink_openness = lambda _n: 1.0
+    mascot_mod.get_idle_seconds = lambda: 0.0
+    iw_mod.get_idle_seconds = lambda: 0.0
+    m = MascotWidget(get_theme("obsidian"), size=64)
+    m.show()
+    QApplication.processEvents()
+    paint_calls = [0]
+    orig_update = m.update
+
+    def _counted_update(*args, **kwargs):
+        paint_calls[0] += 1
+        return orig_update(*args, **kwargs)
+
+    m.update = _counted_update
+    m._last_blink_active = False
+    m._hover = False
+    m._hover_t = 0.0
+    m._cheer_until = 0.0
+    try:
+        m._on_tick()
+        m._on_tick()
+        assert paint_calls[0] == 0, f"MascotWidget redibujó en reposo sin cambios: {paint_calls[0]}"
+        assert m._timer.interval() >= 200
+        m.set_animations_enabled(False)
+        assert not m._timer.isActive()
+    finally:
+        mascot_mod._blink_openness = orig_blink
+        mascot_mod.get_idle_seconds = orig_idle_m
+        m.close()
+
+    # 2) IslandWindow + SettingsTab interruptor "Animación de mascota y ojos"
+    from app.services.media_service import MediaSnapshot
+
+    st = StorageManager(tmp_dir / "fase4_mascot.db")
+    island = IslandWindow(st)
+    island.media.inject_preview(MediaSnapshot(), None)
+    island.download_monitor.blockSignals(True)
+    island.download_monitor.stop()
+    island._active_download = None
+    island.show()
+    QApplication.processEvents()
+    island._update_eyes_timer_state()
+    try:
+        assert island._eyes_timer.isActive()
+        island._next_blink_mono = time.monotonic() + 30.0
+        island._blink_start_mono = 0.0
+        island._eye_idle_cooldown_until = 0.0
+        island._eye_gaze = (0.0, 0.0)
+        island._eye_mood = "normal"
+        island_updates = [0]
+        orig_island_update = island.update
+        island.update = lambda *a, **kw: (island_updates.__setitem__(0, island_updates[0] + 1), orig_island_update(*a, **kw))[1]
+        island._on_eyes_tick()
+        island._on_eyes_tick()
+        assert island._eyes_timer.interval() >= 200
+        assert island_updates[0] == 0, f"IslandWindow redibujó ojitos en reposo sin cambios: {island_updates[0]}"
+        island.update = orig_island_update
+
+        sw = island.open_settings_window(open_integrations=False)
+        QApplication.processEvents()
+        assert hasattr(sw.settings_tab, "_mascot_anim_sw")
+        assert sw.settings_tab._mascot_anim_sw.isChecked() is True
+        sw.settings_tab._mascot_anim_sw.setChecked(False)
+        QApplication.processEvents()
+        assert st.get_setting("mascot_animations_enabled", True) is False
+        assert not island._eyes_timer.isActive()
+        sw.settings_tab._mascot_anim_sw.setChecked(True)
+        QApplication.processEvents()
+        assert st.get_setting("mascot_animations_enabled", False) is True
+        assert island._eyes_timer.isActive()
+        sw.close()
+        QApplication.processEvents()
+    finally:
+        iw_mod.get_idle_seconds = orig_idle_iw
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+        st.close()
+
+    # 3) README.md sin comentarios TODO y documentando IMAP + privacidad + capturas
+    readme_txt = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
+    assert "<!-- TODO" not in readme_txt
+    assert "docs/screenshots/" in readme_txt
+    assert "IMAP IDLE" in readme_txt
+    assert "BODY.PEEK" in readme_txt
+    assert "DPAPI" in readme_txt
+    print("[PASS] Fase 4 Pendientes: Mascota eficiente en reposo, interruptor en Ajustes y README")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -2884,6 +2984,8 @@ def main() -> int:
         test_otp_fase2_delivery_and_hotkey(tmp_dir)
         gc.collect()
         test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir)
+        gc.collect()
+        test_fase4_mascot_idle_and_readme(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

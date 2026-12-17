@@ -332,6 +332,7 @@ class IslandWindow(QWidget):
         self._game_mode_action = str(storage.get_setting("game_mode_action", "suspend_hide"))
         self._gamepad_haptics = bool(storage.get_setting("gamepad_haptics", True))
         self._auto_close_launchers = bool(storage.get_setting("auto_close_launchers", False))
+        self._mascot_animations_enabled = bool(storage.get_setting("mascot_animations_enabled", True))
         self._otp_reader_enabled = bool(storage.get_setting("otp_reader_enabled", False))
         self._otp_paste_hotkey = str(
             storage.get_setting("otp_paste_hotkey", DEFAULT_OTP_PASTE_HOTKEY) or DEFAULT_OTP_PASTE_HOTKEY
@@ -395,8 +396,8 @@ class IslandWindow(QWidget):
         self._active_tab_fade_anim: Optional[QVariantAnimation] = None
         self._active_fade_target: Optional[QWidget] = None
 
-        # Animación de ojitos mascota en reposo (25 FPS, 0% CPU en gaming)
-        self._eyes_tracking_enabled = True
+        # Animación de ojitos bajo demanda (0 FPS en reposo sin movimiento, 0% CPU en gaming)
+        self._eyes_tracking_enabled = self._mascot_animations_enabled
         self._eye_gaze: tuple[float, float] = (0.0, 0.0)
         self._eye_blink: float = 0.0
         self._eye_mood: str = "normal"  # "normal" | "curious" | "alert"
@@ -406,6 +407,8 @@ class IslandWindow(QWidget):
         self._eye_idle_target: tuple[float, float] = (0.0, 0.0)
         self._next_blink_mono: float = time.monotonic() + 3.2
         self._blink_start_mono: float = 0.0
+        self._last_eye_cursor_pos = QCursor.pos()
+        self._eye_idle_cooldown_until: float = 0.0
 
         # Micro-pulso táctil (120 ms) al hacer clic en portada/reproductor
         self._click_pulse: float = 0.0
@@ -855,6 +858,7 @@ class IslandWindow(QWidget):
             weather=self._modules["weather"],
         )
         self.home_tab.set_robot_name(self._robot_name)
+        self.home_tab.mascot.set_animations_enabled(self._mascot_animations_enabled)
         self.music_tab = MusicTab(
             on_play_pause=self.media.toggle_play_pause,
             on_prev=self.media.prev_track,
@@ -973,6 +977,8 @@ class IslandWindow(QWidget):
         self._minimal_hub.hide()
         self._minimal_hub.nav_capsule.installEventFilter(self)
         self._minimal_hub.set_robot_name(self._robot_name)
+        if hasattr(self._minimal_hub, "mascot"):
+            self._minimal_hub.mascot.set_animations_enabled(self._mascot_animations_enabled)
         self._minimal_hub.set_modules_state(
             gemini=self._modules["gemini"],
             pomodoro=self._modules["pomodoro"],
@@ -1285,6 +1291,8 @@ class IslandWindow(QWidget):
                 otp_paste_hotkey=self._otp_paste_hotkey,
                 on_otp_paste_hotkey_changed=self.set_otp_paste_hotkey,
                 otp_diagnostic=self.otp_reader.get_diagnostic_snapshot(),
+                mascot_animations_enabled=self._mascot_animations_enabled,
+                on_mascot_animations_enabled=self.set_mascot_animations_enabled,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -2526,6 +2534,22 @@ class IslandWindow(QWidget):
         if self._minimal_hub is not None:
             self._minimal_hub.set_robot_name(clean)
         self.show_toast(clean, "¡Hola! Nuevo nombre guardado")
+
+    def set_mascot_animations_enabled(self, enabled: bool) -> None:
+        val = bool(enabled)
+        self._mascot_animations_enabled = val
+        self.storage.set_setting("mascot_animations_enabled", val)
+        self._eyes_tracking_enabled = val and not self._gaming_mode_active
+        if not val:
+            self._eye_gaze = (0.0, 0.0)
+            self._eye_blink = 0.0
+            self._blink_start_mono = 0.0
+        if self.home_tab is not None:
+            self.home_tab.mascot.set_animations_enabled(val)
+        if self._minimal_hub is not None and hasattr(self._minimal_hub, "mascot"):
+            self._minimal_hub.mascot.set_animations_enabled(val)
+        self._update_eyes_timer_state()
+        self.update()
 
     def set_fullscreen_behavior(self, mode: str) -> None:
         self._fullscreen_behavior = mode if mode in ("micro", "hide", "off") else "micro"
@@ -3786,11 +3810,12 @@ class IslandWindow(QWidget):
         if self._state in ("compact", "toast") or self._drag_hover_visual or orb_spinning:
             self.update()
 
-    # ── Ojitos (25 FPS en escritorio, 0% CPU en juego), Gaming OLED, Game Bar y VRAM Guard ──
+    # ── Ojitos bajo demanda (0 FPS en reposo sin movimiento, 0% CPU en juego), Gaming OLED, Game Bar y VRAM Guard ──
     def _update_eyes_timer_state(self) -> None:
         should_run = bool(
             not self._gaming_mode_active
             and not self._paused_for_game
+            and self._mascot_animations_enabled
             and self._eyes_tracking_enabled
             and self._state == "compact"
             and self._active_download is None
@@ -3800,35 +3825,37 @@ class IslandWindow(QWidget):
         )
         if should_run:
             if not self._eyes_timer.isActive():
+                self._eyes_timer.setInterval(250)
                 self._eyes_timer.start()
         else:
             if self._eyes_timer.isActive():
                 self._eyes_timer.stop()
 
     def _on_eyes_tick(self) -> None:
-        if self._gaming_mode_active or self._paused_for_game or self._state != "compact":
+        if (
+            self._gaming_mode_active
+            or self._paused_for_game
+            or not self._mascot_animations_enabled
+            or self._state != "compact"
+        ):
             self._eyes_timer.stop()
             return
 
         now = time.monotonic()
         changed = False
 
-        if now >= self._eye_phase_until:
-            self._eye_follow_active = not self._eye_follow_active
-            if self._eye_follow_active:
-                self._eye_phase_until = now + random.uniform(4.0, 7.0)
-            else:
-                self._eye_phase_until = now + random.uniform(3.5, 6.0)
-                self._eye_idle_target = (
-                    random.uniform(-0.35, 0.35),
-                    random.uniform(-0.15, 0.15),
-                )
+        cursor = QCursor.pos()
+        cursor_moved = cursor != self._last_eye_cursor_pos
+        if cursor_moved:
+            self._last_eye_cursor_pos = cursor
+            self._eye_follow_active = True
+            self._eye_idle_cooldown_until = now + 0.65
 
         if now < self._eye_alert_until:
             new_mood = "alert"
         elif get_idle_seconds() >= IDLE_SLEEP_SEC:
             new_mood = "sleep"
-        elif self._eye_follow_active:
+        elif cursor_moved or now < self._eye_idle_cooldown_until:
             new_mood = "curious"
         else:
             new_mood = "normal"
@@ -3841,22 +3868,19 @@ class IslandWindow(QWidget):
             self._sync_gaming_opacity()
             changed = True
 
-        # Seguimiento intermitente hacia el cursor o mirada relajada en reposo
-        if self._eye_follow_active or now < self._eye_alert_until:
+        # Solo recalcular mirada cuando el cursor se movió o hay alerta/convergencia activa
+        gaze_moving = False
+        if cursor_moved or now < self._eye_idle_cooldown_until or now < self._eye_alert_until:
             pill_center = self._visible_global_rect().center()
-            cursor = QCursor.pos()
             tx = max(-1.0, min(1.0, (cursor.x() - pill_center.x()) / 360.0))
             ty = max(-1.0, min(1.0, (cursor.y() - pill_center.y()) / 240.0))
-            lerp_k = 0.25
-        else:
-            tx, ty = self._eye_idle_target
-            lerp_k = 0.08
-
-        nx = self._eye_gaze[0] + (tx - self._eye_gaze[0]) * lerp_k
-        ny = self._eye_gaze[1] + (ty - self._eye_gaze[1]) * lerp_k
-        if abs(nx - self._eye_gaze[0]) > 0.008 or abs(ny - self._eye_gaze[1]) > 0.008:
-            self._eye_gaze = (nx, ny)
-            changed = True
+            lerp_k = 0.28
+            nx = self._eye_gaze[0] + (tx - self._eye_gaze[0]) * lerp_k
+            ny = self._eye_gaze[1] + (ty - self._eye_gaze[1]) * lerp_k
+            if abs(nx - self._eye_gaze[0]) > 0.008 or abs(ny - self._eye_gaze[1]) > 0.008:
+                self._eye_gaze = (nx, ny)
+                changed = True
+                gaze_moving = True
 
         # Parpadeo orgánico periódico
         new_blink = 0.0
@@ -3873,6 +3897,11 @@ class IslandWindow(QWidget):
         if abs(new_blink - self._eye_blink) > 0.02:
             self._eye_blink = new_blink
             changed = True
+
+        active_anim = cursor_moved or gaze_moving or self._blink_start_mono > 0.0 or now < self._eye_alert_until
+        desired_ms = EYES_FPS_INTERVAL_MS if active_anim else 250
+        if self._eyes_timer.interval() != desired_ms:
+            self._eyes_timer.setInterval(desired_ms)
 
         if changed:
             self.update()
@@ -3952,7 +3981,7 @@ class IslandWindow(QWidget):
                 self._oled_pixel_shift_idx = 0
                 self._oled_pixel_shift = (0, 0)
             self._glass.clear()
-            self._eyes_tracking_enabled = True
+            self._eyes_tracking_enabled = self._mascot_animations_enabled
             self._sync_gaming_opacity()
             self._apply_theme_everywhere()
             if self._game_bar_widget is not None:

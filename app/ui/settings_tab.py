@@ -292,6 +292,8 @@ class SettingsTab(QWidget):
         otp_paste_hotkey: str = DEFAULT_OTP_PASTE_HOTKEY,
         on_otp_paste_hotkey_changed: Optional[Callable[[str], tuple[bool, str]]] = None,
         otp_diagnostic: Optional[dict] = None,
+        mascot_animations_enabled: bool = True,
+        on_mascot_animations_enabled: Optional[Callable[[bool], None]] = None,
         gamepad_haptics: bool = True,
         on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
         auto_close_launchers: bool = False,
@@ -353,6 +355,8 @@ class SettingsTab(QWidget):
         self._otp_paste_hotkey = (otp_paste_hotkey or DEFAULT_OTP_PASTE_HOTKEY).strip()
         self._on_otp_paste_hotkey_changed = on_otp_paste_hotkey_changed
         self._otp_diagnostic: dict = dict(otp_diagnostic or {})
+        self._mascot_animations_enabled = bool(mascot_animations_enabled)
+        self._on_mascot_animations_enabled = on_mascot_animations_enabled
         self._imap_testing = False
         self._imap_test_done.connect(self._on_imap_test_finished)
         self._theme: Optional[ThemeSpec] = None
@@ -742,6 +746,16 @@ class SettingsTab(QWidget):
 
         self._snow_sw = self._make_switch(snow_effect, on_snow_effect)
         g_fx.add_row("Efecto nieve en panel abierto", self._snow_sw, "Desactivado = 0% CPU extra")
+
+        self._mascot_anim_sw = self._make_switch(
+            self._mascot_animations_enabled,
+            self._handle_mascot_animations_toggle,
+        )
+        g_fx.add_row(
+            "Animación de mascota y ojos",
+            self._mascot_anim_sw,
+            "Redibuja solo al mover el cursor o parpadear; desactivado = 0 FPS en reposo",
+        )
 
         op_box = QWidget()
         op_lay = QHBoxLayout(op_box)
@@ -1510,6 +1524,11 @@ class SettingsTab(QWidget):
         self._robot_name = clean
         if self._on_robot_name is not None:
             self._on_robot_name(clean)
+
+    def _handle_mascot_animations_toggle(self, enabled: bool) -> None:
+        self._mascot_animations_enabled = bool(enabled)
+        if self._on_mascot_animations_enabled is not None:
+            self._on_mascot_animations_enabled(self._mascot_animations_enabled)
 
     def _handle_notif_listener_toggle(self, enabled: bool) -> None:
         self._notif_listener_enabled = bool(enabled)

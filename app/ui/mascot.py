@@ -444,10 +444,13 @@ class MascotWidget(QWidget):
         self._is_playing = False
         self._accent_override: Optional[QColor] = None
         self._paused = False
+        self._animations_enabled = True
         self._hover = False
         self._hover_t = 0.0
         self._cheer_until = 0.0
         self._start_mono = time.monotonic()
+        self._last_cursor_pos = QCursor.pos()
+        self._last_blink_active = False
 
         self.setFixedSize(self._size, self._size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -455,7 +458,7 @@ class MascotWidget(QWidget):
         self.setToolTip(f"{self._name} • Clic para saludar")
 
         self._timer = QTimer(self)
-        self._timer.setInterval(42)
+        self._timer.setInterval(250)
         self._timer.timeout.connect(self._on_tick)
 
     @property
@@ -498,20 +501,47 @@ class MascotWidget(QWidget):
         self._paused = bool(paused)
         self._sync_timer()
 
+    def set_animations_enabled(self, enabled: bool) -> None:
+        self._animations_enabled = bool(enabled)
+        if not self._animations_enabled:
+            self._hover_t = 0.0
+            self._cheer_until = 0.0
+            self._last_blink_active = False
+        self._sync_timer()
+        self.update()
+
     def trigger_cheer(self) -> None:
         self._manual_mood = None
         self._mood = "idle"
-        self._cheer_until = time.monotonic() + 0.65
+        if self._animations_enabled:
+            self._cheer_until = time.monotonic() + 0.65
         self._sync_timer_interval()
         self.update()
 
+    def _has_active_animation(self, now: Optional[float] = None) -> bool:
+        ref = time.monotonic() if now is None else now
+        return bool(
+            self._is_playing
+            or self._hover
+            or self._hover_t > 0.005
+            or self._cheer_until > ref
+            or self._last_blink_active
+        )
+
     def _sync_timer_interval(self) -> None:
-        desired = 120 if self.is_sleeping else 42
+        if not self._animations_enabled:
+            return
+        if self.is_sleeping:
+            desired = 120
+        elif self._has_active_animation():
+            desired = 42
+        else:
+            desired = 250
         if self._timer.interval() != desired:
             self._timer.setInterval(desired)
 
     def _sync_timer(self) -> None:
-        should_run = self.isVisible() and not self._paused
+        should_run = self.isVisible() and not self._paused and self._animations_enabled
         if should_run:
             self._sync_timer_interval()
             if not self._timer.isActive():
@@ -520,18 +550,47 @@ class MascotWidget(QWidget):
             self._timer.stop()
 
     def _on_tick(self) -> None:
+        if not self._animations_enabled:
+            self._timer.stop()
+            return
+        now = time.monotonic()
+        changed = False
+
+        prev_hover = self._hover_t
         if self._hover and self._hover_t < 1.0:
             self._hover_t = min(1.0, self._hover_t + 0.14)
         elif not self._hover and self._hover_t > 0.0:
             self._hover_t = max(0.0, self._hover_t - 0.10)
+        if abs(self._hover_t - prev_hover) > 0.001:
+            changed = True
 
         if self._manual_mood is None:
             idle_s = get_idle_seconds()
             target_mood = "sleep" if (idle_s >= self._idle_sleep_sec and not self._is_playing) else "idle"
             if target_mood != self._mood:
                 self._mood = target_mood
-                self._sync_timer_interval()
-        self.update()
+                changed = True
+
+        cur_pos = QCursor.pos()
+        cursor_moved = cur_pos != self._last_cursor_pos
+        if cursor_moved:
+            self._last_cursor_pos = cur_pos
+            changed = True
+
+        blink_now = False if self.is_sleeping else (_blink_openness(now) < 0.99)
+        if blink_now or self._last_blink_active:
+            changed = True
+        self._last_blink_active = blink_now
+
+        if self._is_playing or self._cheer_until > now or self.is_sleeping:
+            changed = True
+
+        desired = 120 if self.is_sleeping else (42 if (cursor_moved or self._has_active_animation(now)) else 250)
+        if self._timer.interval() != desired:
+            self._timer.setInterval(desired)
+
+        if changed:
+            self.update()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -545,10 +604,14 @@ class MascotWidget(QWidget):
         self._hover = True
         if self._manual_mood == "sleep":
             self._manual_mood = None
+        self._sync_timer_interval()
+        self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hover = False
+        self._sync_timer_interval()
+        self.update()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
@@ -560,18 +623,22 @@ class MascotWidget(QWidget):
         super().mousePressEvent(event)
 
     def paintEvent(self, _event) -> None:
-        now = time.monotonic()
-        phase = now - self._start_mono
         eff_mood = self._manual_mood or self._mood
-        blink_open = _blink_openness(now)
-
-        center_global = QPointF(self.mapToGlobal(self.rect().center()))
-        cur = QCursor.pos()
-        gx, gy = _normalized_gaze(center_global, QPointF(cur), now, max_dist=320.0)
-
-        cheer_t = 0.0
-        if self._cheer_until > now:
-            cheer_t = _clamp(1.0 - (self._cheer_until - now) / 0.65, 0.0, 1.0)
+        if self._animations_enabled:
+            now = time.monotonic()
+            phase = now - self._start_mono
+            blink_open = _blink_openness(now)
+            center_global = QPointF(self.mapToGlobal(self.rect().center()))
+            cur = QCursor.pos()
+            gx, gy = _normalized_gaze(center_global, QPointF(cur), now, max_dist=320.0)
+            cheer_t = 0.0
+            if self._cheer_until > now:
+                cheer_t = _clamp(1.0 - (self._cheer_until - now) / 0.65, 0.0, 1.0)
+        else:
+            phase = 0.0
+            blink_open = 1.0
+            gx, gy = 0.0, 0.0
+            cheer_t = 0.0
 
         p = QPainter(self)
         paint_full_mascot(
