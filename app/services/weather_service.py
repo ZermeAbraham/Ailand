@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import locale
 import logging
 import threading
 from datetime import datetime
@@ -16,12 +18,53 @@ from app.storage import StorageManager
 
 log = logging.getLogger("ailand.weather")
 
-DEFAULT_CITY = {
-    "name": "Ciudad de México",
-    "region": "CDMX, México",
-    "latitude": 19.4326,
-    "longitude": -99.1332,
+_COUNTRY_DEFAULT_CITIES: dict[str, dict[str, Any]] = {
+    "US": {"name": "New York", "region": "NY, United States", "latitude": 40.7128, "longitude": -74.0060},
+    "GB": {"name": "London", "region": "England, United Kingdom", "latitude": 51.5074, "longitude": -0.1278},
+    "ES": {"name": "Madrid", "region": "Madrid, España", "latitude": 40.4168, "longitude": -3.7038},
+    "MX": {"name": "Ciudad de México", "region": "CDMX, México", "latitude": 19.4326, "longitude": -99.1332},
+    "AR": {"name": "Buenos Aires", "region": "CABA, Argentina", "latitude": -34.6037, "longitude": -58.3816},
+    "CO": {"name": "Bogotá", "region": "Bogotá, Colombia", "latitude": 4.7110, "longitude": -74.0721},
+    "CL": {"name": "Santiago", "region": "RM, Chile", "latitude": -33.4489, "longitude": -70.6693},
+    "PE": {"name": "Lima", "region": "Lima, Perú", "latitude": -12.0464, "longitude": -77.0428},
+    "BR": {"name": "São Paulo", "region": "SP, Brasil", "latitude": -23.5505, "longitude": -46.6333},
+    "CA": {"name": "Toronto", "region": "ON, Canada", "latitude": 43.6532, "longitude": -79.3832},
+    "FR": {"name": "Paris", "region": "Île-de-France, France", "latitude": 48.8566, "longitude": 2.3522},
+    "DE": {"name": "Berlin", "region": "Berlin, Germany", "latitude": 52.5200, "longitude": 13.4050},
+    "JP": {"name": "Tokyo", "region": "Tokyo, Japan", "latitude": 35.6762, "longitude": 139.6503},
 }
+
+
+def detect_system_country_code() -> str:
+    """Obtiene el código de país ISO-3166-1 alfa-2 desde Windows o la configuración regional."""
+    try:
+        buf = ctypes.create_unicode_buffer(85)
+        if ctypes.windll.kernel32.GetUserDefaultLocaleName(buf, len(buf)) > 0:
+            loc_str = buf.value.strip()
+            for part in reversed(loc_str.replace("_", "-").split("-")):
+                if len(part) == 2 and part.isalpha():
+                    return part.upper()
+    except Exception:
+        pass
+    try:
+        loc, _enc = locale.getlocale()
+        if loc:
+            for part in reversed(loc.replace("-", "_").split("_")):
+                if len(part) == 2 and part.isalpha():
+                    return part.upper()
+    except Exception:
+        pass
+    return ""
+
+
+def default_city_from_locale() -> dict[str, Any]:
+    """Devuelve una ciudad de respaldo basada en la configuración regional del sistema."""
+    cc = detect_system_country_code()
+    city = _COUNTRY_DEFAULT_CITIES.get(cc) or _COUNTRY_DEFAULT_CITIES["US"]
+    return dict(city)
+
+
+DEFAULT_CITY = default_city_from_locale()
 
 
 class WeatherService(QObject):
@@ -91,13 +134,19 @@ class WeatherService(QObject):
         except Exception as exc:
             log.debug("ipapi.co no disponible: %s", exc)
 
-        return dict(DEFAULT_CITY)
+        return default_city_from_locale()
 
     def _refresh_worker(self) -> None:
-        city = self.storage.get_setting("weather_city")
+        try:
+            city = self.storage.get_setting("weather_city")
+        except Exception:
+            return
         if not isinstance(city, dict) or "latitude" not in city:
             city = self._detect_city_by_ip()
-            self.storage.set_setting("weather_city", city)
+            try:
+                self.storage.set_setting("weather_city", city)
+            except Exception:
+                return
 
         try:
             _status, raw = http_get_json(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import ctypes
+import locale
 import logging
 import math
 import operator
@@ -106,6 +108,65 @@ _CURRENCY_SYMBOLS: dict[str, str] = {
     "PEN": "S/",
     "BTC": "₿",
 }
+
+SUPPORTED_CURRENCIES: tuple[str, ...] = tuple(_FALLBACK_USD_RATES.keys())
+
+_COUNTRY_TO_CURRENCY: dict[str, str] = {
+    "US": "USD",
+    "MX": "MXN",
+    "ES": "EUR",
+    "FR": "EUR",
+    "DE": "EUR",
+    "IT": "EUR",
+    "PT": "EUR",
+    "NL": "EUR",
+    "BE": "EUR",
+    "AT": "EUR",
+    "IE": "EUR",
+    "GB": "GBP",
+    "CA": "CAD",
+    "JP": "JPY",
+    "BR": "BRL",
+    "CO": "COP",
+    "AR": "ARS",
+    "CL": "CLP",
+    "PE": "PEN",
+    "CH": "CHF",
+    "CN": "CNY",
+    "IN": "INR",
+    "AU": "AUD",
+    "KR": "KRW",
+    "UY": "UYU",
+    "DO": "DOP",
+    "GT": "GTQ",
+    "CR": "CRC",
+}
+
+
+def detect_system_currency() -> str:
+    """Detecta la moneda predeterminada a partir de la configuración regional de Windows."""
+    cc = ""
+    try:
+        buf = ctypes.create_unicode_buffer(85)
+        if ctypes.windll.kernel32.GetUserDefaultLocaleName(buf, len(buf)) > 0:
+            for part in reversed(buf.value.strip().replace("_", "-").split("-")):
+                if len(part) == 2 and part.isalpha():
+                    cc = part.upper()
+                    break
+    except Exception:
+        pass
+    if not cc:
+        try:
+            loc, _enc = locale.getlocale()
+            if loc:
+                for part in reversed(loc.replace("-", "_").split("_")):
+                    if len(part) == 2 and part.isalpha():
+                        cc = part.upper()
+                        break
+        except Exception:
+            pass
+    cur = _COUNTRY_TO_CURRENCY.get(cc, "USD")
+    return cur if cur in _FALLBACK_USD_RATES else "USD"
 
 # (grupo, factor_a_base, etiqueta)
 _UNIT_DEFS: dict[str, tuple[str, float, str]] = {
@@ -352,6 +413,19 @@ class SmartConverterService(QObject):
         self._fetching = False
         self._load_cached_rates()
 
+    def get_default_currency(self) -> str:
+        saved = str(self.storage.get_setting("default_currency", "") or "").strip().upper()
+        if saved in _FALLBACK_USD_RATES:
+            return saved
+        return detect_system_currency()
+
+    def set_default_currency(self, code: str) -> str:
+        clean = (code or "").strip().upper()
+        if clean not in _FALLBACK_USD_RATES:
+            clean = detect_system_currency()
+        self.storage.set_setting("default_currency", clean)
+        return clean
+
     def _load_cached_rates(self) -> None:
         cached = self.storage.get_setting("fx_rates_cache", None)
         if isinstance(cached, dict) and isinstance(cached.get("rates"), dict):
@@ -373,7 +447,7 @@ class SmartConverterService(QObject):
         try:
             _st, data = http_get_json("https://open.er-api.com/v6/latest/USD", timeout=6.0)
             rates = data.get("rates") if isinstance(data, dict) else None
-            if isinstance(rates, dict) and "MXN" in rates:
+            if isinstance(rates, dict) and "USD" in rates and len(rates) >= 5:
                 clean = {str(k).upper(): float(v) for k, v in rates.items() if isinstance(v, (int, float)) and v > 0}
                 now = time.time()
                 with self._lock:
