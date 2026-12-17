@@ -80,6 +80,7 @@ from app.config import (
     COMPACT_PILL_MAX_W,
     COMPACT_PILL_MINI_W,
     COMPACT_PILL_MIN_W,
+    DEFAULT_OTP_PASTE_HOTKEY,
     EXPANDED_HUB_H,
     EXPANDED_HUB_W,
     EXPANDED_HWND_H,
@@ -98,6 +99,7 @@ from app.config import (
     HOTKEY_ID_GEMINI_QUICK,
     HOTKEY_ID_HDR_TOGGLE,
     HOTKEY_ID_ORB_MODE,
+    HOTKEY_ID_OTP_PASTE,
     HOTKEY_ID_PERF_OVERLAY,
     HOTKEY_ID_SCREENSHOT,
     HOTKEY_ID_UI_MODE,
@@ -113,6 +115,7 @@ from app.config import (
     QUICK_ASK_W,
     RECENT_CLIP_HOME_TTL_SEC,
     TOAST_PILL_H,
+    parse_hotkey_spec,
     TOAST_PILL_W,
     VRAM_ALERT_DURATION_MS,
     VRAM_ALERT_H,
@@ -239,6 +242,7 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         on_toggle_perf_overlay=None,
         on_toggle_hdr=None,
         on_power_resume=None,
+        on_paste_otp=None,
     ) -> None:
         super().__init__()
         self._on_shot = on_screenshot_hotkey
@@ -249,6 +253,7 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         self._on_toggle_perf_overlay = on_toggle_perf_overlay
         self._on_toggle_hdr = on_toggle_hdr
         self._on_power_resume = on_power_resume
+        self._on_paste_otp = on_paste_otp
 
     def nativeEventFilter(self, eventType, message):
         if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
@@ -274,6 +279,9 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
                     return True, 0
                 if msg.wParam == HOTKEY_ID_HDR_TOGGLE and self._on_toggle_hdr is not None:
                     QTimer.singleShot(0, lambda: self._on_toggle_hdr(None))
+                    return True, 0
+                if msg.wParam == HOTKEY_ID_OTP_PASTE and self._on_paste_otp is not None:
+                    QTimer.singleShot(0, self._on_paste_otp)
                     return True, 0
                 slot_idx = _HOTKEY_TO_DISPLAY_SLOT.get(int(msg.wParam))
                 if slot_idx is not None and self._on_switch_display_profile is not None:
@@ -325,6 +333,11 @@ class IslandWindow(QWidget):
         self._gamepad_haptics = bool(storage.get_setting("gamepad_haptics", True))
         self._auto_close_launchers = bool(storage.get_setting("auto_close_launchers", False))
         self._otp_reader_enabled = bool(storage.get_setting("otp_reader_enabled", False))
+        self._otp_paste_hotkey = str(
+            storage.get_setting("otp_paste_hotkey", DEFAULT_OTP_PASTE_HOTKEY) or DEFAULT_OTP_PASTE_HOTKEY
+        )
+        self._otp_paste_hotkey_registered = False
+        self._last_external_hwnd = 0
         self._robot_name = str(storage.get_setting("robot_name", "Ailo") or "Ailo").strip()[:24] or "Ailo"
         self._x_offset = int(storage.get_setting("x_offset", 0))
         self._modules: dict[str, bool] = {
@@ -1268,6 +1281,8 @@ class IslandWindow(QWidget):
                 on_otp_imap_changed=self.configure_otp_imap,
                 on_otp_imap_cleared=self.clear_otp_imap_account,
                 on_otp_imap_test=self.test_otp_imap_connection,
+                otp_paste_hotkey=self._otp_paste_hotkey,
+                on_otp_paste_hotkey_changed=self.set_otp_paste_hotkey,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -2389,6 +2404,68 @@ class IslandWindow(QWidget):
             blob = str(self.storage.get_setting("otp_imap_password_dpapi", "") or "")
             pwd = dpapi_decrypt_b64(blob) if blob else ""
         return test_imap_connection(host, email_addr, pwd, port=port, provider=provider)
+
+    def _capture_external_foreground_hwnd(self) -> int:
+        try:
+            fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+            self_hwnd = int(self.winId())
+            if fg and fg != self_hwnd:
+                self._last_external_hwnd = fg
+                return fg
+        except Exception:
+            pass
+        return int(self._last_external_hwnd or 0)
+
+    def register_otp_paste_hotkey(self, hwnd: Optional[int] = None) -> tuple[bool, str]:
+        target_hwnd = int(hwnd if hwnd is not None else self.winId())
+        self.unregister_otp_paste_hotkey(target_hwnd)
+        parsed = parse_hotkey_spec(self._otp_paste_hotkey)
+        if parsed is None:
+            return False, "Atajo inválido"
+        mods, vk, canonical = parsed
+        self._otp_paste_hotkey = canonical
+        if vk == 0:
+            return True, "Desactivado"
+        try:
+            ok = bool(ctypes.windll.user32.RegisterHotKey(target_hwnd, HOTKEY_ID_OTP_PASTE, mods, vk))
+        except Exception:
+            ok = False
+        self._otp_paste_hotkey_registered = ok
+        return ok, (canonical if ok else f"Ocupado en Windows ({canonical})")
+
+    def unregister_otp_paste_hotkey(self, hwnd: Optional[int] = None) -> None:
+        target_hwnd = int(hwnd if hwnd is not None else self.winId())
+        if self._otp_paste_hotkey_registered:
+            try:
+                ctypes.windll.user32.UnregisterHotKey(target_hwnd, HOTKEY_ID_OTP_PASTE)
+            except Exception:
+                pass
+            self._otp_paste_hotkey_registered = False
+
+    def set_otp_paste_hotkey(self, spec: str) -> tuple[bool, str]:
+        parsed = parse_hotkey_spec(spec)
+        if parsed is None:
+            return False, "Usa modificador + tecla (ej. Ctrl+Alt+Shift+V)"
+        _mods, vk, canonical = parsed
+        self._otp_paste_hotkey = canonical
+        self.storage.set_setting("otp_paste_hotkey", canonical)
+        ok, msg = self.register_otp_paste_hotkey()
+        if vk == 0:
+            return True, "Atajo desactivado"
+        return ok, (f"Activo: {msg}" if ok else msg)
+
+    def paste_active_otp_by_hotkey(self) -> bool:
+        if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
+            return False
+        if not self.otp_reader.has_active_otp:
+            return False
+        target_hwnd = self._capture_external_foreground_hwnd()
+        ok = self.otp_reader.paste_active_otp(target_hwnd=target_hwnd)
+        if ok:
+            self._toast_timer.stop()
+            if self._state == "toast":
+                self.collapse()
+        return ok
 
     def _on_imap_status_changed(self, text: str, connected: bool) -> None:
         if self._settings_window is not None:
@@ -3927,13 +4004,16 @@ class IslandWindow(QWidget):
     def _on_otp_detected(self, code: str, app_label: str, _target_hwnd: int = 0) -> None:
         if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
             return
+        self._capture_external_foreground_hwnd()
         ttl_sec = max(5, OTP_TTL_MS // 1000)
+        hk = self._otp_paste_hotkey
+        hk_hint = f" o {hk}" if hk and hk.lower() != "desactivado" else ""
         self.show_toast(
             f"Código {code}",
-            f"{app_label} • Clic para pegar ({ttl_sec}s)",
-            duration_ms=min(ttl_sec * 1000, 14000),
+            f"Origen: {app_label} • Clic{hk_hint} ({ttl_sec}s)",
+            duration_ms=OTP_TTL_MS,
             category="otp",
-            badge_text="OTP",
+            badge_text="Pegar",
         )
 
     def _on_otp_expired(self) -> None:
@@ -4477,7 +4557,19 @@ class IslandWindow(QWidget):
             self.show_toast("Estante Flotante", summary)
         return True
 
+    def nativeEvent(self, eventType, message):
+        if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0021 and self._state == "toast" and self._toast_category == "otp":
+                    # WM_MOUSEACTIVATE -> MA_NOACTIVATE (3): no robar foco de la ventana donde se va a pegar
+                    return True, 3
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
     def enterEvent(self, event) -> None:
+        self._capture_external_foreground_hwnd()
         if self._gaming_mode_active:
             super().enterEvent(event)
             return
@@ -4648,7 +4740,8 @@ class IslandWindow(QWidget):
                 self.expand()
                 return
             if self._state == "toast" and self._toast_category == "otp" and self.otp_reader.has_active_otp:
-                self.otp_reader.paste_active_otp()
+                target_hwnd = self._capture_external_foreground_hwnd()
+                self.otp_reader.paste_active_otp(target_hwnd=target_hwnd)
                 self._toast_timer.stop()
                 self.collapse()
                 return
@@ -5103,6 +5196,7 @@ class IslandWindow(QWidget):
         self._destroy_quick_ask_widget()
         self._destroy_game_bar_widget()
         self._destroy_vram_alert_widget()
+        self.unregister_otp_paste_hotkey()
         self.otp_reader.shutdown()
         self.shelf_ocr.clear_temporary()
         if self._perf_overlay is not None:

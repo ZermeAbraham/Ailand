@@ -118,6 +118,82 @@ HOTKEY_ID_DISP_4 = 1014        # Ctrl + Alt + Shift + 4 (Perfil de pantalla 4)
 HOTKEY_ID_DISP_5 = 1015        # Ctrl + Alt + Shift + 5 (Perfil de pantalla 5)
 HOTKEY_ID_PERF_OVERLAY = 1016  # Ctrl + Alt + O (Overlay Rendimiento Adrenalin-lite)
 HOTKEY_ID_HDR_TOGGLE = 1017    # Ctrl + Alt + Shift + H (Alternar HDR Monitores)
+HOTKEY_ID_OTP_PASTE = 1018     # Configurable (por defecto Ctrl + Alt + Shift + V)
+DEFAULT_OTP_PASTE_HOTKEY = "Ctrl+Alt+Shift+V"
+OTP_PASTE_HOTKEY_PRESETS: tuple[str, ...] = (
+    "Ctrl+Alt+Shift+V",
+    "Ctrl+Alt+Shift+P",
+    "Ctrl+Alt+Shift+C",
+    "Ctrl+Shift+Insert",
+    "Desactivado",
+)
+
+
+def parse_hotkey_spec(spec: str) -> tuple[int, int, str] | None:
+    """Convierte 'Ctrl+Alt+Shift+V' a (mods_win32, vk_code, display). Devuelve (0,0,'Desactivado') o None si inválido."""
+    raw = (spec or "").strip()
+    if not raw or raw.lower() in ("desactivado", "ninguno", "off", "none"):
+        return 0, 0, "Desactivado"
+
+    parts = [p.strip() for p in raw.replace("-", "+").split("+") if p.strip()]
+    if len(parts) < 2:
+        return None
+
+    mods = 0x4000  # MOD_NOREPEAT
+    mod_names: list[str] = []
+    seen_mods: set[str] = set()
+    key_tok = ""
+    for tok in parts:
+        tl = tok.lower()
+        if tl in ("ctrl", "control"):
+            if "ctrl" not in seen_mods:
+                mods |= 0x0002
+                seen_mods.add("ctrl")
+                mod_names.append("Ctrl")
+        elif tl == "alt":
+            if "alt" not in seen_mods:
+                mods |= 0x0001
+                seen_mods.add("alt")
+                mod_names.append("Alt")
+        elif tl == "shift":
+            if "shift" not in seen_mods:
+                mods |= 0x0004
+                seen_mods.add("shift")
+                mod_names.append("Shift")
+        elif tl in ("win", "super"):
+            if "win" not in seen_mods:
+                mods |= 0x0008
+                seen_mods.add("win")
+                mod_names.append("Win")
+        elif key_tok:
+            return None
+        else:
+            key_tok = tok
+
+    if not seen_mods or not key_tok:
+        return None
+
+    ku = key_tok.upper()
+    vk = 0
+    key_disp = ku
+    if len(ku) == 1 and ("A" <= ku <= "Z" or "0" <= ku <= "9"):
+        vk = ord(ku)
+    elif ku in ("SPACE", "ESPACIO"):
+        vk = 0x20
+        key_disp = "Espacio"
+    elif ku in ("INSERT", "INS"):
+        vk = 0x2D
+        key_disp = "Insert"
+    elif ku.startswith("F") and ku[1:].isdigit():
+        fn = int(ku[1:])
+        if 1 <= fn <= 12:
+            vk = 0x70 + fn - 1
+            key_disp = f"F{fn}"
+    if not vk:
+        return None
+
+    ordered = [m for m in ("Ctrl", "Alt", "Shift", "Win") if m in mod_names]
+    return mods, vk, "+".join(ordered + [key_disp])
 
 
 def ensure_directories() -> None:

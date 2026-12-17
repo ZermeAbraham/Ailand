@@ -395,17 +395,24 @@ def paint_compact_pill_content(
         right_badge_w = 0.0
         clean_badge = (toast_badge or "").strip()
         if clean_badge:
-            f_b = QFont("Segoe UI", 10)
-            f_b.setPixelSize(_fs(10, font_scale))
+            is_otp_action = (toast_category or "").lower() == "otp"
+            f_b = QFont("Segoe UI", 11 if is_otp_action else 10)
+            f_b.setPixelSize(_fs(11 if is_otp_action else 10, font_scale))
             f_b.setBold(True)
             painter.setFont(f_b)
-            bw = float(painter.fontMetrics().horizontalAdvance(clean_badge) + 16)
-            bh = 22.0
+            bw = float(painter.fontMetrics().horizontalAdvance(clean_badge) + (22 if is_otp_action else 16))
+            bh = 25.0 if is_otp_action else 22.0
             b_rect = QRectF(inner.right() - bw, inner.center().y() - bh / 2.0, bw, bh)
-            painter.setPen(QPen(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 145), 1.0))
-            painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 42))
-            painter.drawRoundedRect(b_rect, bh / 2.0, bh / 2.0)
-            painter.setPen(QColor("#F8FAFC"))
+            if is_otp_action:
+                painter.setPen(QPen(cat_col.lighter(135), 1.1))
+                painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 195))
+                painter.drawRoundedRect(b_rect, bh / 2.0, bh / 2.0)
+                painter.setPen(QColor("#090B10"))
+            else:
+                painter.setPen(QPen(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 145), 1.0))
+                painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 42))
+                painter.drawRoundedRect(b_rect, bh / 2.0, bh / 2.0)
+                painter.setPen(QColor("#F8FAFC"))
             painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, clean_badge)
             right_badge_w = bw + 8.0
 

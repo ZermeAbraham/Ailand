@@ -26,7 +26,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import APP_VERSION, resource_path
+from app.config import (
+    APP_VERSION,
+    DEFAULT_OTP_PASTE_HOTKEY,
+    OTP_PASTE_HOTKEY_PRESETS,
+    parse_hotkey_spec,
+    resource_path,
+)
 from app.icons import get_icon
 from app.services.converter_service import SUPPORTED_CURRENCIES, detect_system_currency
 from app.services.gemini_service import GeminiService
@@ -283,6 +289,8 @@ class SettingsTab(QWidget):
         on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
         on_otp_imap_cleared: Optional[Callable[[], None]] = None,
         on_otp_imap_test: Optional[Callable[[str, str, int, str, str], tuple[bool, str]]] = None,
+        otp_paste_hotkey: str = DEFAULT_OTP_PASTE_HOTKEY,
+        on_otp_paste_hotkey_changed: Optional[Callable[[str], tuple[bool, str]]] = None,
         gamepad_haptics: bool = True,
         on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
         auto_close_launchers: bool = False,
@@ -341,6 +349,8 @@ class SettingsTab(QWidget):
         self._on_otp_imap_changed = on_otp_imap_changed
         self._on_otp_imap_cleared = on_otp_imap_cleared
         self._on_otp_imap_test = on_otp_imap_test
+        self._otp_paste_hotkey = (otp_paste_hotkey or DEFAULT_OTP_PASTE_HOTKEY).strip()
+        self._on_otp_paste_hotkey_changed = on_otp_paste_hotkey_changed
         self._imap_testing = False
         self._imap_test_done.connect(self._on_imap_test_finished)
         self._theme: Optional[ThemeSpec] = None
@@ -1142,6 +1152,27 @@ class SettingsTab(QWidget):
             self.otp_win_badge,
             "Qué sale de tu equipo: nada de notificaciones/OTP; solo salen consultas explícitas a Gemini, Clima, Divisas, Letras y GitHub Releases.",
         )
+
+        hk_box = QWidget()
+        hkl = QHBoxLayout(hk_box)
+        hkl.setContentsMargins(0, 0, 0, 0)
+        hkl.setSpacing(6)
+        self.otp_hotkey_combo = QComboBox()
+        self.otp_hotkey_combo.setEditable(True)
+        self.otp_hotkey_combo.setMinimumWidth(165)
+        for preset in OTP_PASTE_HOTKEY_PRESETS:
+            self.otp_hotkey_combo.addItem(preset)
+        self.otp_hotkey_combo.setCurrentText(self._otp_paste_hotkey)
+        self.btn_save_otp_hotkey = QPushButton("Aplicar")
+        self.btn_save_otp_hotkey.setObjectName("ChipBtn")
+        self.btn_save_otp_hotkey.clicked.connect(self._save_otp_paste_hotkey)
+        hkl.addWidget(self.otp_hotkey_combo)
+        hkl.addWidget(self.btn_save_otp_hotkey)
+        go.add_row(
+            "Atajo global para pegar OTP",
+            hk_box,
+            "Pega el código activo en la ventana actual sin usar Win+V (también puedes pulsar sobre la isla).",
+        )
         vl.addWidget(go)
 
         vl.addWidget(self._section_label("Correo OTP en tiempo real (IMAP IDLE)"))
@@ -1304,6 +1335,9 @@ class SettingsTab(QWidget):
             cap = QLabel(key_txt)
             cap.setObjectName("MacKeycap")
             gs.add_row(action_txt, cap)
+        self.sys_otp_hotkey_cap = QLabel(self._otp_paste_hotkey)
+        self.sys_otp_hotkey_cap.setObjectName("MacKeycap")
+        gs.add_row("Pegar código OTP activo", self.sys_otp_hotkey_cap)
         vl.addWidget(gs)
 
         vl.addWidget(self._section_label("Consumo del proceso"))
@@ -1468,6 +1502,19 @@ class SettingsTab(QWidget):
             self._otp_reader_sw.set_checked_silent(self._otp_reader_enabled)
         if hasattr(self, "otp_win_badge"):
             self.otp_win_badge.setText("Activo" if self._otp_reader_enabled else "Desactivado")
+
+    def _save_otp_paste_hotkey(self) -> None:
+        raw = self.otp_hotkey_combo.currentText().strip()
+        parsed = parse_hotkey_spec(raw)
+        if parsed is not None:
+            canonical = parsed[2]
+            self._otp_paste_hotkey = canonical
+            self.otp_hotkey_combo.setCurrentText(canonical)
+            if hasattr(self, "sys_otp_hotkey_cap"):
+                self.sys_otp_hotkey_cap.setText(canonical)
+        if self._on_otp_paste_hotkey_changed is not None:
+            _ok, msg = self._on_otp_paste_hotkey_changed(raw)
+            self._on_toast("Atajo OTP", msg)
 
     def _current_imap_provider_and_host(self) -> tuple[str, str, int]:
         prov = str(self.imap_provider_combo.currentData() or "gmail").strip().lower()

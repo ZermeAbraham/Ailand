@@ -490,8 +490,8 @@ class OtpReader(QObject):
         self.otp_detected.emit(code, self._active_source, target_hwnd)
         return code
 
-    def paste_active_otp(self) -> bool:
-        """Copia el OTP excluyendo historial Win+V, enfoca la ventana previa, pega Ctrl+V y limpia RAM."""
+    def paste_active_otp(self, target_hwnd: int = 0) -> bool:
+        """Copia el OTP excluyendo historial Win+V, enfoca la ventana activa y pega Ctrl+V bajo acción del usuario."""
         code = self._active_code
         if not code or self._suspended:
             return False
@@ -502,10 +502,16 @@ class OtpReader(QObject):
             return False
         self._clipboard_dirty = True
 
-        target_hwnd = self._target_hwnd
-        if target_hwnd:
+        fg_now = 0
+        try:
+            fg_now = int(_user32.GetForegroundWindow() or 0)
+        except Exception:
+            fg_now = 0
+
+        eff_hwnd = int(target_hwnd or 0) or fg_now
+        if eff_hwnd and eff_hwnd != fg_now:
             try:
-                _user32.SetForegroundWindow(wintypes.HWND(target_hwnd))
+                _user32.SetForegroundWindow(wintypes.HWND(eff_hwnd))
             except Exception:
                 pass
 

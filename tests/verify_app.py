@@ -2618,6 +2618,109 @@ def test_otp_fase1_imap_idle(tmp_dir: Path) -> None:
     print("[PASS] OTP Fase 1: IMAP IDLE, BODY.PEEK, filtro 10 min, Outlook bloqueado y DPAPI")
 
 
+def test_otp_fase2_delivery_and_hotkey(tmp_dir: Path) -> None:
+    from app.config import DEFAULT_OTP_PASTE_HOTKEY, parse_hotkey_spec
+    from modules import otp_reader as otp_mod
+    from modules.otp_reader import (
+        is_clipboard_excluded_from_monitor,
+        read_clipboard_text_win32,
+        restore_clipboard_text_win32,
+    )
+
+    # 1) Parser de atajos globales configurables
+    p_def = parse_hotkey_spec(DEFAULT_OTP_PASTE_HOTKEY)
+    assert p_def is not None and p_def[1] == ord("V") and p_def[2] == "Ctrl+Alt+Shift+V"
+    p_off = parse_hotkey_spec("Desactivado")
+    assert p_off == (0, 0, "Desactivado")
+    assert parse_hotkey_spec("V") is None  # sin modificador no válido
+
+    # 2) Entrega en la isla, botón Pegar, nunca auto-pega y conserva exclusión Win+V + restauración
+    st = StorageManager(tmp_dir / "fase2_otp.db")
+    island = IslandWindow(st)
+    island.show()
+    QApplication.processEvents()
+
+    sent_ctrl_v = []
+    orig_send = otp_mod.send_ctrl_v_win32
+    orig_clip = read_clipboard_text_win32()
+    restore_clipboard_text_win32("previo_usuario_123")
+    otp_mod.send_ctrl_v_win32 = lambda: (sent_ctrl_v.append(True), True)[1]
+    try:
+        island.set_otp_reader_enabled(True)
+        island.otp_reader.on_notification("imap_email", "Gmail", "Tu código de acceso es 774920", "")
+        QApplication.processEvents()
+
+        # Nunca pega automáticamente al detectar
+        assert len(sent_ctrl_v) == 0
+        assert read_clipboard_text_win32() == "previo_usuario_123"
+        assert island._state == "toast"
+        assert island._toast_category == "otp"
+        assert "774920" in island._toast_title
+        assert "Gmail" in island._toast_subtitle
+        assert island._toast_badge == "Pegar"
+
+        # Modo juego: ni interrumpe ni pega con el atajo
+        island._gaming_mode_active = True
+        assert island.paste_active_otp_by_hotkey() is False
+        assert len(sent_ctrl_v) == 0
+        island._gaming_mode_active = False
+
+        # Pegado mediante acción del usuario (atajo global)
+        assert island.paste_active_otp_by_hotkey() is True
+        assert read_clipboard_text_win32() == "774920"
+        assert is_clipboard_excluded_from_monitor() is True
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.65:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert len(sent_ctrl_v) == 1
+        assert not island.otp_reader.has_active_otp
+        assert read_clipboard_text_win32() == "previo_usuario_123"
+
+        # Pegado pulsando directamente sobre la isla dinámica al detectar código
+        island.otp_reader.on_notification("YourPhone", "Enlace Móvil", "SMS", "Tu código OTP es 338811")
+        QApplication.processEvents()
+        assert island._state == "toast" and island._toast_category == "otp"
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+
+        click_ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(island._current_rect.center()),
+            QPointF(island._current_rect.center()),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        island.mousePressEvent(click_ev)
+        assert read_clipboard_text_win32() == "338811"
+        assert is_clipboard_excluded_from_monitor() is True
+        t1 = time.monotonic()
+        while time.monotonic() - t1 < 0.65:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert len(sent_ctrl_v) == 2
+        assert read_clipboard_text_win32() == "previo_usuario_123"
+
+        # Atajo configurable en SettingsTab + persistencia
+        sw = island.open_settings_window(open_integrations=True)
+        QApplication.processEvents()
+        sw.settings_tab.otp_hotkey_combo.setCurrentText("Ctrl+Alt+Shift+P")
+        sw.settings_tab._save_otp_paste_hotkey()
+        assert st.get_setting("otp_paste_hotkey", "") == "Ctrl+Alt+Shift+P"
+        assert sw.settings_tab.sys_otp_hotkey_cap.text() == "Ctrl+Alt+Shift+P"
+        sw.close()
+        QApplication.processEvents()
+    finally:
+        otp_mod.send_ctrl_v_win32 = orig_send
+        restore_clipboard_text_win32(orig_clip)
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+        st.close()
+    print("[PASS] OTP Fase 2: Isla con Pegar, clic en isla, atajo configurable, Win+V excluido y restauración")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -2662,6 +2765,8 @@ def main() -> int:
         test_fase4_security_and_privacy(tmp_dir)
         gc.collect()
         test_otp_fase1_imap_idle(tmp_dir)
+        gc.collect()
+        test_otp_fase2_delivery_and_hotkey(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

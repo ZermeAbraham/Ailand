@@ -258,10 +258,14 @@ def main() -> int:
         on_toggle_perf_overlay=island.toggle_perf_overlay,
         on_toggle_hdr=island.toggle_monitor_hdr,
         on_power_resume=island.otp_reader.notify_system_resume,
+        on_paste_otp=island.paste_active_otp_by_hotkey,
     )
     app.installNativeEventFilter(hotkey_filter)
     hwnd = int(island.winId())
     ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr = _register_hotkeys(hwnd)
+    ok_otp_hk, otp_hk_msg = island.register_otp_paste_hotkey(hwnd)
+    if not ok_otp_hk:
+        log.info("Atajo global OTP ocupado (%s); pegado disponible desde la isla.", otp_hk_msg)
     if not ok_shot:
         log.info("Atajo global Alt+Shift+S ocupado; captura disponible desde UI/Bandeja.")
     if not ok_quick:
@@ -346,6 +350,7 @@ def main() -> int:
 
     def _quit_app() -> None:
         _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr)
+        island.unregister_otp_paste_hotkey(hwnd)
         island.shutdown()
         tray.hide()
         lock.unlock()
@@ -369,6 +374,7 @@ def main() -> int:
     log.info("Ailand v%s iniciado correctamente.", APP_VERSION)
     exit_code = app.exec()
     _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr)
+    island.unregister_otp_paste_hotkey(hwnd)
     island.shutdown()
     lock.unlock()
     return exit_code

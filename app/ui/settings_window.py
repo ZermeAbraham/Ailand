@@ -8,6 +8,7 @@ from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
+from app.config import DEFAULT_OTP_PASTE_HOTKEY
 from app.services.gemini_service import GeminiService
 from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet
 from app.ui.settings_tab import SettingsTab
@@ -247,6 +248,8 @@ class SettingsWindow(QWidget):
         on_otp_imap_changed: Optional[Callable[[dict], None]] = None,
         on_otp_imap_cleared: Optional[Callable[[], None]] = None,
         on_otp_imap_test: Optional[Callable[[str, str, int, str, str], tuple[bool, str]]] = None,
+        otp_paste_hotkey: str = DEFAULT_OTP_PASTE_HOTKEY,
+        on_otp_paste_hotkey_changed: Optional[Callable[[str], tuple[bool, str]]] = None,
         gamepad_haptics: bool = True,
         on_gamepad_haptics: Optional[Callable[[bool], None]] = None,
         auto_close_launchers: bool = False,
@@ -325,6 +328,8 @@ class SettingsWindow(QWidget):
             on_otp_imap_changed=on_otp_imap_changed,
             on_otp_imap_cleared=on_otp_imap_cleared,
             on_otp_imap_test=on_otp_imap_test,
+            otp_paste_hotkey=otp_paste_hotkey,
+            on_otp_paste_hotkey_changed=on_otp_paste_hotkey_changed,
             gamepad_haptics=gamepad_haptics,
             on_gamepad_haptics=on_gamepad_haptics,
             auto_close_launchers=auto_close_launchers,
