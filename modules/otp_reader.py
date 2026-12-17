@@ -19,7 +19,10 @@ from typing import Optional
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from app.crypto import dpapi_decrypt_b64, dpapi_encrypt_b64
+from app.crypto import (
+    dpapi_decrypt_b64 as dpapi_decrypt_b64,
+    dpapi_encrypt_b64 as dpapi_encrypt_b64,
+)
 
 log = logging.getLogger("ailand.otp")
 
@@ -697,7 +700,6 @@ class ImapOtpWatcher(QObject):
                     except Exception:
                         pass
                 subject = _decode_mime_header(msg.get("Subject", ""))
-                sender = _decode_mime_header(msg.get("From", ""))
                 body = _extract_email_body(msg)
                 if extract_otp_code(subject, body):
                     label = "Correo"

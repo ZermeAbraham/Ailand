@@ -1382,7 +1382,7 @@ class GamerHubWidget(QWidget):
             is_active_prof = bool(self._active_profile and prof_map.get(btn) == self._active_profile)
             is_hdr_on = bool(btn.property("hdr_on"))
             if btn is self.btn_m_play:
-                bdr = f"2px solid #FFFFFF" if focused else "none"
+                bdr = "2px solid #FFFFFF" if focused else "none"
                 btn.setStyleSheet(
                     f"QPushButton {{ background-color: {accent}; color: {on_acc}; "
                     f"border: {bdr}; border-radius: 10px; font-weight: 700; }}"

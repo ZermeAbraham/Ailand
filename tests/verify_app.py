@@ -11,7 +11,6 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -19,7 +18,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from PySide6.QtCore import QEasingCurve, QMimeData, QPointF, QPropertyAnimation, QRectF, Qt, QUrl, QVariantAnimation, qInstallMessageHandler
-from PySide6.QtGui import QColor, QCursor, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QEnterEvent, QFont, QGuiApplication, QImage, QLinearGradient, QPainter, QPixmap, QWheelEvent
+from PySide6.QtGui import QColor, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QEnterEvent, QFont, QImage, QLinearGradient, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from app.config import LOG_FILE, MAX_CLIPBOARD_TEXT_CHARS, QA_SNAPSHOTS_DIR, VRAM_ALERT_DURATION_MS, ensure_directories
@@ -768,7 +767,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         island.set_ui_mode("minimal")
         assert island._morph_kind == "mode_switch"
         _wait_morph(island)
-        min_stage_geom = island.geometry()
+        _min_stage_geom = island.geometry()
         min_pill = island.visible_pill_rect()
         assert island._hub_container is None and island._minimal_hub is not None
         assert min_pill.width() == 428 and min_pill.height() >= 162
@@ -1461,7 +1460,7 @@ def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
     # 4b) DownloadMonitor (Steam ACF + Chrome archivo terminado a Shelf), Steam Top Games, OLED Care & Alertas solo temperatura
     from app.services.download_monitor import DownloadMonitorService, parse_steam_acf
     from modules.display_audio import is_oled_monitor_name
-    from modules.game_library import GameEntry, parse_steam_localconfig_playtimes
+    from modules.game_library import parse_steam_localconfig_playtimes
     from modules.vram_guard import VramGuard
 
     acf_parsed = parse_steam_acf(
@@ -2190,13 +2189,12 @@ def test_fase3_unrestricted_and_onboarding(tmp_dir: Path) -> None:
     from app.services.converter_service import SUPPORTED_CURRENCIES, SmartConverterService, detect_system_currency
     from app.services.gemini_service import GeminiService
     from app.services.notification_service import NotificationService
-    from app.services.weather_service import WeatherService, default_city_from_locale
+    from app.services.weather_service import default_city_from_locale
     from app.ui.game_bar_widget import GamerHubWidget
     from app.ui.gemini_tab import GeminiTab
     from app.ui.notifications_tab import NotificationsTab
     from app.ui.onboarding_dialog import OnboardingDialog
     from app.ui.quick_ask_widget import QuickAskWidget
-    from modules.display_audio import DisplayAudioManager
 
     # 1) Valores regionales por defecto (ciudad y moneda) + MXN conservado como opción
     city = default_city_from_locale()
@@ -2481,7 +2479,7 @@ def main() -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
-    app = QApplication(sys.argv)
+    _qt_app = QApplication(sys.argv)
 
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)

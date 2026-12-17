@@ -51,49 +51,6 @@ def http_get_bytes(
         raise HttpClientError(0, str(exc)) from exc
 
 
-def http_post_sse(
-    url: str,
-    payload: dict[str, Any],
-    headers: Optional[dict[str, str]] = None,
-    timeout: float = 28.0,
-) -> Iterator[dict[str, Any]]:
-    """Envía POST esperando Server-Sent Events (text/event-stream) y produce cada objeto JSON."""
-    data = json.dumps(payload).encode("utf-8")
-    merged_headers = {
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-    }
-    if headers:
-        merged_headers.update(headers)
-    req = urllib.request.Request(url, data=data, headers=merged_headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                body = line[5:].strip()
-                if not body or body == "[DONE]":
-                    continue
-                try:
-                    obj = json.loads(body)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    yield obj
-    except urllib.error.HTTPError as exc:
-        body = ""
-        try:
-            body = exc.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        raise HttpClientError(int(exc.code), body or str(exc)) from exc
-    except urllib.error.URLError as exc:
-        raise HttpClientError(0, str(exc.reason)) from exc
-    except (TimeoutError, OSError, http.client.HTTPException) as exc:
-        raise HttpClientError(0, str(exc)) from exc
-
-
 def http_get_json(
     url: str,
     params: Optional[dict[str, Any]] = None,

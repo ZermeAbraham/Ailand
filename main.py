@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Optional
 
 from PySide6.QtCore import QLockFile, Qt, QTimer, qInstallMessageHandler
 from PySide6.QtGui import QIcon, QPixmapCache
