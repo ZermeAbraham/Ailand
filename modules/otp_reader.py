@@ -50,7 +50,6 @@ _ALLOWED_AUMID_OR_APP = (
     "mail",
     "gmail",
     "google",
-    "uveg",
     "whatsapp",
     "telegram",
     "proton",
@@ -69,7 +68,7 @@ _ALLOWED_AUMID_OR_APP = (
 )
 
 IMAP_PRESETS: dict[str, tuple[str, str]] = {
-    "gmail": ("Gmail / UVEG (imap.gmail.com)", "imap.gmail.com"),
+    "gmail": ("Gmail (imap.gmail.com)", "imap.gmail.com"),
     "outlook": ("Outlook / Hotmail (outlook.office365.com)", "outlook.office365.com"),
     "icloud": ("iCloud Mail (imap.mail.me.com)", "imap.mail.me.com"),
     "yahoo": ("Yahoo Mail (imap.mail.yahoo.com)", "imap.mail.yahoo.com"),
@@ -112,7 +111,7 @@ _LOGIN_TITLE_HINTS = (
 _OTP_ANCHORS_RE = re.compile(
     r"(c[oó]digo|verificaci[oó]n|verification|confirmaci[oó]n|confirmar|"
     r"security\s*code|one[-\s]?time|otp|2fa|acceso|clave|passcode|token|"
-    r"temporal|autenticaci[oó]n|ingresar|inicio\s+de\s+sesi[oó]n|uveg|pin\b)",
+    r"temporal|autenticaci[oó]n|ingresar|inicio\s+de\s+sesi[oó]n|pin\b)",
     re.IGNORECASE,
 )
 _OTP_TOKEN_RE = re.compile(r"\b([A-Z0-9]{4,8}|\d{3}[-\s]\d{3,4})\b")
@@ -774,9 +773,7 @@ class ImapOtpWatcher(QObject):
                 body = _extract_email_body(msg)
                 if extract_otp_code(subject, body):
                     label = "Correo"
-                    if "uveg" in f"{sender} {subject}".lower():
-                        label = "Correo UVEG"
-                    elif "gmail" in self._host.lower():
+                    if "gmail" in self._host.lower():
                         label = "Gmail"
                     elif "office365" in self._host.lower() or "outlook" in self._host.lower():
                         label = "Outlook"

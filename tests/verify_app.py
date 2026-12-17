@@ -1735,14 +1735,15 @@ def test_v341_fixes(tmp_dir: Path) -> None:
     assert prog_ind is None and dl_mb_ind >= 63.0
 
     # 3) OTP Reader solo notificaciones de Windows (sin IMAP en segundo plano)
-    assert extract_otp_code("UVEG confirmación", "Tu código de acceso es 482-910") == "482910"
+    assert extract_otp_code("Confirmación de acceso (no-reply@example.com)", "Tu código de acceso es 482-910") == "482910"
+    assert extract_otp_code("Verificación en 2 pasos", "Tu código temporal de autenticación es 739104") == "739104"
     assert is_allowed_otp_source("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "WhatsApp")
     assert is_allowed_otp_source("Microsoft.OutlookForWindows_8wekyb3d8bbwe!App", "Outlook")
     assert is_allowed_otp_source("WinoMail", "Wino Mail")
     assert is_allowed_otp_source("Mozilla.Thunderbird", "Thunderbird")
     assert not is_allowed_otp_source("notepad.exe", "Notepad")
-    enc = dpapi_encrypt_b64("clave-app-uveg-1234")
-    assert enc and dpapi_decrypt_b64(enc) == "clave-app-uveg-1234"
+    enc = dpapi_encrypt_b64("clave-app-example-1234")
+    assert enc and dpapi_decrypt_b64(enc) == "clave-app-example-1234"
 
     otp_only = OtpReader()
     assert otp_only.imap_watcher is None
