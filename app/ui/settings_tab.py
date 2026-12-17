@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from app.config import APP_VERSION, resource_path
 from app.icons import get_icon
+from app.services.converter_service import SUPPORTED_CURRENCIES, detect_system_currency
 from app.services.gemini_service import GeminiService
 from app.services.system_monitor import is_startup_enabled, set_startup_enabled
 from app.services.telemetry_service import ProcessTelemetry
@@ -280,6 +281,8 @@ class SettingsTab(QWidget):
         on_music_aura_intensity: Optional[Callable[[int], None]] = None,
         display_audio: Optional[DisplayAudioManager] = None,
         on_apply_display_profile: Optional[Callable[[str], None]] = None,
+        default_currency: Optional[str] = None,
+        on_default_currency: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -312,6 +315,8 @@ class SettingsTab(QWidget):
         self._on_music_aura_intensity = on_music_aura_intensity
         self._display_audio = display_audio
         self._on_apply_display_profile = on_apply_display_profile
+        self._default_currency = (default_currency or "").strip().upper() or detect_system_currency()
+        self._on_default_currency = on_default_currency
         _ = (otp_imap_config, on_otp_imap_changed)
         self._theme: Optional[ThemeSpec] = None
         self._current_section = "general"
@@ -518,6 +523,19 @@ class SettingsTab(QWidget):
 
         self._startup_sw = self._make_switch(is_startup_enabled(), self._on_toggle_startup)
         g1.add_row("Iniciar con Windows", self._startup_sw, "Arranque automático en segundo plano")
+
+        self.currency_combo = QComboBox()
+        for cur_code in SUPPORTED_CURRENCIES:
+            self.currency_combo.addItem(cur_code, cur_code)
+        cidx = self.currency_combo.findData(self._default_currency)
+        if cidx >= 0:
+            self.currency_combo.setCurrentIndex(cidx)
+        self.currency_combo.currentTextChanged.connect(self._on_currency_changed)
+        g1.add_row(
+            "Moneda predeterminada",
+            self.currency_combo,
+            "Detectada desde la configuración regional (MXN, USD, EUR, etc.)",
+        )
         vl.addWidget(g1)
 
         vl.addWidget(self._section_label("Gaming y Pantalla Completa"))
@@ -1245,6 +1263,14 @@ class SettingsTab(QWidget):
         self._robot_name = clean
         if self._on_robot_name is not None:
             self._on_robot_name(clean)
+
+    def _on_currency_changed(self, code: str) -> None:
+        clean = (code or "").strip().upper()
+        if not clean:
+            return
+        self._default_currency = clean
+        if self._on_default_currency is not None:
+            self._on_default_currency(clean)
 
     def _update_integrations_summary(self) -> None:
         has_key = bool(self.gemini.get_api_key())

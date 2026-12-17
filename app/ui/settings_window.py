@@ -255,6 +255,8 @@ class SettingsWindow(QWidget):
         on_music_aura_intensity: Optional[Callable[[int], None]] = None,
         display_audio: Optional[DisplayAudioManager] = None,
         on_apply_display_profile: Optional[Callable[[str], None]] = None,
+        default_currency: Optional[str] = None,
+        on_default_currency: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -325,6 +327,8 @@ class SettingsWindow(QWidget):
             on_music_aura_intensity=on_music_aura_intensity,
             display_audio=display_audio,
             on_apply_display_profile=on_apply_display_profile,
+            default_currency=default_currency,
+            on_default_currency=on_default_currency,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)

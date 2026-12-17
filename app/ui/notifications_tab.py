@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -25,9 +25,15 @@ from app.themes import ThemeSpec, accent_foreground_color
 class NotificationsTab(QWidget):
     """Centro de notificaciones en tiempo real dentro de la Dynamic Island."""
 
-    def __init__(self, notif_service: NotificationService, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        notif_service: NotificationService,
+        on_open_integrations: Optional[Callable[[], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self.notifs = notif_service
+        self._on_open_integrations = on_open_integrations
         self._theme: Optional[ThemeSpec] = None
 
         root = QVBoxLayout(self)
@@ -49,6 +55,18 @@ class NotificationsTab(QWidget):
         self.chk_track.setChecked(self.notifs.notify_track_change)
         self.chk_track.toggled.connect(self.notifs.set_notify_track_change)
 
+        self.btn_test = QPushButton("Probar")
+        self.btn_test.setObjectName("AccentBtn")
+        self.btn_test.clicked.connect(self.notifs.send_test_notification)
+
+        btn_perms = QPushButton("Permisos Windows")
+        btn_perms.setObjectName("ChipBtn")
+        btn_perms.clicked.connect(self._open_win_notif_settings)
+
+        btn_clear = QPushButton("Limpiar")
+        btn_clear.setObjectName("ChipBtn")
+        btn_clear.clicked.connect(self.notifs.clear_all)
+
         cl.addWidget(self.chk_dnd)
         cl.addWidget(self.chk_track)
         cl.addStretch()
@@ -56,6 +74,30 @@ class NotificationsTab(QWidget):
         cl.addWidget(btn_perms)
         cl.addWidget(btn_clear)
         root.addWidget(ctrl_card)
+
+        self.perm_guide_banner = QFrame()
+        self.perm_guide_banner.setObjectName("CardAlt")
+        pgl = QHBoxLayout(self.perm_guide_banner)
+        pgl.setContentsMargins(10, 7, 10, 7)
+        pgl.setSpacing(8)
+        pg_lbl = QLabel(
+            "Para leer notificaciones externas de Windows: actívalo en Configuración → Integraciones "
+            "y concede acceso en Windows → Privacidad y seguridad → Notificaciones."
+        )
+        pg_lbl.setObjectName("Muted")
+        pg_lbl.setWordWrap(True)
+        pgl.addWidget(pg_lbl, 1)
+        if self._on_open_integrations is not None:
+            btn_int = QPushButton("Ir a Integraciones")
+            btn_int.setObjectName("ChipBtn")
+            btn_int.clicked.connect(self._on_open_integrations)
+            pgl.addWidget(btn_int)
+        btn_win_perm = QPushButton("Abrir permisos")
+        btn_win_perm.setObjectName("ChipBtn")
+        btn_win_perm.clicked.connect(self._open_win_notif_settings)
+        pgl.addWidget(btn_win_perm)
+        self.perm_guide_banner.setVisible(not self.notifs.listener_connected)
+        root.addWidget(self.perm_guide_banner)
 
         self.status_lbl = QLabel(self.notifs.listener_status_text)
         self.status_lbl.setObjectName("Muted")
@@ -80,15 +122,18 @@ class NotificationsTab(QWidget):
         self.btn_test.setIcon(get_icon("bell", 14, btn_col))
         self.refresh()
 
-    def set_listener_status(self, text: str, _connected: bool) -> None:
+    def set_listener_status(self, text: str, connected: bool) -> None:
         self.status_lbl.setText(text)
+        self.perm_guide_banner.setVisible(not bool(connected))
 
     @staticmethod
     def _open_win_notif_settings() -> None:
-        try:
-            os.startfile("ms-settings:notifications")
-        except Exception:
-            pass
+        for uri in ("ms-settings:privacy-notifications", "ms-settings:notifications"):
+            try:
+                os.startfile(uri)
+                return
+            except Exception:
+                continue
 
     def refresh(self) -> None:
         while self.list_layout.count() > 1:

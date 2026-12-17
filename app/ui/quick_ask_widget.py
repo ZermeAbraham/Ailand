@@ -47,6 +47,7 @@ class QuickAskWidget(QWidget):
         on_close: Callable[[], None],
         on_toast: Callable[[str, str], None],
         gemini_enabled: bool = True,
+        on_open_settings: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -56,6 +57,7 @@ class QuickAskWidget(QWidget):
         self._on_open_full_chat = on_open_full_chat
         self._on_close = on_close
         self._on_toast = on_toast
+        self._on_open_settings = on_open_settings
         self._theme: Optional[ThemeSpec] = None
         self._font_scale: float = 1.0
         self._last_conv: Optional[ConversionResult] = None
@@ -78,7 +80,9 @@ class QuickAskWidget(QWidget):
 
         self.prompt_in = QLineEdit()
         self.prompt_in.setMinimumHeight(34)
-        self.prompt_in.setPlaceholderText("Consulta rápida a Gemini o escribe 1usd to mxn= / 250*1.16=...")
+        def_cur = self.converter.get_default_currency().lower()
+        sample_conv = f"1usd to {def_cur}=" if def_cur != "usd" else "10eur to usd="
+        self.prompt_in.setPlaceholderText(f"Consulta rápida a Gemini o escribe {sample_conv} / 250*1.16=...")
         self.prompt_in.setStyleSheet("border: none; background: transparent; padding: 4px 2px;")
         self.prompt_in.textChanged.connect(self._on_text_changed)
         self.prompt_in.returnPressed.connect(self._on_submit)
@@ -187,9 +191,13 @@ class QuickAskWidget(QWidget):
         self.btn_full.setVisible(self._gemini_enabled)
         self.btn_expand_chat.setVisible(self._gemini_enabled)
         if self._gemini_enabled:
-            self.prompt_in.setPlaceholderText("Consulta rápida a Gemini o escribe 1usd to mxn= / 250*1.16=...")
+            def_cur = self.converter.get_default_currency().lower()
+            sample_conv = f"1usd to {def_cur}=" if def_cur != "usd" else "10eur to usd="
+            self.prompt_in.setPlaceholderText(f"Consulta rápida a Gemini o escribe {sample_conv} / 250*1.16=...")
         else:
-            self.prompt_in.setPlaceholderText("Conversor y calculadora rápida (1usd to mxn=, 250*1.16=)...")
+            def_cur = self.converter.get_default_currency().lower()
+            sample_conv = f"1usd to {def_cur}=" if def_cur != "usd" else "10eur to usd="
+            self.prompt_in.setPlaceholderText(f"Conversor y calculadora rápida ({sample_conv}, 250*1.16=)...")
             if self.reply_card.isVisible() and not self._is_loading:
                 self.reply_card.setVisible(False)
                 self.height_changed.emit()
@@ -278,6 +286,32 @@ class QuickAskWidget(QWidget):
             if not was_reply:
                 self.height_changed.emit()
             return
+        if not self.gemini.get_api_key():
+            self.reply_meta_lbl.setText("API Key pendiente")
+            self.reply_lbl.setText(
+                "Configura tu clave gratuita de Google AI Studio en <b>Configuración → Integraciones</b> "
+                "para responder preguntas con Gemini. El conversor local funciona sin clave."
+            )
+            if self._on_open_settings is not None:
+                self.btn_expand_chat.setText("Configurar API Key")
+                try:
+                    self.btn_expand_chat.clicked.disconnect()
+                except Exception:
+                    pass
+                self.btn_expand_chat.clicked.connect(self._on_open_settings)
+                self.btn_expand_chat.setVisible(True)
+            was_reply = self.reply_card.isVisible()
+            self.reply_card.setVisible(True)
+            if not was_reply:
+                self.height_changed.emit()
+            return
+        if self._on_open_settings is not None:
+            self.btn_expand_chat.setText("Continuar en chat completo")
+            try:
+                self.btn_expand_chat.clicked.disconnect()
+            except Exception:
+                pass
+            self.btn_expand_chat.clicked.connect(self._on_open_full_chat)
 
         sys_parts = []
         low_txt = txt.lower()

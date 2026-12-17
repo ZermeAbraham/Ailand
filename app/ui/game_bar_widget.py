@@ -581,8 +581,7 @@ class GamerHubWidget(QWidget):
 
     def set_display_profiles(self, profiles: list[dict[str, object]], active_id: str = "") -> None:
         self._profile_entries = [dict(p) for p in (profiles or []) if isinstance(p, dict)]
-        if active_id:
-            self._active_profile = active_id
+        self._active_profile = active_id or ""
         for _pid, btn in self._profile_buttons:
             self._pgrid.removeWidget(btn)
             btn.hide()
@@ -655,10 +654,9 @@ class GamerHubWidget(QWidget):
 
         hdr_mons = [m for m in (monitors or []) if bool(m.get("hdr_supported"))]
         if not hdr_mons:
-            empty = QLabel("Sin monitores HDR activos", self._hdr_container)
-            empty.setObjectName("Muted")
-            self._hdr_btns_lay.addWidget(empty, 1)
+            self._hdr_container.setVisible(False)
         else:
+            self._hdr_container.setVisible(True)
             for mon in hdr_mons[:3]:
                 tid = int(mon.get("target_id") or 0)
                 name = str(mon.get("name") or f"Mon {tid}")

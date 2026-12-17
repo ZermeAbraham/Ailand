@@ -309,7 +309,14 @@ def main() -> int:
     def _open_onboarding() -> None:
         from app.ui.onboarding_dialog import OnboardingDialog
 
-        dlg = OnboardingDialog(storage)
+        dlg = OnboardingDialog(
+            storage,
+            weather=island.weather,
+            converter=island.converter,
+            gemini=island.gemini,
+            display_audio=island.display_audio,
+            on_privacy_changed=island.apply_privacy_preferences,
+        )
         dlg.exec()
 
     act_guide = menu.addAction("Ver guía rápida")

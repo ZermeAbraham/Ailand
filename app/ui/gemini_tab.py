@@ -104,6 +104,24 @@ class GeminiTab(QWidget):
         top_row.addWidget(btn_clear)
         root.addLayout(top_row)
 
+        self.key_missing_banner = QFrame()
+        self.key_missing_banner.setObjectName("CardAlt")
+        kbl = QHBoxLayout(self.key_missing_banner)
+        kbl.setContentsMargins(10, 7, 10, 7)
+        kbl.setSpacing(8)
+        kb_lbl = QLabel(
+            "Falta tu API Key de Google AI Studio para usar Gemini. El conversor y calculadora locales siguen funcionando sin clave."
+        )
+        kb_lbl.setObjectName("Muted")
+        kb_lbl.setWordWrap(True)
+        btn_kb_set = QPushButton("Configurar clave")
+        btn_kb_set.setObjectName("AccentBtn")
+        btn_kb_set.clicked.connect(self._on_open_settings)
+        kbl.addWidget(kb_lbl, 1)
+        kbl.addWidget(btn_kb_set)
+        self.key_missing_banner.setVisible(not bool(self.gemini.get_api_key()))
+        root.addWidget(self.key_missing_banner)
+
         # ── Área amplia de conversación ──────────────────────────────────────
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -148,7 +166,9 @@ class GeminiTab(QWidget):
         il.setSpacing(8)
 
         self.prompt_in = QLineEdit()
-        self.prompt_in.setPlaceholderText("Pregunta a Gemini o escribe una conversión (ej. 1usd to mxn=, 15% of 840=)...")
+        def_cur = self.converter.get_default_currency().lower()
+        sample_conv = f"1usd to {def_cur}=" if def_cur != "usd" else "10eur to usd="
+        self.prompt_in.setPlaceholderText(f"Pregunta a Gemini o escribe una conversión (ej. {sample_conv}, 15% of 840=)...")
         self.prompt_in.setStyleSheet("border: none; background: transparent; padding: 4px 2px;")
         self.prompt_in.textChanged.connect(self._on_prompt_text_changed)
         self.prompt_in.returnPressed.connect(self._send_prompt)
@@ -183,11 +203,15 @@ class GeminiTab(QWidget):
         btn_on_accent = accent_foreground_color(theme)
         self.btn_send.setIcon(get_icon("gemini", 14, btn_on_accent))
         self.btn_model.setIcon(get_icon("chevron_down", 12, theme.text_secondary))
-        self.btn_key_warn.setVisible(not bool(self.gemini.get_api_key()))
+        missing = not bool(self.gemini.get_api_key())
+        self.btn_key_warn.setVisible(missing)
+        self.key_missing_banner.setVisible(missing)
 
     def sync_history_from_service(self) -> None:
         """Sincroniza intercambios guardados o hechos desde la píldora rápida sin duplicar burbujas."""
-        self.btn_key_warn.setVisible(not bool(self.gemini.get_api_key()))
+        missing = not bool(self.gemini.get_api_key())
+        self.btn_key_warn.setVisible(missing)
+        self.key_missing_banner.setVisible(missing)
         self._on_model_synced(self.gemini.get_model())
         hist = self.gemini.history
         if len(hist) > self._rendered_count:
@@ -274,6 +298,17 @@ class GeminiTab(QWidget):
             self.prompt_in.clear()
             return
 
+        if not self.gemini.get_api_key():
+            self.key_missing_banner.setVisible(True)
+            self.btn_key_warn.setVisible(True)
+            self._append_bubble(
+                "model",
+                "Configura tu **API Key** gratuita de Google AI Studio en **Configuración → Integraciones** "
+                "para responder consultas con Gemini. Mientras tanto puedes usar conversiones terminadas en `=`.",
+                model_tag="Guía",
+            )
+            return
+
         ctx = extra_ctx if extra_ctx is not None else self._get_context()
         sys_parts = []
         if ctx.get("latest_clip_text"):
@@ -321,7 +356,9 @@ class GeminiTab(QWidget):
 
     def on_error(self, message: str) -> None:
         self._show_loading(False)
-        self.btn_key_warn.setVisible(not bool(self.gemini.get_api_key()))
+        missing = not bool(self.gemini.get_api_key())
+        self.btn_key_warn.setVisible(missing)
+        self.key_missing_banner.setVisible(missing)
         self._append_bubble("error", message)
 
     def _clear_chat(self) -> None:

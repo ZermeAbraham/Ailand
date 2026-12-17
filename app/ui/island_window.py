@@ -980,6 +980,7 @@ class IslandWindow(QWidget):
             on_close=self.collapse,
             on_toast=self.show_toast,
             gemini_enabled=self._modules["gemini"],
+            on_open_settings=self._open_integrations_in_settings,
             parent=self._pill_clip_host,
         )
         self._quick_ask_widget.hide()
@@ -1250,6 +1251,8 @@ class IslandWindow(QWidget):
                 on_music_aura_intensity=self.set_music_aura_intensity,
                 display_audio=self.display_audio,
                 on_apply_display_profile=self.switch_display_profile,
+                default_currency=self.converter.get_default_currency(),
+                on_default_currency=self.set_default_currency,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -1287,7 +1290,10 @@ class IslandWindow(QWidget):
     def _make_notifications_tab(self) -> QWidget:
         from app.ui.notifications_tab import NotificationsTab
 
-        tab = NotificationsTab(self.notifications)
+        tab = NotificationsTab(
+            self.notifications,
+            on_open_integrations=self._open_integrations_in_settings,
+        )
         tab.set_listener_status(*self._last_listener_status)
         tab.refresh()
         return tab
@@ -2249,6 +2255,20 @@ class IslandWindow(QWidget):
         self._music_aura_intensity = max(0, min(100, int(pct)))
         self.storage.set_setting("music_aura_intensity", self._music_aura_intensity)
         self.update()
+
+    def set_default_currency(self, code: str) -> None:
+        clean = self.converter.set_default_currency(code)
+        self.show_toast("Moneda predeterminada", clean, duration_ms=2200, category="info")
+
+    def apply_privacy_preferences(self, notif_enabled: bool, otp_enabled: bool) -> None:
+        if hasattr(self, "set_notif_listener_enabled"):
+            self.set_notif_listener_enabled(bool(notif_enabled))
+        else:
+            self.storage.set_setting("notif_listener_enabled", bool(notif_enabled))
+        if hasattr(self, "set_otp_reader_enabled"):
+            self.set_otp_reader_enabled(bool(otp_enabled))
+        else:
+            self.storage.set_setting("otp_reader_enabled", bool(otp_enabled))
 
     def set_gamepad_haptics(self, enabled: bool) -> None:
         self._gamepad_haptics = bool(enabled)
