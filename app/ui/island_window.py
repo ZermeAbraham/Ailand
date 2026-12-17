@@ -3509,8 +3509,8 @@ class IslandWindow(QWidget):
             if not snap.is_playing:
                 self.audio_meter.release()
 
-        # Velocidad de fase proporcional a la energía real de la música
-        phase_rate = (0.45 + self._audio_peak * 3.1 + self._audio_beat * 1.4) if snap.is_playing else 1.2
+        # Velocidad de fase constante y serena para la línea inferior (el protagonismo rítmico vive en el aura)
+        phase_rate = 1.05
         self._anim_phase += dt * phase_rate
 
         self._update_pulse_rate()

@@ -31,13 +31,13 @@ AURA_ATTACK_MID = 0.40           # Ataque orgánico para voces/guitarras/sinteti
 AURA_DECAY_MID = 0.11            # Decaimiento lento de medios
 AURA_ATTACK_HIGH = 0.34          # Ataque delicado de agudos (evita efecto estrobo)
 AURA_DECAY_HIGH = 0.13           # Decaimiento suave de agudos
-AURA_MIN_OPACITY = 0.28          # Presencia ambiental serena en pausa/silencio
-AURA_MAX_OPACITY = 0.68          # Tope de opacidad para proteger contraste del texto blanco
-AURA_RADIUS_BASE = 0.54          # Radio base del foco principal (fracción del ancho)
-AURA_RADIUS_EXPANSION = 0.24     # Expansión máxima del radio al pulso de graves
-AURA_DRIFT_SPEED = 0.36          # Velocidad base de deriva horizontal orgánica
-AURA_DRIFT_SPAN = 0.15           # Desplazamiento horizontal máximo de focos secundarios
-AURA_BORDER_BASS_BOOST = 0.34    # Modulación sutil del brillo del borde fino con graves/agudos
+AURA_MIN_OPACITY = 0.30          # Presencia ambiental serena en pausa/silencio
+AURA_MAX_OPACITY = 0.92          # Tope de opacidad para proteger contraste del texto blanco
+AURA_RADIUS_BASE = 0.46          # Radio base del foco principal (fracción del ancho)
+AURA_RADIUS_EXPANSION = 0.38     # Expansión máxima del radio al pulso de graves
+AURA_DRIFT_SPEED = 0.55          # Velocidad base de deriva horizontal orgánica
+AURA_DRIFT_SPAN = 0.22           # Desplazamiento horizontal máximo de focos secundarios
+AURA_BORDER_BASS_BOOST = 0.55    # Modulación sutil del brillo del borde fino con graves/agudos
 
 
 @dataclass
@@ -361,7 +361,7 @@ class LiquidGlassRenderer:
         m = max(0.0, min(1.0, mid * AURA_MID_WEIGHT))
         hi = max(0.0, min(1.0, high * AURA_HIGH_WEIGHT))
 
-        drive = min(1.0, b * 0.62 + m * 0.32 + hi * 0.14)
+        drive = min(1.0, b * 0.65 + m * 0.32 + hi * 0.16)
         glow_scale = (AURA_MIN_OPACITY + (AURA_MAX_OPACITY - AURA_MIN_OPACITY) * drive) * max(0.0, min(1.0, strength))
         tone_gain = 1.0 if is_oled_music else 0.92
 
@@ -373,7 +373,7 @@ class LiquidGlassRenderer:
         main_cx = rect.left() + w * (0.79 - 0.05 * math.sin(phase * 0.65) - m * 0.04)
         main_cy = rect.top() + h * (0.56 + 0.08 * math.cos(phase * 0.45))
         main_r = w * (AURA_RADIUS_BASE + b * AURA_RADIUS_EXPANSION)
-        main_alpha = min(126, int((92 + 56 * b) * glow_scale * tone_gain))
+        main_alpha = min(158, int((82 + 108 * b) * glow_scale * tone_gain))
         self._fill_soft_spot(painter, rect, QPointF(main_cx, main_cy), main_r, c_main, main_alpha)
 
         # 2) Foco izquierdo frío/ambiente junto a la carátula
@@ -381,7 +381,7 @@ class LiquidGlassRenderer:
         left_cx = rect.left() + w * (0.17 + left_drift)
         left_cy = rect.top() + h * 0.58
         left_r = w * (0.46 + m * 0.12 + hi * 0.06)
-        left_alpha = min(112, int((78 + 44 * m + 22 * hi) * glow_scale * tone_gain))
+        left_alpha = min(142, int((76 + 78 * m + 42 * hi) * glow_scale * tone_gain))
         self._fill_soft_spot(painter, rect, QPointF(left_cx, left_cy), left_r, c_left, left_alpha)
 
         # 3) Foco secundario central con deriva horizontal lenta ligada a medios (~200-2000 Hz)
@@ -389,7 +389,7 @@ class LiquidGlassRenderer:
         mid_cx = rect.left() + w * drift_x
         mid_cy = rect.top() + h * (0.66 - 0.10 * math.cos(phase * 0.70))
         mid_r = w * (0.38 + m * 0.16)
-        mid_alpha = min(84, int((34 + 62 * m) * glow_scale * tone_gain))
+        mid_alpha = min(96, int((24 + 88 * m) * glow_scale * tone_gain))
         self._fill_soft_spot(painter, rect, QPointF(mid_cx, mid_cy), mid_r, c_mid, mid_alpha)
 
         # 4) Matiz sutil de agudos (~2000-8000 Hz) cerca de carátula y contorno superior (sin estrobo)
@@ -398,7 +398,7 @@ class LiquidGlassRenderer:
             hi_cx = rect.left() + w * (0.13 + 0.06 * math.sin(phase * 1.1))
             hi_cy = rect.top() + h * 0.24
             hi_r = w * 0.30
-            hi_alpha = min(58, int(52 * hi * glow_scale * tone_gain))
+            hi_alpha = min(74, int(78 * hi * glow_scale * tone_gain))
             self._fill_soft_spot(painter, rect, QPointF(hi_cx, hi_cy), hi_r, hi_col, hi_alpha)
 
     def paint_island_shell(

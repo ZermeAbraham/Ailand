@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Ailand"
-APP_VERSION = "3.5.1"
+APP_VERSION = "3.5.2"
 GITHUB_REPO = "ZermeAbraham/Ailand"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 USER_AGENT = f"Ailand-DynamicIsland/{APP_VERSION} (https://github.com/{GITHUB_REPO})"

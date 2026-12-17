@@ -52,11 +52,10 @@ def _paint_bottom_waves(
     width = pill_rect.width()
     bottom = pill_rect.bottom()
     steps = 48
-    dyn_boost = 1.0 + max(0.0, min(1.0, float(audio_peak))) * 0.75
 
     layers = (
-        (c2, 2.6 * dyn_boost, 1.6, 1.0, min(135, int(74 + audio_peak * 36)), 4.2),
-        (c1, 3.4 * dyn_boost, 2.4, -1.35, min(168, int(104 + audio_peak * 42)), 2.5),
+        (c2, 1.8, 1.6, 0.85, 68, 3.0),
+        (c1, 2.2, 2.2, -1.10, 92, 1.8),
     )
     for col, amp, freq, speed, alpha, offset in layers:
         path = QPainterPath()
@@ -75,7 +74,7 @@ def _paint_bottom_waves(
         path.closeSubpath()
 
         grad = QLinearGradient(QPointF(left, min_y), QPointF(left, bottom))
-        grad.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(alpha * 0.42)))
+        grad.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(alpha * 0.35)))
         grad.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), alpha))
         painter.fillPath(path, grad)
 
@@ -434,7 +433,7 @@ def paint_compact_pill_content(
     # Ondas inferiores sutiles y bajas (el protagonismo rítmico vive en el difuminado de fondo)
     if media.source != "none" and wave_level > 0.01:
         c1, c2 = wave_colors if wave_colors is not None else (accent, accent.darker(135))
-        eff_level = wave_level * (0.28 if is_lyric_style else 1.0)
+        eff_level = wave_level * 0.28
         _paint_bottom_waves(
             painter,
             pill_rect,
