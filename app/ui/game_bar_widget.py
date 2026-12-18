@@ -1,4 +1,4 @@
-"""Modo Gamer en 4 pestañas (Rendimiento, Pantallas y Audio, Dispositivos, Reproductor) y Alerta de Recursos."""
+"""HUD de Modo Gamer en estética OLED Obsidian Minimal (5 pestañas) y Alerta de Recursos."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import time
 from datetime import datetime
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QEvent, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -22,9 +22,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.glass import _extract_dominant_rgb, make_radial_glow_pixmap
 from app.icons import get_icon
 from app.services.media_service import MediaSnapshot
-from app.themes import ThemeSpec, accent_foreground_color
+from app.themes import ThemeSpec
+from app.ui.motion import SlidingNavCapsule
 
 
 def _round_cover(img: QImage, size: int, radius: int = 10) -> QPixmap:
@@ -71,8 +73,39 @@ def _clear_layout_widgets(lay: QVBoxLayout, keep_trailing_stretch: bool = True) 
             w.deleteLater()
 
 
+class _HudMediaHeroFrame(QFrame):
+    """Contenedor del reproductor HUD con resplandor radial difuso (64x64) detrás de la portada."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("Card")
+        self._glow_pixmap: Optional[QPixmap] = None
+        self._glow_color = QColor("#8E9AAF")
+
+    def set_glow_color(self, color: QColor) -> None:
+        if color == self._glow_color and self._glow_pixmap is not None:
+            return
+        self._glow_color = QColor(color)
+        self._glow_pixmap = make_radial_glow_pixmap(self._glow_color, size=64, peak_alpha=0.22)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        r = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+        clip = QPainterPath()
+        clip.addRoundedRect(r, 12.0, 12.0)
+        p.fillPath(clip, QColor(10, 10, 13, 255))
+        if self._glow_pixmap is not None and not self._glow_pixmap.isNull():
+            p.setClipPath(clip)
+            p.drawPixmap(QRectF(-20.0, -24.0, 210.0, 210.0), self._glow_pixmap, QRectF(0, 0, 64, 64))
+        p.end()
+        super().paintEvent(event)
+
+
 class GamerHubWidget(QWidget):
-    """Dashboard Modo Gamer (640x320) en 5 pestañas con navegación L1/R1 (LB/RB) y D-Pad."""
+    """Dashboard Modo Gamer (700x330) OLED Obsidian Minimal en 5 pestañas con LB/RB, D-Pad y Stick Derecho."""
 
     TABS_ORDER: tuple[str, ...] = ("perf", "games", "display", "devices", "media")
 
@@ -124,6 +157,8 @@ class GamerHubWidget(QWidget):
         self._current_art: Optional[QImage] = None
         self._last_wheel_mono = 0.0
         self._last_batteries: dict = {}
+        self._ctrl_scroll: Optional[QScrollArea] = None
+        self._bt_scroll: Optional[QScrollArea] = None
 
         self._tab_buttons: dict[str, QPushButton] = {}
         self._tab_indices: dict[str, int] = {}
@@ -134,10 +169,10 @@ class GamerHubWidget(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 10, 14, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(16, 10, 16, 10)
+        root.setSpacing(6)
 
-        # ── Cabecera superior con pestañas [LB] ... [RB] ─────────────────────
+        # ── Cabecera superior con pestañas [LB] ... [RB] (OLED punto blanco, sin cápsula ni recorte) ──
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
 
@@ -146,12 +181,12 @@ class GamerHubWidget(QWidget):
         self.lb_cap.setToolTip("Pestaña anterior (L1 / LB / Q)")
         hdr.addWidget(self.lb_cap)
 
-        self.tab_capsule = QFrame(self)
-        self.tab_capsule.setObjectName("NavCapsule")
+        self.tab_capsule = SlidingNavCapsule(self)
+        self.tab_capsule.set_colors("#FFFFFF", True, indicator_mode="dot")
         self.tab_capsule.installEventFilter(self)
         tc_lay = QHBoxLayout(self.tab_capsule)
-        tc_lay.setContentsMargins(3, 3, 3, 3)
-        tc_lay.setSpacing(3)
+        tc_lay.setContentsMargins(2, 0, 2, 5)
+        tc_lay.setSpacing(2)
 
         tabs_meta = (
             ("perf", "Rendimiento"),
@@ -164,7 +199,16 @@ class GamerHubWidget(QWidget):
             btn = QPushButton(label, self.tab_capsule)
             btn.setObjectName("NavBtn")
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setProperty("active", tid == self._current_tab)
+            btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+            btn.setMinimumHeight(24)
+            btn.setStyleSheet(
+                "QPushButton { background: transparent; border: none; padding: 3px 8px; "
+                "font-size: 12px; font-weight: 500; color: rgba(255,255,255,148); }"
+                "QPushButton[active='true'] { color: #FFFFFF; font-weight: 700; }"
+                "QPushButton:hover { color: #FFFFFF; }"
+            )
             btn.clicked.connect(lambda _=False, t=tid: self.switch_tab(t))
             self._tab_buttons[tid] = btn
             tc_lay.addWidget(btn)
@@ -175,11 +219,11 @@ class GamerHubWidget(QWidget):
         self.rb_cap.setToolTip("Siguiente pestaña (R1 / RB / E)")
         hdr.addWidget(self.rb_cap)
 
-        self.game_badge = QLabel("Modo Gamer", self)
-        self.game_badge.setObjectName("Badge")
-        hdr.addWidget(self.game_badge)
-
         hdr.addStretch(1)
+
+        self.game_badge = QLabel("Modo Gamer", self)
+        self.game_badge.setObjectName("Muted")
+        hdr.addWidget(self.game_badge)
 
         self.clock_lbl = QLabel(datetime.now().strftime("%H:%M"), self)
         self.clock_lbl.setObjectName("TitleMd")
@@ -196,15 +240,21 @@ class GamerHubWidget(QWidget):
             self.btn_desktop.setVisible(False)
         hdr.addWidget(self.btn_desktop)
 
-        self.btn_close = QPushButton("×", self)
+        self.btn_close = QPushButton(self)
         self.btn_close.setObjectName("GhostBtn")
         self.btn_close.setFixedSize(24, 24)
         self.btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_close.setToolTip("Cerrar Game Bar (B / Esc)")
+        self.btn_close.setIcon(get_icon("close", 12, "#F5F5F7"))
+        self.btn_close.setToolTip("Cerrar HUD (B / Esc)")
         self.btn_close.clicked.connect(self._on_close)
         hdr.addWidget(self.btn_close)
 
         root.addLayout(hdr)
+
+        top_div = QFrame(self)
+        top_div.setObjectName("Divider")
+        top_div.setFixedHeight(1)
+        root.addWidget(top_div)
 
         # ── Contenido de 5 pestañas ──────────────────────────────────────────
         self.stack = QStackedWidget(self)
@@ -219,7 +269,9 @@ class GamerHubWidget(QWidget):
         foot = QHBoxLayout()
         foot.setContentsMargins(2, 0, 2, 0)
         foot.setSpacing(8)
-        self.hint_lbl = QLabel("LB/RB Pestañas  •  D-Pad Navegar  •  A Confirmar  •  B Cerrar", self)
+        self.hint_lbl = QLabel(
+            "LB/RB Pestañas  •  D-Pad Navegar  •  RS Desplazar  •  A Confirmar  •  B Cerrar", self
+        )
         self.hint_lbl.setObjectName("Muted")
         self.gamer_badge = QLabel("LISTO", self)
         self.gamer_badge.setObjectName("Muted")
@@ -244,7 +296,7 @@ class GamerHubWidget(QWidget):
         vl.setContentsMargins(0, 0, 4, 4)
         vl.setSpacing(8)
 
-        # ── 1) Tarjetas térmicas destacadas (GPU & CPU) ───────────────────────
+        # ── 1) Tarjetas superiores: Térmica GPU (con termómetro discreto) + CPU y Memoria ──
         thermals_row = QHBoxLayout()
         thermals_row.setSpacing(8)
         self._temp_badges: dict[str, QLabel] = {}
@@ -252,42 +304,78 @@ class GamerHubWidget(QWidget):
         self._temp_detail_lbls: dict[str, QLabel] = {}
         self._temp_cards: dict[str, QFrame] = {}
 
-        for key, hdr_txt, sub_init in (
-            ("gpu", "TÉRMICA GPU", "Hotspot --°C · --W"),
-            ("cpu", "TÉRMICA CPU", "Sensor Windows / carga"),
-        ):
-            tcard = QFrame(sc_body)
-            tcard.setObjectName("CardAlt")
-            tcl = QVBoxLayout(tcard)
-            tcl.setContentsMargins(12, 9, 12, 9)
-            tcl.setSpacing(4)
+        # Tarjeta GPU
+        gpu_card = QFrame(sc_body)
+        gpu_card.setObjectName("Card")
+        gcl = QVBoxLayout(gpu_card)
+        gcl.setContentsMargins(12, 10, 12, 10)
+        gcl.setSpacing(5)
 
-            top_t = QHBoxLayout()
-            hlbl = QLabel(hdr_txt, tcard)
-            hlbl.setObjectName("Muted")
-            st_lbl = QLabel("Óptima", tcard)
-            st_lbl.setObjectName("Badge")
-            top_t.addWidget(hlbl)
-            top_t.addStretch()
-            top_t.addWidget(st_lbl)
-            tcl.addLayout(top_t)
+        top_g = QHBoxLayout()
+        hlbl_g = QLabel("TÉRMICA GPU", gpu_card)
+        hlbl_g.setObjectName("Muted")
+        st_lbl_g = QLabel("• Óptima", gpu_card)
+        st_lbl_g.setStyleSheet("color: #6FCF97; font-size: 11px; font-weight: 600; background: transparent;")
+        top_g.addWidget(hlbl_g)
+        top_g.addStretch()
+        top_g.addWidget(st_lbl_g)
+        gcl.addLayout(top_g)
 
-            big_lbl = QLabel("--°C", tcard)
-            big_lbl.setStyleSheet("font-size: 24px; font-weight: 800;")
-            det_lbl = QLabel(sub_init, tcard)
-            det_lbl.setObjectName("Muted")
-            tcl.addWidget(big_lbl)
-            tcl.addWidget(det_lbl)
+        val_row_g = QHBoxLayout()
+        val_row_g.setSpacing(6)
+        self.gpu_thermo_icon = QLabel(gpu_card)
+        self.gpu_thermo_icon.setFixedSize(16, 16)
+        self.gpu_thermo_icon.setPixmap(get_icon("thermometer", 15, "#6FCF97").pixmap(15, 15))
+        big_lbl_g = QLabel("--°C", gpu_card)
+        big_lbl_g.setStyleSheet("font-size: 19px; font-weight: 700; color: #F5F5F7; background: transparent;")
+        val_row_g.addWidget(self.gpu_thermo_icon)
+        val_row_g.addWidget(big_lbl_g)
+        val_row_g.addStretch()
+        gcl.addLayout(val_row_g)
 
-            self._temp_cards[key] = tcard
-            self._temp_badges[key] = big_lbl
-            self._temp_status_lbls[key] = st_lbl
-            self._temp_detail_lbls[key] = det_lbl
-            thermals_row.addWidget(tcard, 1)
+        det_lbl_g = QLabel("Hotspot --°C • --W", gpu_card)
+        det_lbl_g.setObjectName("Muted")
+        gcl.addWidget(det_lbl_g)
+
+        self._temp_cards["gpu"] = gpu_card
+        self._temp_badges["gpu"] = big_lbl_g
+        self._temp_status_lbls["gpu"] = st_lbl_g
+        self._temp_detail_lbls["gpu"] = det_lbl_g
+        thermals_row.addWidget(gpu_card, 1)
+
+        # Tarjeta CPU y Memoria (sin temperatura de CPU inexistente)
+        cpu_card = QFrame(sc_body)
+        cpu_card.setObjectName("Card")
+        ccl = QVBoxLayout(cpu_card)
+        ccl.setContentsMargins(12, 10, 12, 10)
+        ccl.setSpacing(5)
+
+        top_c = QHBoxLayout()
+        hlbl_c = QLabel("CPU Y MEMORIA", cpu_card)
+        hlbl_c.setObjectName("Muted")
+        st_lbl_c = QLabel("Activo", cpu_card)
+        st_lbl_c.setObjectName("Badge")
+        top_c.addWidget(hlbl_c)
+        top_c.addStretch()
+        top_c.addWidget(st_lbl_c)
+        ccl.addLayout(top_c)
+
+        big_lbl_c = QLabel("Carga --%", cpu_card)
+        big_lbl_c.setStyleSheet("font-size: 19px; font-weight: 700; color: #F5F5F7; background: transparent;")
+        det_lbl_c = QLabel("RAM --%", cpu_card)
+        det_lbl_c.setObjectName("Muted")
+        ccl.addWidget(big_lbl_c)
+        ccl.addWidget(det_lbl_c)
+
+        self._temp_cards["cpu"] = cpu_card
+        self._temp_badges["cpu"] = big_lbl_c
+        self._temp_status_lbls["cpu"] = st_lbl_c
+        self._temp_detail_lbls["cpu"] = det_lbl_c
+        thermals_row.addWidget(cpu_card, 1)
 
         vl.addLayout(thermals_row)
 
-        # ── 2) Barras detalladas de uso y memoria ────────────────────────────
+        # ── 2) Barras detalladas de uso y memoria (4px sobrio #6BA4C8) ──────
         mem_card = QFrame(sc_body)
         mem_card.setObjectName("Card")
         ml = QVBoxLayout(mem_card)
@@ -310,7 +398,7 @@ class GamerHubWidget(QWidget):
             bar.setRange(0, 100)
             bar.setValue(0)
             bar.setTextVisible(False)
-            bar.setFixedHeight(7)
+            bar.setFixedHeight(4)
             row_l.addLayout(hdr_r)
             row_l.addWidget(bar)
             ml.addLayout(row_l)
@@ -386,10 +474,19 @@ class GamerHubWidget(QWidget):
         self.games_scroll.setWidgetResizable(True)
         self.games_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.games_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.games_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:horizontal { height: 3px; background: transparent; margin: 0 4px; }"
+            "QScrollBar::handle:horizontal { background: rgba(255, 255, 255, 56); border-radius: 1.5px; min-width: 28px; }"
+            "QScrollBar::handle:horizontal:hover { background: rgba(255, 255, 255, 110); }"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, "
+            "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal "
+            "{ width: 0px; height: 0px; background: transparent; border: none; }"
+        )
         self._games_container = QWidget(self.games_scroll)
         self._games_lay = QHBoxLayout(self._games_container)
-        self._games_lay.setContentsMargins(2, 2, 2, 4)
-        self._games_lay.setSpacing(8)
+        self._games_lay.setContentsMargins(4, 2, 4, 8)
+        self._games_lay.setSpacing(10)
         self._games_lay.addStretch()
         self.games_scroll.setWidget(self._games_container)
         vl.addWidget(self.games_scroll, 1)
@@ -428,30 +525,32 @@ class GamerHubWidget(QWidget):
                 btn = QPushButton(self._games_container)
                 btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn.setFixedSize(118, 178)
+                btn.setFixedSize(124, 184)
                 btn.setToolTip(f"Jugar {title} ({pt_lbl})")
 
                 card_lay = QVBoxLayout(btn)
-                card_lay.setContentsMargins(5, 5, 5, 6)
-                card_lay.setSpacing(4)
+                card_lay.setContentsMargins(8, 7, 8, 8)
+                card_lay.setSpacing(5)
 
                 cover_lbl = QLabel(btn)
-                cover_lbl.setFixedSize(106, 126)
+                cover_lbl.setFixedSize(108, 124)
                 cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 cover_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
                 loaded_pm = QPixmap()
                 if cover_path:
                     img = QImage(cover_path)
                     if not img.isNull():
-                        loaded_pm = _round_cover(img, 106, 8)
+                        loaded_pm = _round_cover(img, 108, 8)
                 if not loaded_pm.isNull():
                     cover_lbl.setPixmap(loaded_pm)
                 else:
-                    cover_lbl.setPixmap(get_icon("gamepad", 32, self._theme.accent if self._theme else "#5AC8FA").pixmap(32, 32))
+                    cover_lbl.setPixmap(get_icon("gamepad", 32, "#F5F5F7").pixmap(32, 32))
 
-                name_lbl = QLabel(title[:16] + ("…" if len(title) > 16 else ""), btn)
+                name_lbl = QLabel(btn)
                 name_lbl.setObjectName("TitleMd")
                 name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                name_lbl.setContentsMargins(2, 0, 2, 0)
+                name_lbl.setText(name_lbl.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 102))
                 name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
                 meta_lbl = QLabel(pt_lbl, btn)
@@ -721,10 +820,11 @@ class GamerHubWidget(QWidget):
         ctrl_scroll = QScrollArea(ctrl_card)
         ctrl_scroll.setWidgetResizable(True)
         ctrl_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._ctrl_scroll = ctrl_scroll
         self._ctrl_list_container = QWidget(ctrl_scroll)
         self._ctrl_list_lay = QVBoxLayout(self._ctrl_list_container)
         self._ctrl_list_lay.setContentsMargins(0, 0, 2, 0)
-        self._ctrl_list_lay.setSpacing(5)
+        self._ctrl_list_lay.setSpacing(4)
         self._ctrl_list_lay.addStretch()
         ctrl_scroll.setWidget(self._ctrl_list_container)
         ccl.addWidget(ctrl_scroll, 1)
@@ -743,6 +843,7 @@ class GamerHubWidget(QWidget):
         bt_scroll = QScrollArea(bt_card)
         bt_scroll.setWidgetResizable(True)
         bt_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._bt_scroll = bt_scroll
         self._bt_list_container = QWidget(bt_scroll)
         self._bt_list_lay = QVBoxLayout(self._bt_list_container)
         self._bt_list_lay.setContentsMargins(0, 0, 2, 0)
@@ -786,8 +887,8 @@ class GamerHubWidget(QWidget):
         vl.setContentsMargins(0, 0, 0, 0)
         vl.setSpacing(8)
 
-        hero = QFrame(page)
-        hero.setObjectName("Card")
+        hero = _HudMediaHeroFrame(page)
+        self._media_hero = hero
         hl = QHBoxLayout(hero)
         hl.setContentsMargins(14, 12, 14, 12)
         hl.setSpacing(14)
@@ -804,7 +905,7 @@ class GamerHubWidget(QWidget):
         info = QVBoxLayout()
         info.setSpacing(4)
         self.m_title = QLabel("Sin reproducción", hero)
-        self.m_title.setStyleSheet("font-size: 15px; font-weight: 700;")
+        self.m_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F5F5F7; background: transparent;")
         self.m_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.m_artist = QLabel("Abre Spotify, YouTube o navegador", hero)
         self.m_artist.setObjectName("Subtitle")
@@ -820,7 +921,7 @@ class GamerHubWidget(QWidget):
         self.m_progress.setRange(0, 1000)
         self.m_progress.setValue(0)
         self.m_progress.setTextVisible(False)
-        self.m_progress.setFixedHeight(6)
+        self.m_progress.setFixedHeight(3)
         self.m_dur_lbl = QLabel("0:00", hero)
         self.m_dur_lbl.setObjectName("Muted")
         prog_row.addWidget(self.m_pos_lbl)
@@ -837,14 +938,16 @@ class GamerHubWidget(QWidget):
         vl.addWidget(hero, 1)
 
         ctrl_card = QFrame(page)
-        ctrl_card.setObjectName("CardAlt")
+        ctrl_card.setObjectName("Card")
         cl = QHBoxLayout(ctrl_card)
         cl.setContentsMargins(12, 8, 12, 8)
         cl.setSpacing(6)
 
-        self.btn_m_prev = QPushButton("⏮", ctrl_card)
-        self.btn_m_play = QPushButton("", ctrl_card)
-        self.btn_m_next = QPushButton("⏭", ctrl_card)
+        self.btn_m_prev = QPushButton(ctrl_card)
+        self.btn_m_play = QPushButton(ctrl_card)
+        self.btn_m_next = QPushButton(ctrl_card)
+        self.btn_m_prev.setIcon(get_icon("prev", 14, "#F5F5F7"))
+        self.btn_m_next.setIcon(get_icon("next", 14, "#F5F5F7"))
         self.btn_m_vol_down = QPushButton("Vol -", ctrl_card)
         self.btn_m_mute = QPushButton("Mute", ctrl_card)
         self.btn_m_vol_up = QPushButton("Vol +", ctrl_card)
@@ -904,6 +1007,7 @@ class GamerHubWidget(QWidget):
             return
         self._current_tab = tab_id
         self.stack.setCurrentIndex(self._tab_indices[tab_id])
+        self.tab_capsule.set_active_button(self._tab_buttons.get(tab_id))
         for tid, btn in self._tab_buttons.items():
             btn.setProperty("active", tid == tab_id)
             btn.style().unpolish(btn)
@@ -1035,7 +1139,6 @@ class GamerHubWidget(QWidget):
             return
         self.clock_lbl.setText(datetime.now().strftime("%H:%M"))
         cpu_p = float(m.get("cpu_usage_percent") or 0.0)
-        cpu_t = m.get("cpu_temp_c")
         gpu_p = float(m.get("gpu_usage_percent") or 0.0)
         gpu_t = m.get("gpu_temp_c")
         gpu_hot = m.get("gpu_hotspot_temp_c")
@@ -1071,65 +1174,51 @@ class GamerHubWidget(QWidget):
             bar.setValue(clamped)
             val.setText(txt)
             if pct >= 95:
-                bar_col = "#EF4444"
-            elif pct >= 78:
-                bar_col = "#F59E0B"
+                bar_col = "#E57373"
+            elif pct >= 80:
+                bar_col = "#EAB365"
             else:
-                bar_col = self._theme.accent if self._theme else "#22C55E"
+                bar_col = "#6BA4C8"
             bar.setStyleSheet(
-                f"QProgressBar {{ background: rgba(255,255,255,22); border: none; border-radius: 4px; }}"
-                f"QProgressBar::chunk {{ background: {bar_col}; border-radius: 4px; }}"
+                f"QProgressBar {{ background: rgba(255,255,255,22); border: none; border-radius: 2px; }}"
+                f"QProgressBar::chunk {{ background: {bar_col}; border-radius: 2px; }}"
             )
 
-        def _update_thermal_card(
-            key: str,
-            temp_val: object,
-            warn_t: float,
-            crit_t: float,
-            detail_txt: str,
-        ) -> None:
-            big = self._temp_badges.get(key)
-            st = self._temp_status_lbls.get(key)
-            det = self._temp_detail_lbls.get(key)
-            card = self._temp_cards.get(key)
-            if det is not None:
-                det.setText(detail_txt)
-            if temp_val is None:
-                if big is not None:
-                    big.setText("N/D °C")
-                    big.setStyleSheet("font-size: 22px; font-weight: 800; color: #94A3B8;")
-                if st is not None:
-                    st.setText("Sin sensor")
-                    st.setStyleSheet("background: rgba(255,255,255,14); color: #9CA3AF; border-radius: 6px; padding: 2px 7px; font-weight: 700; font-size: 10px;")
-                if card is not None:
-                    card.setStyleSheet("")
-                return
-            tf = float(temp_val)
-            if tf >= crit_t:
-                fg, st_txt, brd = "#F87171", "ALTA", "rgba(239,68,68,140)"
-                bg_badge, bg_card = "rgba(239,68,68,55)", "rgba(239,68,68,20)"
-            elif tf >= warn_t:
-                fg, st_txt, brd = "#FBBF24", "Cálida", "rgba(245,158,11,130)"
-                bg_badge, bg_card = "rgba(245,158,11,48)", "rgba(245,158,11,16)"
-            else:
-                fg, st_txt, brd = "#4ADE80", "Óptima", "rgba(34,197,94,110)"
-                bg_badge, bg_card = "rgba(34,197,94,42)", "rgba(34,197,94,14)"
-            if big is not None:
-                big.setText(f"{tf:.0f}°C")
-                big.setStyleSheet(f"font-size: 24px; font-weight: 800; color: {fg};")
-            if st is not None:
-                st.setText(st_txt)
-                st.setStyleSheet(f"background: {bg_badge}; color: {fg}; border-radius: 6px; padding: 2px 7px; font-weight: 700; font-size: 10px;")
-            if card is not None:
-                card.setStyleSheet(f"QFrame#CardAlt {{ background-color: {bg_card}; border: 1px solid {brd}; border-radius: 12px; }}")
-
+        # Actualizar tarjeta GPU con termómetro discreto y estado sin bordes verdes brillantes
         gpu_parts = [f"Hotspot {_fmt_opt(gpu_hot, '°C')}"]
         if pwr is not None:
             gpu_parts.append(f"{float(pwr):.0f}W")
         if fan_rpm is not None:
             gpu_parts.append(f"{int(fan_rpm)} RPM")
-        _update_thermal_card("gpu", gpu_t, 72.0, 85.0, " · ".join(gpu_parts))
-        _update_thermal_card("cpu", cpu_t, 75.0, 90.0, f"Carga {cpu_p:.0f}% • RAM {ram_p:.0f}%")
+        self._temp_detail_lbls["gpu"].setText(" • ".join(gpu_parts))
+
+        if gpu_t is None:
+            self._temp_badges["gpu"].setText("--°C")
+            self._temp_status_lbls["gpu"].setText("• Sin sensor")
+            self._temp_status_lbls["gpu"].setStyleSheet(
+                "color: rgba(255,255,255,102); font-size: 11px; font-weight: 600; background: transparent;"
+            )
+            self.gpu_thermo_icon.setPixmap(get_icon("thermometer", 15, "#9E9EA8").pixmap(15, 15))
+        else:
+            tf = float(gpu_t)
+            if tf >= 85.0:
+                dot_col, st_txt = "#E57373", "• Alta"
+            elif tf >= 72.0:
+                dot_col, st_txt = "#EAB365", "• Cálida"
+            else:
+                dot_col, st_txt = "#6FCF97", "• Óptima"
+            self._temp_badges["gpu"].setText(f"{tf:.0f}°C")
+            self._temp_status_lbls["gpu"].setText(st_txt)
+            self._temp_status_lbls["gpu"].setStyleSheet(
+                f"color: {dot_col}; font-size: 11px; font-weight: 600; background: transparent;"
+            )
+            self.gpu_thermo_icon.setPixmap(get_icon("thermometer", 15, dot_col).pixmap(15, 15))
+
+        # Actualizar tarjeta CPU y Memoria (sin sensor de temperatura)
+        self._temp_badges["cpu"].setText(f"Carga {cpu_p:.0f}%")
+        self._temp_detail_lbls["cpu"].setText(f"RAM {ram_txt}")
+        cpu_st = "Alta" if cpu_p >= 85.0 else "Normal"
+        self._temp_status_lbls["cpu"].setText(cpu_st)
 
         fps = m.get("fps")
         hz = m.get("refresh_rate_hz")
@@ -1144,26 +1233,30 @@ class GamerHubWidget(QWidget):
 
     def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], theme: ThemeSpec) -> None:
         self._theme = theme
+        fm_t = self.m_title.fontMetrics()
+        fm_a = self.m_artist.fontMetrics()
         if snap.source == "none":
             self.m_title.setText("Sin reproducción")
             self.m_artist.setText("Abre Spotify, YouTube o navegador")
             self.m_source_lbl.setText("Fuente: Sin señal activa")
             self.update_position(0, 0)
         else:
-            self.m_title.setText(snap.title[:38] + ("…" if len(snap.title) > 38 else ""))
-            self.m_artist.setText((snap.artist or snap.app_name or "Sistema")[:40])
+            self.m_title.setText(fm_t.elidedText(snap.title, Qt.TextElideMode.ElideRight, 340))
+            self.m_artist.setText(fm_a.elidedText(snap.artist or snap.app_name or "Sistema", Qt.TextElideMode.ElideRight, 340))
             self.m_source_lbl.setText(f"Fuente: {snap.app_name or snap.source}")
 
-        on_acc = accent_foreground_color(theme)
-        self.btn_m_play.setIcon(get_icon("pause" if snap.is_playing else "play", 15, on_acc))
+        self.btn_m_play.setIcon(get_icon("pause" if snap.is_playing else "play", 15, "#000000"))
         art_key = artwork.cacheKey() if (artwork is not None and not artwork.isNull()) else None
         if art_key != self._last_art_key or (art_key is None and self._current_art is not None):
             self._last_art_key = art_key
             self._current_art = artwork
             if artwork is not None and not artwork.isNull():
                 self.m_cover.setPixmap(_round_cover(artwork, 90, 10))
+                cols = _extract_dominant_rgb(artwork)
+                self._media_hero.set_glow_color(QColor(*cols[0]) if cols else QColor("#8E9AAF"))
             else:
-                self.m_cover.setPixmap(get_icon("music", 34, theme.accent).pixmap(34, 34))
+                self.m_cover.setPixmap(get_icon("music", 34, "#F5F5F7").pixmap(34, 34))
+                self._media_hero.set_glow_color(QColor("#8E9AAF"))
 
     def update_position(self, pos_ms: int, dur_ms: int) -> None:
         pos = max(0, int(pos_ms))
@@ -1182,17 +1275,21 @@ class GamerHubWidget(QWidget):
         title: str,
         subtitle: str,
         badge_text: str,
+        pct: Optional[int] = None,
     ) -> QFrame:
         row = QFrame(parent)
-        row.setObjectName("CardAlt")
-        rl = QHBoxLayout(row)
-        rl.setContentsMargins(10, 6, 10, 6)
-        rl.setSpacing(8)
+        row.setObjectName("FlatRow")
+        outer_v = QVBoxLayout(row)
+        outer_v.setContentsMargins(8, 6, 8, 6)
+        outer_v.setSpacing(4)
 
+        rl = QHBoxLayout()
+        rl.setSpacing(8)
         txt_col = QVBoxLayout()
         txt_col.setSpacing(1)
-        t_lbl = QLabel(title, row)
+        t_lbl = QLabel(row)
         t_lbl.setObjectName("TitleMd")
+        t_lbl.setText(t_lbl.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 190))
         s_lbl = QLabel(subtitle, row)
         s_lbl.setObjectName("Muted")
         txt_col.addWidget(t_lbl)
@@ -1203,6 +1300,20 @@ class GamerHubWidget(QWidget):
 
         rl.addLayout(txt_col, 1)
         rl.addWidget(b_lbl)
+        outer_v.addLayout(rl)
+
+        if pct is not None:
+            bat_bar = QProgressBar(row)
+            bat_bar.setRange(0, 100)
+            bat_bar.setValue(max(0, min(100, int(pct))))
+            bat_bar.setTextVisible(False)
+            bat_bar.setFixedHeight(3)
+            bar_col = "#E57373" if int(pct) <= 20 else "#F5F5F7"
+            bat_bar.setStyleSheet(
+                f"QProgressBar {{ background: rgba(255,255,255,22); border: none; border-radius: 1.5px; }}"
+                f"QProgressBar::chunk {{ background: {bar_col}; border-radius: 1.5px; }}"
+            )
+            outer_v.addWidget(bat_bar)
         return row
 
     def _render_devices_lists(self, payload: dict) -> None:
@@ -1236,7 +1347,13 @@ class GamerHubWidget(QWidget):
                 else:
                     badge = "Conectado"
                 sub = transport or "Activo"
-                row = self._make_device_row(self._ctrl_list_container, name[:28], sub, badge)
+                row = self._make_device_row(
+                    self._ctrl_list_container,
+                    name,
+                    sub,
+                    badge,
+                    pct=int(pct) if pct is not None else None,
+                )
                 self._ctrl_list_lay.insertWidget(max(0, self._ctrl_list_lay.count() - 1), row)
 
         bt_list = payload.get("bluetooth_devices") if isinstance(payload, dict) else None
@@ -1257,7 +1374,13 @@ class GamerHubWidget(QWidget):
                 kind = str(b.get("kind") or b.get("category") or "Bluetooth")
                 pct = b.get("percent")
                 badge = f"{int(pct)}%" if pct is not None else "BT"
-                row = self._make_device_row(self._bt_list_container, name[:26], kind, badge)
+                row = self._make_device_row(
+                    self._bt_list_container,
+                    name,
+                    kind,
+                    badge,
+                    pct=int(pct) if pct is not None else None,
+                )
                 self._bt_list_lay.insertWidget(max(0, self._bt_list_lay.count() - 1), row)
 
     def update_batteries(self, payload: dict) -> None:
@@ -1319,97 +1442,129 @@ class GamerHubWidget(QWidget):
         if act in ("up", "left"):
             self._focus_idx = (self._focus_idx - 1) % len(self._nav_entries)
             self._refresh_focus_styles()
+            if self._current_tab == "games":
+                btn, _ = self._nav_entries[self._focus_idx]
+                self.games_scroll.ensureWidgetVisible(btn, 24, 0)
         elif act in ("down", "right"):
             self._focus_idx = (self._focus_idx + 1) % len(self._nav_entries)
             self._refresh_focus_styles()
+            if self._current_tab == "games":
+                btn, _ = self._nav_entries[self._focus_idx]
+                self.games_scroll.ensureWidgetVisible(btn, 24, 0)
         elif act == "confirm":
             _btn, cb = self._nav_entries[self._focus_idx]
             cb()
         elif act == "back":
             self._on_close()
 
+    def scroll_by_right_stick(self, dx: float, dy: float) -> None:
+        """Desplaza elementos ocultos usando el stick derecho según la pestaña activa."""
+        if self._current_tab == "games":
+            axis = dx if abs(dx) >= 0.25 else dy
+            if abs(axis) >= 0.25:
+                bar = self.games_scroll.horizontalScrollBar()
+                bar.setValue(bar.value() + int(round(axis * 36)))
+        elif self._current_tab == "perf":
+            if abs(dy) >= 0.25:
+                bar = self.perf_scroll.verticalScrollBar()
+                bar.setValue(bar.value() + int(round(dy * 32)))
+        elif self._current_tab == "devices":
+            if abs(dy) >= 0.25:
+                step = int(round(dy * 28))
+                for sc in (self._ctrl_scroll, self._bt_scroll):
+                    if sc is not None:
+                        vbar = sc.verticalScrollBar()
+                        vbar.setValue(vbar.value() + step)
+
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        on_acc = accent_foreground_color(theme)
-        self.btn_m_play.setIcon(get_icon("play", 15, on_acc))
-        self.btn_m_play.setStyleSheet(
-            f"QPushButton {{ background-color: {theme.accent}; color: {on_acc}; "
-            f"border: none; border-radius: 10px; font-weight: 700; }}"
-            f"QPushButton:hover {{ background-color: {theme.accent_hover}; }}"
-        )
+        self.btn_close.setIcon(get_icon("close", 12, "#F5F5F7"))
+        self.btn_m_prev.setIcon(get_icon("prev", 14, "#F5F5F7"))
+        self.btn_m_next.setIcon(get_icon("next", 14, "#F5F5F7"))
+        self.btn_m_play.setIcon(get_icon("play", 15, "#000000"))
         self.m_cover.setStyleSheet(
-            f"background-color: {theme.surface_alt}; border-radius: 10px; border: 1px solid {theme.border_color};"
+            "background-color: #0A0A0D; border-radius: 10px; border: none;"
         )
         self.m_progress.setStyleSheet(
-            f"QProgressBar {{ background-color: {theme.surface_alt}; border: none; border-radius: 3px; }}"
-            f"QProgressBar::chunk {{ background-color: {theme.accent}; border-radius: 3px; }}"
+            "QProgressBar { background-color: rgba(255, 255, 255, 32); border: none; border-radius: 1.5px; }"
+            "QProgressBar::chunk { background-color: #FFFFFF; border-radius: 1.5px; }"
         )
-        self.tab_capsule.setStyleSheet(
-            f"QFrame#NavCapsule {{ background-color: {theme.surface_alt}; "
-            f"border: 1px solid {theme.border_color}; border-radius: 11px; }}"
-        )
+        self.tab_capsule.set_colors("#FFFFFF", True, indicator_mode="dot")
+        self.tab_capsule.set_active_button(self._tab_buttons.get(self._current_tab), animate=False)
         self._refresh_focus_styles()
 
     def _refresh_focus_styles(self) -> None:
-        t = self._theme
-        accent = t.accent if t else "#5AC8FA"
-        accent_soft = t.accent_soft if t else "rgba(90, 200, 250, 40)"
-        surf = t.surface_alt if t else "rgba(255, 255, 255, 16)"
-        surf_hover = t.surface_hover if t else "rgba(255, 255, 255, 28)"
-        border = t.border_color if t else "rgba(255, 255, 255, 28)"
-        text_p = t.text_primary if t else "#F5F7FB"
-        text_s = t.text_secondary if t else "#C2C7D6"
-        on_acc = accent_foreground_color(t) if t else "#06101B"
+        surf_ctrl = "rgba(255, 255, 255, 16)"
+        surf_hover = "rgba(255, 255, 255, 28)"
+        text_p = "#F5F5F7"
+        text_s = "rgba(255, 255, 255, 156)"
 
         for tid, tbtn in self._tab_buttons.items():
             is_act = tid == self._current_tab
-            if is_act:
-                tbtn.setStyleSheet(
-                    f"QPushButton {{ background-color: {accent}; color: {on_acc}; "
-                    f"border: none; border-radius: 8px; padding: 3px 9px; font-weight: 700; font-size: 11px; }}"
-                )
-            else:
-                tbtn.setStyleSheet(
-                    f"QPushButton {{ background-color: transparent; color: {text_s}; "
-                    f"border: none; border-radius: 8px; padding: 3px 9px; font-weight: 600; font-size: 11px; }}"
-                    f"QPushButton:hover {{ background-color: {surf_hover}; color: {text_p}; }}"
-                )
+            tbtn.setProperty("active", is_act)
+            tbtn.setStyleSheet(
+                "QPushButton { background: transparent; border: none; padding: 3px 8px; font-size: 12px; "
+                f"font-weight: {'700' if is_act else '500'}; "
+                f"color: {text_p if is_act else text_s}; }}"
+                "QPushButton:hover { color: #FFFFFF; }"
+            )
 
         prof_map = {btn: pid for pid, btn in self._profile_buttons}
+        game_btns = {b for b, _ in self._tab_nav_entries.get("games", [])}
 
         for idx, (btn, _) in enumerate(self._nav_entries):
             focused = idx == self._focus_idx
             is_active_prof = bool(self._active_profile and prof_map.get(btn) == self._active_profile)
             is_hdr_on = bool(btn.property("hdr_on"))
-            if btn is self.btn_m_play:
-                bdr = "2px solid #FFFFFF" if focused else "none"
+
+            if btn in game_btns:
+                ring = "1.5px solid #FFFFFF" if focused else "none"
+                bg = "#141418" if focused else "#0A0A0D"
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {accent}; color: {on_acc}; "
-                    f"border: {bdr}; border-radius: 10px; font-weight: 700; }}"
-                    f"QPushButton:hover {{ background-color: {t.accent_hover if t else accent}; }}"
+                    f"QPushButton {{ background-color: {bg}; border: {ring}; border-radius: 12px; padding: 0px; }}"
+                    f"QPushButton:hover {{ background-color: #16161B; }}"
                 )
                 continue
-            pad = "6px 12px" if btn is self.btn_playnite else "4px 8px"
-            if focused:
+
+            if btn is self.btn_m_play:
+                ring = "2px solid #FFFFFF" if focused else "none"
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {accent_soft}; color: {text_p}; "
-                    f"border: 1.5px solid {accent}; border-radius: 9px; "
-                    f"font-weight: 700; padding: {pad}; }}"
-                    f"QPushButton:hover {{ background-color: {surf_hover}; }}"
+                    f"QPushButton {{ background-color: #FFFFFF; color: #000000; "
+                    f"border: {ring}; border-radius: 17px; font-weight: 700; }}"
+                    f"QPushButton:hover {{ background-color: #E8E8ED; }}"
                 )
-            elif is_active_prof or is_hdr_on:
+                continue
+
+            if btn is self.btn_perf_overlay:
+                ring = "2px solid rgba(255,255,255,140)" if focused else "none"
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {accent_soft if is_hdr_on else surf}; color: {text_p}; "
-                    f"border: 1px solid {accent}; border-radius: 9px; "
-                    f"font-weight: 700; padding: {pad}; }}"
-                    f"QPushButton:hover {{ background-color: {surf_hover}; }}"
+                    f"QPushButton {{ background-color: #FFFFFF; color: #000000; border: {ring}; "
+                    f"border-radius: 999px; font-weight: 700; padding: 4px 12px; font-size: 11px; }}"
+                    f"QPushButton:hover {{ background-color: #E8E8ED; }}"
+                )
+                continue
+
+            if btn is self.btn_dev_desktop:
+                ring = "2px solid rgba(255,255,255,140)" if focused else "none"
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: #FFFFFF; color: #000000; border: {ring}; "
+                    f"border-radius: 999px; font-weight: 700; padding: 4px 12px; font-size: 12px; }}"
+                    f"QPushButton:hover {{ background-color: #E8E8ED; }}"
+                )
+                continue
+
+            pad = "5px 12px" if btn is self.btn_playnite else "4px 10px"
+            if focused or is_active_prof or is_hdr_on:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: #FFFFFF; color: #000000; "
+                    f"border: none; border-radius: 999px; font-weight: 700; padding: {pad}; font-size: 11px; }}"
+                    f"QPushButton:hover {{ background-color: #E8E8ED; }}"
                 )
             else:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background-color: {surf}; color: {text_s}; "
-                    f"border: 1px solid {border}; border-radius: 9px; "
-                    f"font-weight: 600; padding: {pad}; }}"
-                    f"QPushButton:hover {{ background-color: {surf_hover}; }}"
+                    f"QPushButton {{ background-color: {surf_ctrl}; color: {text_s}; "
+                    f"border: none; border-radius: 999px; font-weight: 600; padding: {pad}; font-size: 11px; }}"
+                    f"QPushButton:hover {{ background-color: {surf_hover}; color: {text_p}; }}"
                 )
 
 
@@ -1491,8 +1646,7 @@ class ResourceAlertWidget(QWidget):
             atype = str(payload.get("type") or "thermal")
             if atype == "thermal":
                 g_t = payload.get("gpu_temp_c")
-                c_t = payload.get("cpu_temp_c")
-                badge_txt = f"Temp GPU {_fmt_opt(g_t, '°C')} · CPU {_fmt_opt(c_t, '°C')}"
+                badge_txt = f"Temp GPU {_fmt_opt(g_t, '°C')}"
             else:
                 v_pct = float(payload.get("vram_percent") or 0.0)
                 r_pct = float(payload.get("ram_percent") or 0.0)
@@ -1500,7 +1654,6 @@ class ResourceAlertWidget(QWidget):
         self.metric_badge.setText(badge_txt)
 
         cpu_p = payload.get("cpu_usage_percent")
-        cpu_t = payload.get("cpu_temp_c")
         gpu_p = payload.get("gpu_usage_percent")
         gpu_t = payload.get("gpu_temp_c")
         vram_p = float(payload.get("vram_percent") or 0.0)
@@ -1508,7 +1661,7 @@ class ResourceAlertWidget(QWidget):
         fps = payload.get("fps")
         hz = payload.get("refresh_rate_hz")
 
-        self.chip_cpu.setText(f"CPU {_fmt_opt(cpu_p, '%')} · {_fmt_opt(cpu_t, '°')}")
+        self.chip_cpu.setText(f"CPU {_fmt_opt(cpu_p, '%')}")
         self.chip_gpu.setText(f"GPU {_fmt_opt(gpu_p, '%')} · {_fmt_opt(gpu_t, '°')}")
         self.chip_vram.setText(f"VRAM {vram_p:.0f}%")
         self.chip_ram.setText(f"RAM {ram_p:.0f}%")
@@ -1536,21 +1689,18 @@ class ResourceAlertWidget(QWidget):
 
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        danger = theme.danger
-        warn = theme.warning
-        text_p = theme.text_primary
         self.metric_badge.setStyleSheet(
-            f"background-color: rgba(185, 28, 28, 70); color: {text_p}; "
-            f"border: 1px solid {danger}; border-radius: 8px; padding: 3px 8px; font-weight: 700;"
+            "background-color: rgba(229, 115, 115, 36); color: #E57373; "
+            "border: none; border-radius: 999px; padding: 3px 9px; font-weight: 700; font-size: 11px;"
         )
         self.btn_close_proc.setStyleSheet(
-            f"QPushButton {{ background-color: rgba(185, 28, 28, 85); color: {text_p}; "
-            f"border: 1px solid {warn}; border-radius: 8px; padding: 3px 10px; font-weight: 700; }}"
-            f"QPushButton:hover {{ background-color: rgba(185, 28, 28, 130); }}"
+            "QPushButton { background-color: #FFFFFF; color: #000000; "
+            "border: none; border-radius: 999px; padding: 3px 11px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #E8E8ED; }"
         )
         chip_css = (
-            f"background-color: {theme.surface_alt}; color: {theme.text_secondary}; "
-            f"border: 1px solid {theme.border_color}; border-radius: 7px; padding: 3px 4px; font-size: 11px; font-weight: 600;"
+            "background-color: #0A0A0D; color: rgba(255, 255, 255, 173); "
+            "border: none; border-radius: 8px; padding: 3px 4px; font-size: 11px; font-weight: 600;"
         )
         for ch in (self.chip_cpu, self.chip_gpu, self.chip_vram, self.chip_ram, self.chip_fps):
             ch.setStyleSheet(chip_css)

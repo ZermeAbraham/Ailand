@@ -1,8 +1,14 @@
-"""Definición de los 5 temas visuales (Aura del Álbum, Liquid Glass Real, Obsidian, Grafito y Claro) y QSS."""
+"""Definición de los temas oficiales (OLED Obsidian Minimal y Glass Adaptado) y puente a theme_tokens."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+
+from app.theme_tokens import (
+    DYNAMIC_OLED_TOKENS,
+    GLASS_ADAPTED_TOKENS,
+    build_qss,
+)
 
 
 @dataclass(frozen=True)
@@ -34,168 +40,223 @@ class ThemeSpec:
 
 
 THEMES: dict[str, ThemeSpec] = {
-    "album_aura": ThemeSpec(
-        id="album_aura",
-        name="Aura del Álbum",
-        subtitle="El color del álbum tiñe la píldora, Inicio y Música; el resto usa cristal sobrio",
+    "dynamic_oled": ThemeSpec(
+        id="dynamic_oled",
+        name=DYNAMIC_OLED_TOKENS["name"],
+        subtitle=DYNAMIC_OLED_TOKENS["subtitle"],
+        is_dark=True,
+        is_translucent=False,
+        is_album_aura=True,
+        window_bg=DYNAMIC_OLED_TOKENS["bg_root_expanded"],
+        surface_bg=DYNAMIC_OLED_TOKENS["surface_inner"],
+        surface_hover=DYNAMIC_OLED_TOKENS["surface_control_hover"],
+        surface_alt=DYNAMIC_OLED_TOKENS["surface_control"],
+        border_color=DYNAMIC_OLED_TOKENS["border_root"],
+        text_primary=DYNAMIC_OLED_TOKENS["text_primary"],
+        text_secondary=DYNAMIC_OLED_TOKENS["text_secondary"],
+        text_muted=DYNAMIC_OLED_TOKENS["text_tertiary"],
+        accent="#FFFFFF",
+        accent_hover="#E8E8ED",
+        accent_soft=DYNAMIC_OLED_TOKENS["surface_control"],
+        success=DYNAMIC_OLED_TOKENS["prio_low"],
+        warning=DYNAMIC_OLED_TOKENS["prio_med"],
+        danger=DYNAMIC_OLED_TOKENS["prio_high"],
+        pill_bg=DYNAMIC_OLED_TOKENS["bg_root_compact"],
+        pill_border=DYNAMIC_OLED_TOKENS["border_root"],
+        corner_radius=22,
+        card_radius=12,
+    ),
+    "glass_adapted": ThemeSpec(
+        id="glass_adapted",
+        name=GLASS_ADAPTED_TOKENS["name"],
+        subtitle=GLASS_ADAPTED_TOKENS["subtitle"],
         is_dark=True,
         is_translucent=True,
         is_album_aura=True,
-        window_bg="rgba(14, 16, 26, 178)",
-        surface_bg="rgba(10, 13, 22, 108)",
-        surface_hover="rgba(255, 255, 255, 28)",
-        surface_alt="rgba(8, 10, 18, 128)",
-        border_color="rgba(255, 255, 255, 34)",
-        text_primary="#F8FAFC",
-        text_secondary="#DCE4F2",
-        text_muted="#A5B3C9",
-        accent="#C084FC",
-        accent_hover="#D8B4FE",
-        accent_soft="rgba(192, 132, 252, 54)",
-        success="#34D399",
-        warning="#FBBF24",
-        danger="#FB7185",
-        pill_bg="rgba(12, 15, 24, 198)",
-        pill_border="rgba(255, 255, 255, 62)",
-        corner_radius=26,
-        card_radius=15,
+        window_bg=GLASS_ADAPTED_TOKENS["bg_root_expanded"],
+        surface_bg=GLASS_ADAPTED_TOKENS["surface_inner"],
+        surface_hover=GLASS_ADAPTED_TOKENS["surface_control_hover"],
+        surface_alt=GLASS_ADAPTED_TOKENS["surface_control"],
+        border_color=GLASS_ADAPTED_TOKENS["border_root"],
+        text_primary=GLASS_ADAPTED_TOKENS["text_primary"],
+        text_secondary=GLASS_ADAPTED_TOKENS["text_secondary"],
+        text_muted=GLASS_ADAPTED_TOKENS["text_tertiary"],
+        accent="#FFFFFF",
+        accent_hover="#ECECF0",
+        accent_soft=GLASS_ADAPTED_TOKENS["surface_control"],
+        success=GLASS_ADAPTED_TOKENS["prio_low"],
+        warning=GLASS_ADAPTED_TOKENS["prio_med"],
+        danger=GLASS_ADAPTED_TOKENS["prio_high"],
+        pill_bg=GLASS_ADAPTED_TOKENS["bg_root_compact"],
+        pill_border=GLASS_ADAPTED_TOKENS["border_root"],
+        corner_radius=22,
+        card_radius=12,
     ),
+    # Aliases de compatibilidad hacia los 2 temas aprobados
     "oled_dynamic": ThemeSpec(
         id="oled_dynamic",
-        name="OLED Dinámico",
-        subtitle="Negro puro absoluto (#000000) que apaga píxeles OLED con acentos y bordes del álbum",
+        name="OLED Obsidian Minimal",
+        subtitle="Negro puro (#000000) con cromo neutro y resplandor sutil del álbum",
         is_dark=True,
         is_translucent=False,
         is_album_aura=True,
         window_bg="#000000",
-        surface_bg="#070709",
-        surface_hover="#14141B",
-        surface_alt="#0C0C10",
-        border_color="rgba(255, 255, 255, 30)",
-        text_primary="#F8FAFC",
-        text_secondary="#CBD5E1",
-        text_muted="#8A94A6",
-        accent="#C084FC",
-        accent_hover="#D8B4FE",
-        accent_soft="rgba(192, 132, 252, 48)",
-        success="#34D399",
-        warning="#FBBF24",
-        danger="#FB7185",
+        surface_bg="#0A0A0D",
+        surface_hover="rgba(255, 255, 255, 28)",
+        surface_alt="rgba(255, 255, 255, 15)",
+        border_color="rgba(255, 255, 255, 20)",
+        text_primary="#F5F5F7",
+        text_secondary="rgba(255, 255, 255, 148)",
+        text_muted="rgba(255, 255, 255, 102)",
+        accent="#FFFFFF",
+        accent_hover="#E8E8ED",
+        accent_soft="rgba(255, 255, 255, 15)",
+        success="#6FCF97",
+        warning="#EAB365",
+        danger="#E57373",
         pill_bg="#000000",
-        pill_border="rgba(192, 132, 252, 125)",
-        corner_radius=26,
-        card_radius=15,
+        pill_border="rgba(255, 255, 255, 20)",
+        corner_radius=22,
+        card_radius=12,
+    ),
+    "album_aura": ThemeSpec(
+        id="album_aura",
+        name="Glass Adaptado",
+        subtitle="Vidrio ahumado de alta opacidad con luz difusa del álbum",
+        is_dark=True,
+        is_translucent=True,
+        is_album_aura=True,
+        window_bg="rgba(18, 18, 22, 219)",
+        surface_bg="rgba(255, 255, 255, 15)",
+        surface_hover="rgba(255, 255, 255, 34)",
+        surface_alt="rgba(255, 255, 255, 20)",
+        border_color="rgba(255, 255, 255, 36)",
+        text_primary="#FFFFFF",
+        text_secondary="rgba(255, 255, 255, 173)",
+        text_muted="rgba(255, 255, 255, 122)",
+        accent="#FFFFFF",
+        accent_hover="#ECECF0",
+        accent_soft="rgba(255, 255, 255, 20)",
+        success="#6FCF97",
+        warning="#EAB365",
+        danger="#E57373",
+        pill_bg="rgba(18, 18, 22, 204)",
+        pill_border="rgba(255, 255, 255, 36)",
+        corner_radius=22,
+        card_radius=12,
     ),
     "liquid_glass": ThemeSpec(
         id="liquid_glass",
-        name="Cristal Translúcido",
-        subtitle="Vidrio ahumado en tiempo real sin fondo congelado, borde fino y contraste nítido",
+        name="Glass Adaptado",
+        subtitle="Vidrio ahumado de alta opacidad con DWM blur",
         is_dark=True,
         is_translucent=True,
-        is_album_aura=False,
-        window_bg="rgba(12, 16, 26, 182)",
-        surface_bg="rgba(8, 12, 22, 102)",
-        surface_hover="rgba(255, 255, 255, 26)",
-        surface_alt="rgba(6, 10, 18, 126)",
-        border_color="rgba(255, 255, 255, 30)",
-        text_primary="#F8FBFF",
-        text_secondary="#D5E3F5",
-        text_muted="#9DB3CC",
-        accent="#5AC8FA",
-        accent_hover="#7ED7FF",
-        accent_soft="rgba(90, 200, 250, 52)",
-        success="#34D399",
-        warning="#FBBF24",
-        danger="#FB7185",
-        pill_bg="rgba(12, 16, 26, 196)",
-        pill_border="rgba(255, 255, 255, 58)",
-        corner_radius=26,
-        card_radius=15,
+        is_album_aura=True,
+        window_bg="rgba(18, 18, 22, 219)",
+        surface_bg="rgba(255, 255, 255, 15)",
+        surface_hover="rgba(255, 255, 255, 34)",
+        surface_alt="rgba(255, 255, 255, 20)",
+        border_color="rgba(255, 255, 255, 36)",
+        text_primary="#FFFFFF",
+        text_secondary="rgba(255, 255, 255, 173)",
+        text_muted="rgba(255, 255, 255, 122)",
+        accent="#FFFFFF",
+        accent_hover="#ECECF0",
+        accent_soft="rgba(255, 255, 255, 20)",
+        success="#6FCF97",
+        warning="#EAB365",
+        danger="#E57373",
+        pill_bg="rgba(18, 18, 22, 204)",
+        pill_border="rgba(255, 255, 255, 36)",
+        corner_radius=22,
+        card_radius=12,
     ),
     "obsidian": ThemeSpec(
         id="obsidian",
-        name="Nusa Obsidian",
-        subtitle="Negro OLED profundo estilo Dynamic Island con acento violeta vibrante",
+        name="OLED Obsidian Minimal",
+        subtitle="Negro puro (#000000) con cromo neutro",
         is_dark=True,
         is_translucent=False,
         is_album_aura=False,
-        window_bg="#09090D",
-        surface_bg="#14151D",
-        surface_hover="#1D1F2B",
-        surface_alt="#0F1016",
-        border_color="#252838",
-        text_primary="#F5F6FA",
-        text_secondary="#C2C7D6",
-        text_muted="#7E8499",
-        accent="#7C5CFF",
-        accent_hover="#947AFF",
-        accent_soft="rgba(124, 92, 255, 45)",
-        success="#22C55E",
-        warning="#F59E0B",
-        danger="#EF4444",
-        pill_bg="#07070A",
-        pill_border="#282B3B",
-        corner_radius=26,
-        card_radius=14,
+        window_bg="#000000",
+        surface_bg="#0A0A0D",
+        surface_hover="rgba(255, 255, 255, 28)",
+        surface_alt="rgba(255, 255, 255, 15)",
+        border_color="rgba(255, 255, 255, 20)",
+        text_primary="#F5F5F7",
+        text_secondary="rgba(255, 255, 255, 148)",
+        text_muted="rgba(255, 255, 255, 102)",
+        accent="#FFFFFF",
+        accent_hover="#E8E8ED",
+        accent_soft="rgba(255, 255, 255, 15)",
+        success="#6FCF97",
+        warning="#EAB365",
+        danger="#E57373",
+        pill_bg="#000000",
+        pill_border="rgba(255, 255, 255, 20)",
+        corner_radius=22,
+        card_radius=12,
     ),
     "minimal_slate": ThemeSpec(
         id="minimal_slate",
-        name="Minimal Grafito",
-        subtitle="Diseño limpio y sereno en tonos grafito mate con contraste equilibrado",
+        name="OLED Obsidian Minimal",
+        subtitle="Negro puro (#000000) con cromo neutro",
         is_dark=True,
         is_translucent=False,
         is_album_aura=False,
-        window_bg="#181B22",
-        surface_bg="#21252F",
-        surface_hover="#2A303D",
-        surface_alt="#1C2029",
-        border_color="#303645",
-        text_primary="#EEF2F7",
-        text_secondary="#B8C0CF",
-        text_muted="#7D8698",
-        accent="#34D399",
-        accent_hover="#4ADE80",
-        accent_soft="rgba(52, 211, 153, 42)",
-        success="#34D399",
-        warning="#FBBF24",
-        danger="#F87171",
-        pill_bg="#181B22",
-        pill_border="#343B4C",
-        corner_radius=24,
+        window_bg="#000000",
+        surface_bg="#0A0A0D",
+        surface_hover="rgba(255, 255, 255, 28)",
+        surface_alt="rgba(255, 255, 255, 15)",
+        border_color="rgba(255, 255, 255, 20)",
+        text_primary="#F5F5F7",
+        text_secondary="rgba(255, 255, 255, 148)",
+        text_muted="rgba(255, 255, 255, 102)",
+        accent="#FFFFFF",
+        accent_hover="#E8E8ED",
+        accent_soft="rgba(255, 255, 255, 15)",
+        success="#6FCF97",
+        warning="#EAB365",
+        danger="#E57373",
+        pill_bg="#000000",
+        pill_border="rgba(255, 255, 255, 20)",
+        corner_radius=22,
         card_radius=12,
     ),
     "minimal_snow": ThemeSpec(
         id="minimal_snow",
-        name="Minimal Claro",
-        subtitle="Estética minimalista luminosa con tarjetas blancas y tipografía nítida",
-        is_dark=False,
-        is_translucent=False,
-        is_album_aura=False,
-        window_bg="#F3F5F9",
-        surface_bg="#FFFFFF",
-        surface_hover="#EBEEF5",
-        surface_alt="#E9EDF5",
-        border_color="#D7DCE8",
-        text_primary="#141821",
-        text_secondary="#3E4656",
-        text_muted="#6E778B",
-        accent="#2563EB",
-        accent_hover="#3B82F6",
-        accent_soft="rgba(37, 99, 235, 28)",
-        success="#16A34A",
-        warning="#D97706",
-        danger="#DC2626",
-        pill_bg="#F8FAFC",
-        pill_border="#CFD6E4",
-        corner_radius=24,
+        name="Glass Adaptado",
+        subtitle="Vidrio ahumado de alta opacidad",
+        is_dark=True,
+        is_translucent=True,
+        is_album_aura=True,
+        window_bg="rgba(18, 18, 22, 219)",
+        surface_bg="rgba(255, 255, 255, 15)",
+        surface_hover="rgba(255, 255, 255, 34)",
+        surface_alt="rgba(255, 255, 255, 20)",
+        border_color="rgba(255, 255, 255, 36)",
+        text_primary="#FFFFFF",
+        text_secondary="rgba(255, 255, 255, 173)",
+        text_muted="rgba(255, 255, 255, 122)",
+        accent="#FFFFFF",
+        accent_hover="#ECECF0",
+        accent_soft="rgba(255, 255, 255, 20)",
+        success="#6FCF97",
+        warning="#EAB365",
+        danger="#E57373",
+        pill_bg="rgba(18, 18, 22, 204)",
+        pill_border="rgba(255, 255, 255, 36)",
+        corner_radius=22,
         card_radius=12,
     ),
 }
 
 
 def get_theme(theme_id: str, dynamic_accent: str = "") -> ThemeSpec:
-    base = THEMES.get(theme_id, THEMES["album_aura"])
-    if base.is_album_aura and dynamic_accent:
+    base = THEMES.get(theme_id, THEMES["dynamic_oled"])
+    # En los temas unificados (dynamic_oled / glass_adapted), el cromo permanece neutro;
+    # solo se preserva el override directo cuando se invoca el legacy id "oled_dynamic" con dynamic_accent explícito.
+    if base.id == "oled_dynamic" and dynamic_accent:
         from PySide6.QtGui import QColor
 
         c = QColor(dynamic_accent)
@@ -207,29 +268,13 @@ def get_theme(theme_id: str, dynamic_accent: str = "") -> ThemeSpec:
 
 
 def make_oled_gaming_theme(base: ThemeSpec) -> ThemeSpec:
-    """Devuelve variante OLED ámbar/rojo tenue para jugar a oscuras sin quemar píxeles."""
+    """Devuelve variante estricta OLED Obsidian Minimal (#000000 opaco, sin blur ni glow) para Modo Gamer."""
     return replace(
-        base,
+        THEMES["dynamic_oled"],
         id=f"{base.id}_oled_gaming",
         is_dark=True,
         is_translucent=False,
         is_album_aura=False,
-        window_bg="#050404",
-        surface_bg="#0C0807",
-        surface_hover="#1A100C",
-        surface_alt="#080504",
-        border_color="rgba(194, 89, 26, 72)",
-        text_primary="#E6C9A8",
-        text_secondary="#B89472",
-        text_muted="#7D6249",
-        accent="#C2591A",
-        accent_hover="#D97706",
-        accent_soft="rgba(194, 89, 26, 48)",
-        success="#B45309",
-        warning="#D97706",
-        danger="#B91C1C",
-        pill_bg="#050404",
-        pill_border="rgba(194, 89, 26, 95)",
     )
 
 
@@ -270,322 +315,10 @@ def accent_foreground_color(theme: ThemeSpec) -> str:
     return "#0B0F19" if _relative_luminance(acc) > 0.36 else "#FFFFFF"
 
 
-def build_stylesheet(theme: ThemeSpec, font_scale: float = 1.0) -> str:
-    """Genera el QSS global del panel expandido con contraste garantizado y escala de fuente."""
-    scale = max(0.82, min(1.4, float(font_scale)))
-    scroll_handle = "rgba(255,255,255,68)" if theme.is_dark else "rgba(20,24,33,55)"
-    scroll_hover = "rgba(255,255,255,115)" if theme.is_dark else "rgba(20,24,33,95)"
-    btn_text_on_accent = accent_foreground_color(theme)
-    popup_bg = "#141926" if theme.is_dark else theme.window_bg
-    check_bg = theme.surface_alt
-    check_border = theme.border_color
-
-    return f"""
-    QWidget {{
-        font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
-        font-size: {_fs(13, scale)}px;
-        color: {theme.text_primary};
-        background: transparent;
-    }}
-
-    QFrame#Card {{
-        background-color: {theme.surface_bg};
-        border: 1px solid {theme.border_color};
-        border-radius: {theme.card_radius}px;
-    }}
-
-    QFrame#CardAlt {{
-        background-color: {theme.surface_alt};
-        border: 1px solid {theme.border_color};
-        border-radius: {theme.card_radius}px;
-    }}
-
-    QFrame#NavCapsule {{
-        background-color: {theme.surface_alt};
-        border: 1px solid {theme.border_color};
-        border-radius: 15px;
-    }}
-
-    QLabel#TitleLg {{
-        font-size: {_fs(16, scale)}px;
-        font-weight: 700;
-        color: {theme.text_primary};
-    }}
-
-    QLabel#TitleMd {{
-        font-size: {_fs(14, scale)}px;
-        font-weight: 600;
-        color: {theme.text_primary};
-    }}
-
-    QLabel#Subtitle {{
-        font-size: {_fs(12, scale)}px;
-        color: {theme.text_secondary};
-    }}
-
-    QLabel#Muted {{
-        font-size: {_fs(11, scale)}px;
-        color: {theme.text_muted};
-    }}
-
-    QLabel#Badge {{
-        font-size: {_fs(11, scale)}px;
-        font-weight: 600;
-        color: {theme.accent};
-        background-color: {theme.accent_soft};
-        border-radius: 8px;
-        padding: 2px 8px;
-    }}
-
-    QPushButton {{
-        background-color: {theme.surface_bg};
-        color: {theme.text_primary};
-        border: 1px solid {theme.border_color};
-        border-radius: 10px;
-        padding: 6px 12px;
-        font-size: {_fs(12, scale)}px;
-        font-weight: 600;
-    }}
-    QPushButton:hover {{
-        background-color: {theme.surface_hover};
-        border-color: {theme.accent};
-        color: {theme.text_primary};
-    }}
-    QPushButton:pressed {{
-        padding-top: 7px;
-        padding-bottom: 5px;
-    }}
-
-    QPushButton#AccentBtn {{
-        background-color: {theme.accent};
-        color: {btn_text_on_accent};
-        border: 1px solid {theme.accent};
-        font-weight: 700;
-    }}
-    QPushButton#AccentBtn:hover {{
-        background-color: {theme.accent_hover};
-        border-color: {theme.accent_hover};
-        color: {btn_text_on_accent};
-    }}
-
-    QPushButton#GhostBtn {{
-        background-color: transparent;
-        border: 1px solid transparent;
-        border-radius: 9px;
-        padding: 5px 8px;
-        color: {theme.text_primary};
-    }}
-    QPushButton#GhostBtn:hover {{
-        background-color: {theme.surface_hover};
-        border-color: {theme.border_color};
-        color: {theme.text_primary};
-    }}
-
-    QPushButton#NavBtn {{
-        background-color: transparent;
-        border: 1px solid transparent;
-        border-radius: 11px;
-        padding: 5px 4px;
-        font-size: {_fs(11, min(scale, 1.08))}px;
-        font-weight: 600;
-        color: {theme.text_secondary};
-    }}
-    QPushButton#NavBtn:hover {{
-        background-color: {theme.surface_hover};
-        color: {theme.text_primary};
-    }}
-    QPushButton#NavBtn[active="true"] {{
-        background-color: transparent;
-        border: 1px solid transparent;
-        color: {theme.text_primary};
-    }}
-    QPushButton#NavBtn[active="true"]:hover {{
-        background-color: transparent;
-        border: 1px solid transparent;
-        color: {theme.text_primary};
-    }}
-
-    QPushButton#ChipBtn {{
-        background-color: {theme.surface_alt};
-        border: 1px solid {theme.border_color};
-        border-radius: 11px;
-        padding: 4px 10px;
-        font-size: {_fs(11, scale)}px;
-        color: {theme.text_secondary};
-    }}
-    QPushButton#ChipBtn:hover {{
-        background-color: {theme.surface_hover};
-        border-color: {theme.accent};
-        color: {theme.text_primary};
-    }}
-    QPushButton#ChipBtn[active="true"] {{
-        background-color: {theme.accent};
-        border-color: {theme.accent};
-        color: {btn_text_on_accent};
-        font-weight: 700;
-    }}
-    QPushButton#ChipBtn[active="true"]:hover {{
-        background-color: {theme.accent_hover};
-        border-color: {theme.accent_hover};
-        color: {btn_text_on_accent};
-    }}
-
-    QCheckBox {{
-        spacing: 8px;
-        color: {theme.text_primary};
-        font-size: {_fs(12, scale)}px;
-        background: transparent;
-    }}
-    QCheckBox::indicator {{
-        width: 16px;
-        height: 16px;
-        border-radius: 5px;
-        border: 1.5px solid {check_border};
-        background-color: {check_bg};
-    }}
-    QCheckBox::indicator:hover {{
-        border-color: {theme.accent};
-    }}
-    QCheckBox::indicator:checked {{
-        background-color: {theme.accent};
-        border-color: {theme.accent};
-    }}
-
-    QMenu {{
-        background-color: {popup_bg};
-        color: {theme.text_primary};
-        border: 1px solid {theme.border_color};
-        border-radius: 12px;
-        padding: 6px;
-    }}
-    QMenu::item {{
-        padding: 7px 14px;
-        border-radius: 8px;
-        color: {theme.text_primary};
-        font-size: {_fs(12, scale)}px;
-    }}
-    QMenu::item:selected {{
-        background-color: {theme.accent};
-        color: {btn_text_on_accent};
-    }}
-
-    QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QTimeEdit, QDateEdit {{
-        background-color: {theme.surface_alt};
-        color: {theme.text_primary};
-        border: 1px solid {theme.border_color};
-        border-radius: 10px;
-        padding: 6px 10px;
-        font-size: {_fs(12, scale)}px;
-        selection-background-color: {theme.accent};
-        selection-color: {btn_text_on_accent};
-    }}
-    QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus,
-    QComboBox:focus, QSpinBox:focus, QTimeEdit:focus, QDateEdit:focus {{
-        border: 1px solid {theme.accent};
-    }}
-    QSpinBox::up-button, QSpinBox::down-button,
-    QTimeEdit::up-button, QTimeEdit::down-button {{
-        subcontrol-origin: border;
-        width: 18px;
-        border-left: 1px solid {theme.border_color};
-        background-color: {theme.surface_bg};
-    }}
-    QSpinBox::up-button, QTimeEdit::up-button {{
-        subcontrol-position: top right;
-        border-top-right-radius: 9px;
-    }}
-    QSpinBox::down-button, QTimeEdit::down-button {{
-        subcontrol-position: bottom right;
-        border-bottom-right-radius: 9px;
-    }}
-    QSpinBox::up-arrow, QTimeEdit::up-arrow {{
-        width: 0px;
-        height: 0px;
-        border-left: 4px solid transparent;
-        border-right: 4px solid transparent;
-        border-bottom: 5px solid {theme.text_secondary};
-    }}
-    QSpinBox::down-arrow, QTimeEdit::down-arrow, QDateEdit::down-arrow {{
-        width: 0px;
-        height: 0px;
-        border-left: 4px solid transparent;
-        border-right: 4px solid transparent;
-        border-top: 5px solid {theme.text_secondary};
-    }}
-    QSpinBox::up-button:hover, QSpinBox::down-button:hover,
-    QTimeEdit::up-button:hover, QTimeEdit::down-button:hover,
-    QDateEdit::drop-down:hover {{
-        background-color: {theme.surface_hover};
-    }}
-    QDateEdit::drop-down {{
-        subcontrol-origin: padding;
-        subcontrol-position: top right;
-        width: 22px;
-        border-left: 1px solid {theme.border_color};
-        border-top-right-radius: 9px;
-        border-bottom-right-radius: 9px;
-        background-color: {theme.surface_bg};
-    }}
-    QComboBox QAbstractItemView {{
-        background-color: {popup_bg};
-        color: {theme.text_primary};
-        border: 1px solid {theme.border_color};
-        selection-background-color: {theme.accent};
-        selection-color: {btn_text_on_accent};
-        font-size: {_fs(12, scale)}px;
-    }}
-
-    QSlider::groove:horizontal {{
-        height: 5px;
-        border-radius: 2px;
-        background: {theme.border_color};
-    }}
-    QSlider::sub-page:horizontal {{
-        height: 5px;
-        border-radius: 2px;
-        background: {theme.accent};
-    }}
-    QSlider::handle:horizontal {{
-        width: 13px;
-        height: 13px;
-        margin: -4px 0;
-        border-radius: 6px;
-        background: {theme.text_primary};
-        border: 2px solid {theme.accent};
-    }}
-
-    QProgressBar {{
-        background-color: {theme.surface_alt};
-        border: 1px solid {theme.border_color};
-        border-radius: 5px;
-        height: 8px;
-        text-align: center;
-    }}
-    QProgressBar::chunk {{
-        background-color: {theme.accent};
-        border-radius: 4px;
-    }}
-
-    QScrollArea {{
-        border: none;
-        background: transparent;
-    }}
-    QScrollBar:vertical {{
-        width: 6px;
-        background: transparent;
-        margin: 2px 0;
-    }}
-    QScrollBar::handle:vertical {{
-        background: {scroll_handle};
-        border-radius: 3px;
-        min-height: 24px;
-    }}
-    QScrollBar::handle:vertical:hover {{
-        background: {scroll_hover};
-    }}
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-        height: 0px;
-        background: transparent;
-    }}
-    """
+def build_stylesheet(
+    theme: ThemeSpec,
+    font_scale: float = 1.0,
+    surface_mode: str = "expanded",
+) -> str:
+    """Delega al generador QSS centralizado basado en theme_tokens."""
+    return build_qss(theme, surface_mode=surface_mode, font_scale=font_scale)

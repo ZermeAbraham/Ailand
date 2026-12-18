@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "Ailand"
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.3.0"
 GITHUB_REPO = "ZermeAbraham/Ailand"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 USER_AGENT = f"Ailand-DynamicIsland/{APP_VERSION} (https://github.com/{GITHUB_REPO})"
@@ -69,8 +69,8 @@ MINIMAL_HWND_H = 186
 MINIMAL_HUB_W = 428
 MINIMAL_HUB_H = 162
 
-GAME_BAR_W = 640
-GAME_BAR_H = 320
+GAME_BAR_W = 700
+GAME_BAR_H = 330
 VRAM_ALERT_W = 504
 VRAM_ALERT_H = 110
 VRAM_ALERT_DURATION_MS = 6000
@@ -120,6 +120,15 @@ HOTKEY_ID_PERF_OVERLAY = 1016  # Ctrl + Alt + O (Overlay Rendimiento Adrenalin-l
 HOTKEY_ID_HDR_TOGGLE = 1017    # Ctrl + Alt + Shift + H (Alternar HDR Monitores)
 HOTKEY_ID_OTP_PASTE = 1018     # Configurable (por defecto Ctrl + Alt + Shift + V)
 DEFAULT_OTP_PASTE_HOTKEY = "Ctrl+Alt+Shift+V"
+# Combinaciones reservadas del navegador (Chrome marcadores/incógnito) y Windows HDR nativo (Win+Alt+B)
+RESERVED_EXTERNAL_HOTKEYS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (0x4006, 0x42),  # Ctrl+Shift+B (Chrome barra de marcadores)
+        (0x4006, 0x4E),  # Ctrl+Shift+N (Chrome ventana incógnito)
+        (0x4003, 0x42),  # Ctrl+Alt+B (histórico legado)
+        (0x4009, 0x42),  # Win+Alt+B (HDR nativo Windows 11)
+    }
+)
 OTP_PASTE_HOTKEY_PRESETS: tuple[str, ...] = (
     "Ctrl+Alt+Shift+V",
     "Ctrl+Alt+Shift+P",
@@ -190,6 +199,9 @@ def parse_hotkey_spec(spec: str) -> tuple[int, int, str] | None:
             vk = 0x70 + fn - 1
             key_disp = f"F{fn}"
     if not vk:
+        return None
+
+    if (mods, vk) in RESERVED_EXTERNAL_HOTKEYS:
         return None
 
     ordered = [m for m in ("Ctrl", "Alt", "Shift", "Win") if m in mod_names]

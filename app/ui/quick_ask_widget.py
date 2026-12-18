@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.gemini_service import GeminiService
-from app.themes import ThemeSpec, accent_foreground_color
+from app.theme_tokens import build_qss, resolve_tokens
+from app.themes import ThemeSpec
 
 
 def _simple_md_to_html(text: str) -> str:
@@ -205,12 +206,12 @@ class QuickAskWidget(QWidget):
     def apply_theme(self, theme: ThemeSpec, font_scale: float = 1.0) -> None:
         self._theme = theme
         self._font_scale = float(font_scale)
-        btn_on_accent = accent_foreground_color(theme)
-        self.spark_lbl.setPixmap(get_icon("gemini", 16, theme.accent).pixmap(16, 16))
-        self.btn_send.setIcon(get_icon("gemini", 14, btn_on_accent))
-        self.btn_full.setIcon(get_icon("expand_out", 14, theme.text_secondary))
-        self.btn_close.setIcon(get_icon("collapse", 14, theme.text_secondary))
-        self.btn_model.setIcon(get_icon("chevron_down", 12, theme.text_secondary))
+        tk = resolve_tokens(theme)
+        self.spark_lbl.setPixmap(get_icon("gemini", 16, tk["text_primary"]).pixmap(16, 16))
+        self.btn_send.setIcon(get_icon("gemini", 14, tk["btn_primary_fg"]))
+        self.btn_full.setIcon(get_icon("expand_out", 14, tk["text_secondary"]))
+        self.btn_close.setIcon(get_icon("collapse", 14, tk["text_secondary"]))
+        self.btn_model.setIcon(get_icon("chevron_down", 12, tk["text_secondary"]))
         self._on_model_synced(self.gemini.get_model())
 
     def has_expanded_content(self) -> bool:
@@ -245,6 +246,8 @@ class QuickAskWidget(QWidget):
     def _open_model_menu(self) -> None:
         self.gemini.refresh_available_models()
         menu = QMenu(self)
+        if self._theme is not None:
+            menu.setStyleSheet(build_qss(self._theme, "window", self._font_scale))
         current = self.gemini.get_model()
         for mid, short, desc in self.gemini.get_available_models():
             label = f"{short}  —  {desc}" if desc else short

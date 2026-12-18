@@ -942,7 +942,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         island.set_ui_mode("minimal")
         _wait_morph(island)
 
-        # Verificar que el cambio de canción en píldora compacta NO dispara toast ni pierde modo OLED
+        # Verificar que el cambio de canción en píldora compacta NO dispara toast ni cambia el tema automáticamente
         island.collapse()
         island.media.inject_preview(
             MediaSnapshot(
@@ -960,7 +960,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         for _ in range(18):
             QApplication.processEvents()
             time.sleep(0.02)
-        assert island._state == "compact" and island._oled_mix > 0.85
+        assert island._state == "compact" and island._oled_mix == 0.0
 
         # Quick Ask cambio de altura sin parpadeo
         island.open_gemini_quick()
@@ -1261,7 +1261,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
             }
         )
         assert "49°C" in island._game_bar_widget._temp_badges["gpu"].text()
-        assert "62°C" in island._game_bar_widget._temp_badges["cpu"].text()
+        assert "Carga 31%" in island._game_bar_widget._temp_badges["cpu"].text()
         island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "games"
         island.gamepad_monitor.dpad_action.emit("tab_next")
@@ -1962,12 +1962,12 @@ def test_fase0_music_pill_and_resize(tmp_dir: Path) -> None:
         audio_intensity=0.35,
     )
     p.end()
-    top_lum = img_def.pixelColor(260, 8)
-    bot_lum = img_def.pixelColor(260, 37)
-    assert (top_lum.red() + top_lum.green() + top_lum.blue()) < 75, f"Parte superior debe seguir oscura: {top_lum}"
+    top_lum = img_def.pixelColor(260, 12)
+    bot_lum = img_def.pixelColor(46, 23)
+    assert (top_lum.red() + top_lum.green() + top_lum.blue()) < 75, f"Parte derecha debe seguir oscura: {top_lum}"
     assert (bot_lum.red() + bot_lum.green() + bot_lum.blue()) >= (
         top_lum.red() + top_lum.green() + top_lum.blue()
-    ), "El resplandor debe concentrarse en la franja inferior"
+    ), "El resplandor difuso debe concentrarse detrás de la portada"
 
     img_zero = QImage(340, 46, QImage.Format.Format_ARGB32_Premultiplied)
     img_zero.fill(Qt.GlobalColor.transparent)
@@ -1987,10 +1987,10 @@ def test_fase0_music_pill_and_resize(tmp_dir: Path) -> None:
         audio_intensity=0.0,
     )
     pz.end()
-    zero_bot = img_zero.pixelColor(260, 37)
+    zero_bot = img_zero.pixelColor(46, 23)
     assert (bot_lum.red() + bot_lum.green() + bot_lum.blue()) > (
         zero_bot.red() + zero_bot.green() + zero_bot.blue()
-    ), "Con intensidad 35% debe ser más luminoso abajo que con intensidad 0%"
+    ), "Con intensidad 35% debe haber resplandor difuso frente a intensidad 0%"
 
     # 2) Slider en Settings + redimensionado por longitud de verso + aura continua durante compact_resize
     st = StorageManager(db_path=tmp_dir / "fase0.db")
@@ -2936,6 +2936,158 @@ def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
     print("[PASS] Fase 4 Pendientes: Mascota eficiente en reposo, interruptor en Ajustes y README")
 
 
+def test_v430_visual_system_and_hud(tmp_dir: Path) -> None:
+    from PySide6.QtWidgets import QApplication
+    from types import SimpleNamespace
+
+    from app.config import APP_VERSION, parse_hotkey_spec
+    from app.services.media_service import MediaSnapshot
+    from app.storage import StorageManager
+    from app.theme_tokens import (
+        DYNAMIC_OLED_TOKENS,
+        GLASS_ADAPTED_TOKENS,
+        build_qss,
+        canonical_theme_id,
+    )
+    from app.themes import get_theme
+    from app.ui.game_bar_widget import GamerHubWidget
+    from app.ui.island_window import IslandWindow
+    from modules.gamepad_monitor import _XINPUT_GAMEPAD, _parse_xinput_state, parse_dualsense_report
+
+    assert APP_VERSION == "4.3.0"
+    assert DYNAMIC_OLED_TOKENS["bg_root_expanded"] == "#000000"
+    assert DYNAMIC_OLED_TOKENS["backdrop_blur"] is False
+    assert GLASS_ADAPTED_TOKENS["backdrop_blur"] is True
+    assert canonical_theme_id("oled_dynamic") == "dynamic_oled"
+    assert canonical_theme_id("album_aura") == "glass_adapted"
+
+    qss_oled = build_qss("dynamic_oled", "expanded")
+    qss_glass = build_qss("glass_adapted", "window")
+    assert "border: none" in qss_oled
+    assert "#6BA4C8" in qss_oled
+    assert "MacSegBtn" in qss_glass
+
+    # Hotkeys reservados de Chrome y Windows HDR nunca deben capturarse
+    assert parse_hotkey_spec("Ctrl+Shift+B") is None
+    assert parse_hotkey_spec("Ctrl+Shift+N") is None
+    assert parse_hotkey_spec("Ctrl+Alt+B") is None
+    assert parse_hotkey_spec("Win+Alt+B") is None
+    assert parse_hotkey_spec("Ctrl+Alt+Shift+P") is not None
+
+    # Stick derecho en XInput y DualSense BT
+    gp = _XINPUT_GAMEPAD()
+    gp.sThumbRX = 24000
+    gp.sThumbRY = -22000
+    xi = _parse_xinput_state(gp, 80, False)
+    assert xi.rstick_x > 0.5 and xi.rstick_y > 0.5
+
+    ds_bt = bytearray(64)
+    ds_bt[0] = 0x31
+    ds_bt[2] = 128
+    ds_bt[3] = 128
+    ds_bt[4] = 245  # right stick +X
+    ds_bt[5] = 20   # right stick -Y (arriba)
+    ds_bt[54] = 0x2A
+    ds_in = parse_dualsense_report(bytes(ds_bt), is_bluetooth=True)
+    assert ds_in is not None and ds_in.rstick_x > 0.6 and ds_in.rstick_y < -0.6
+
+    # IslandWindow + SettingsWindow hot-swap sin auto-switch en Letras
+    db = tmp_dir / "v430_ui.db"
+    st = StorageManager(db)
+    island = IslandWindow(st)
+    try:
+        assert island._theme_id == "dynamic_oled"
+        assert island._effective_theme().id == "dynamic_oled"
+
+        # Abrir Letras NO cambia automáticamente a Glass/translúcido
+        island.expand("music")
+        island.set_show_lyrics(True)
+        QApplication.processEvents()
+        assert island._theme_id == "dynamic_oled"
+        assert not island._effective_theme().is_translucent
+
+        sw = island.open_settings_window(open_integrations=False)
+        QApplication.processEvents()
+        assert not hasattr(sw.settings_tab, "btn_mac_close")
+        assert hasattr(sw.settings_tab, "nav_capsule")
+        assert hasattr(sw.settings_tab, "_home_diag_sw")
+
+        sw.settings_tab._choose_theme("glass_adapted")
+        QApplication.processEvents()
+        assert island._theme_id == "glass_adapted"
+        assert island._effective_theme().is_translucent is True
+
+        sw.settings_tab._choose_theme("dynamic_oled")
+        QApplication.processEvents()
+        assert island._theme_id == "dynamic_oled"
+        assert island._effective_theme().is_translucent is False
+
+        sw.settings_tab._home_diag_sw.setChecked(False)
+        QApplication.processEvents()
+        assert st.get_setting("show_home_diagnostics", True) is False
+        sw.close()
+        QApplication.processEvents()
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+        st.close()
+
+    # GamerHubWidget: termómetro GPU, sin temperatura CPU N/D y scroll con stick derecho
+    gb = GamerHubWidget(
+        on_select_profile=lambda _k: None,
+        on_open_playnite=lambda: None,
+        on_close=lambda: None,
+    )
+    gb.resize(700, 330)
+    gb.apply_theme(get_theme("dynamic_oled"))
+    gb.update_metrics(
+        {
+            "cpu_usage_percent": 32.0,
+            "gpu_usage_percent": 45.0,
+            "gpu_temp_c": 42.0,
+            "gpu_hotspot_temp_c": 48.0,
+            "vram_percent": 40.0,
+            "ram_percent": 50.0,
+            "refresh_rate_hz": 200.0,
+            "gpu_power_w": 22.0,
+            "gpu_fan_rpm": 0,
+        }
+    )
+    assert hasattr(gb, "gpu_thermo_icon")
+    assert "N/D" not in gb._temp_badges["cpu"].text()
+    assert "Carga" in gb._temp_badges["cpu"].text()
+    assert "42°C" in gb._temp_badges["gpu"].text()
+
+    gb.show()
+    QApplication.processEvents()
+    gb.switch_tab("perf")
+    QApplication.processEvents()
+    perf_vbar = gb.perf_scroll.verticalScrollBar()
+    if perf_vbar.maximum() > 0:
+        before_y = perf_vbar.value()
+        gb.scroll_by_right_stick(0.0, 0.9)
+        assert perf_vbar.value() > before_y
+
+    games_dummy = [
+        SimpleNamespace(title=f"Juego Largo Título Número {i}", playtime_label=f"{i}h", cover_path="")
+        for i in range(10)
+    ]
+    gb.set_games(games_dummy)
+    gb.switch_tab("games")
+    QApplication.processEvents()
+    g_hbar = gb.games_scroll.horizontalScrollBar()
+    assert g_hbar.maximum() > 0
+    before_x = g_hbar.value()
+    gb.scroll_by_right_stick(0.9, 0.0)
+    assert g_hbar.value() > before_x
+
+    gb.update_media(MediaSnapshot(title="Track Test", artist="Artist", is_playing=True, source="ytm"), None, get_theme("dynamic_oled"))
+    gb.close()
+    QApplication.processEvents()
+    print("[PASS] v4.3.0 Visual System & HUD: OLED/Glass, Ajustes, HUD Gamer, RS scroll y hotkeys")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -2986,6 +3138,8 @@ def main() -> int:
         test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir)
         gc.collect()
         test_fase4_mascot_idle_and_readme(tmp_dir)
+        gc.collect()
+        test_v430_visual_system_and_hud(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

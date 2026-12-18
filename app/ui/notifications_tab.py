@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
 
 from app.icons import get_icon
 from app.services.notification_service import NotificationService
-from app.themes import ThemeSpec, accent_foreground_color
+from app.theme_tokens import resolve_tokens
+from app.themes import ThemeSpec
 
 
 class NotificationsTab(QWidget):
@@ -108,8 +109,8 @@ class NotificationsTab(QWidget):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_container = QWidget()
         self.list_layout = QVBoxLayout(self.list_container)
-        self.list_layout.setContentsMargins(0, 0, 4, 0)
-        self.list_layout.setSpacing(6)
+        self.list_layout.setContentsMargins(0, 0, 4, 8)
+        self.list_layout.setSpacing(2)
         self.list_layout.addStretch()
         scroll.setWidget(self.list_container)
         root.addWidget(scroll, 1)
@@ -118,8 +119,8 @@ class NotificationsTab(QWidget):
 
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        btn_col = accent_foreground_color(theme)
-        self.btn_test.setIcon(get_icon("bell", 14, btn_col))
+        tk = resolve_tokens(theme)
+        self.btn_test.setIcon(get_icon("bell", 14, tk["btn_primary_fg"]))
         self.refresh()
 
     def set_listener_status(self, text: str, connected: bool) -> None:
@@ -157,8 +158,13 @@ class NotificationsTab(QWidget):
             return
 
         for idx, item in enumerate(self.notifs.items):
+            if idx > 0:
+                sep = QFrame()
+                sep.setObjectName("Divider")
+                sep.setFixedHeight(1)
+                self.list_layout.insertWidget(self.list_layout.count() - 1, sep)
             card = QFrame()
-            card.setObjectName("CardAlt")
+            card.setObjectName("FlatRow")
             hl = QHBoxLayout(card)
             hl.setContentsMargins(10, 8, 10, 8)
             hl.setSpacing(10)
@@ -184,4 +190,4 @@ class NotificationsTab(QWidget):
             time_lbl.setObjectName("Muted")
             hl.addWidget(time_lbl)
 
-            self.list_layout.insertWidget(idx, card)
+            self.list_layout.insertWidget(self.list_layout.count() - 1, card)

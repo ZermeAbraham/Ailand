@@ -212,16 +212,16 @@ def paint_orb_content(
         painter.drawEllipse(p_rect)
 
     ring_grad = QLinearGradient(orb_rect.topLeft(), orb_rect.bottomRight())
-    ring_grad.setColorAt(0.0, c1 if (media.is_playing or glow > 0.2) else QColor(255, 255, 255, 110))
-    ring_grad.setColorAt(1.0, c2 if (media.is_playing or glow > 0.2) else QColor(255, 255, 255, 55))
-    painter.setPen(QPen(ring_grad, 1.8 if (media.is_playing or glow > 0.2) else 1.2))
+    ring_grad.setColorAt(0.0, QColor(255, 255, 255, 165 if (media.is_playing or glow > 0.2) else 95))
+    ring_grad.setColorAt(1.0, QColor(255, 255, 255, 65 if (media.is_playing or glow > 0.2) else 38))
+    painter.setPen(QPen(ring_grad, 1.5 if (media.is_playing or glow > 0.2) else 1.1))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawEllipse(orb_rect.adjusted(0.8, 0.8, -0.8, -0.8))
 
     if unread_notifs > 0:
         dot = QRectF(orb_rect.right() - 9.0, orb_rect.top() + 1.0, 8.0, 8.0)
-        painter.setPen(QPen(QColor("#090B10"), 1.4))
-        painter.setBrush(QColor(theme.warning))
+        painter.setPen(QPen(QColor("#000000"), 1.4))
+        painter.setBrush(QColor("#FFFFFF"))
         painter.drawEllipse(dot)
 
     painter.restore()
@@ -241,31 +241,29 @@ def paint_fullscreen_micro(
     painter.setOpacity(op)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     r = rect.height() / 2.0
-    painter.setPen(QPen(QColor(255, 255, 255, 65), 0.8))
-    painter.setBrush(QColor(18, 22, 32, 130))
+    painter.setPen(QPen(QColor(255, 255, 255, 34), 0.9))
+    painter.setBrush(QColor(0, 0, 0, 235) if not theme.is_translucent else QColor(18, 18, 22, 208))
     painter.drawRoundedRect(rect, r, r)
-    accent = QColor(theme.accent)
-    accent.setAlpha(155)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(accent)
+    painter.setBrush(QColor(255, 255, 255, 165))
     w = rect.width() * 0.36
     painter.drawRoundedRect(QRectF(rect.center().x() - w / 2.0, rect.top() + 1.5, w, rect.height() - 3.0), 1.5, 1.5)
     painter.restore()
 
 
 _TOAST_CATEGORY_STYLE: dict[str, tuple[str, str]] = {
-    "bluetooth": ("#38BDF8", "bluetooth"),
-    "gamepad": ("#22C55E", "gamepad"),
-    "gamer": ("#22C55E", "gamepad"),
-    "display": ("#A855F7", "monitor"),
-    "tv": ("#A855F7", "tv"),
-    "alert": ("#F59E0B", "alert"),
-    "warning": ("#EF4444", "alert"),
-    "music": ("#C084FC", "music"),
-    "clipboard": ("#5AC8FA", "clipboard"),
-    "otp": ("#F59E0B", "clipboard"),
-    "shelf": ("#34D399", "shelf"),
-    "info": ("#5AC8FA", "bell"),
+    "bluetooth": ("#F5F5F7", "bluetooth"),
+    "gamepad": ("#F5F5F7", "gamepad"),
+    "gamer": ("#F5F5F7", "gamepad"),
+    "display": ("#F5F5F7", "monitor"),
+    "tv": ("#F5F5F7", "tv"),
+    "alert": ("#EAB365", "alert"),
+    "warning": ("#E57373", "alert"),
+    "music": ("#F5F5F7", "music"),
+    "clipboard": ("#F5F5F7", "clipboard"),
+    "otp": ("#FFFFFF", "clipboard"),
+    "shelf": ("#F5F5F7", "shelf"),
+    "info": ("#F5F5F7", "bell"),
 }
 
 
@@ -349,79 +347,72 @@ def paint_compact_pill_content(
         painter.restore()
         return
 
-    # Modo Toast Peek estilizado (notificación por categoría con icono, glow y barra de tiempo)
+    # Modo Toast Peek estilizado (padding 12px 20px, cromo neutro monocromático y barra recortada al tramo recto)
     if toast_title:
+        inner_toast = pill_rect.adjusted(20.0, 8.0, -20.0, -8.0)
         cat_hex, icon_name = _TOAST_CATEGORY_STYLE.get(
             (toast_category or "info").lower(),
-            (theme.accent, "bell"),
+            ("#F5F5F7", "bell"),
         )
-        cat_col = QColor(cat_hex if toast_category != "info" else theme.accent)
+        cat_col = QColor(cat_hex)
 
         clip = QPainterPath()
         clip.addRoundedRect(pill_rect, radius, radius)
         painter.save()
         painter.setClipPath(clip)
 
-        # Halo radial suave a la izquierda con el color de la categoría
-        glow = QRadialGradient(QPointF(pill_rect.left() + 26.0, pill_rect.center().y()), pill_rect.width() * 0.42)
-        glow.setColorAt(0.0, QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 68))
-        glow.setColorAt(0.65, QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 16))
-        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.fillRect(pill_rect, glow)
-
-        # Barra fina inferior de progreso
+        # Barra fina inferior de progreso (2px) estrictamente dentro del tramo recto (width - 2 * radius)
         tp = max(0.0, min(1.0, float(toast_progress)))
         if tp > 0.01:
-            bar_h = 2.2
-            bar_w = max(0.0, (pill_rect.width() - 28.0) * tp)
+            inset = max(14.0, radius)
+            track_w = max(0.0, pill_rect.width() - 2.0 * inset)
+            bar_h = 2.0
+            bar_y = pill_rect.bottom() - bar_h - 1.5
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 175))
-            painter.drawRoundedRect(
-                QRectF(pill_rect.left() + 14.0, pill_rect.bottom() - bar_h - 1.5, bar_w, bar_h),
-                1.1,
-                1.1,
-            )
+            painter.setBrush(QColor(255, 255, 255, 24))
+            painter.drawRoundedRect(QRectF(pill_rect.left() + inset, bar_y, track_w, bar_h), 1.0, 1.0)
+            painter.setBrush(QColor(255, 255, 255, 195))
+            painter.drawRoundedRect(QRectF(pill_rect.left() + inset, bar_y, track_w * tp, bar_h), 1.0, 1.0)
         painter.restore()
 
         badge_size = 30.0
-        bx = inner.left()
-        by = inner.center().y() - badge_size / 2.0
-        painter.setPen(QPen(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 120), 1.0))
-        painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 44))
+        bx = inner_toast.left()
+        by = inner_toast.center().y() - badge_size / 2.0
+        painter.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
+        painter.setBrush(QColor(255, 255, 255, 18))
         painter.drawEllipse(QRectF(bx, by, badge_size, badge_size))
-        ico_px = draw_icon_pixmap(icon_name, size=16, color=cat_col.lighter(130).name())
-        painter.drawPixmap(int(bx + (badge_size - 16) / 2.0), int(by + (badge_size - 16) / 2.0), ico_px)
+        ico_px = draw_icon_pixmap(icon_name, size=15, color=cat_col.name())
+        painter.drawPixmap(int(bx + (badge_size - 15) / 2.0), int(by + (badge_size - 15) / 2.0), ico_px)
 
         right_badge_w = 0.0
         clean_badge = (toast_badge or "").strip()
         if clean_badge:
             is_otp_action = (toast_category or "").lower() == "otp"
-            f_b = QFont("Segoe UI", 11 if is_otp_action else 10)
+            f_b = QFont("Segoe UI Variable", 11 if is_otp_action else 10)
             f_b.setPixelSize(_fs(11 if is_otp_action else 10, font_scale))
             f_b.setBold(True)
             painter.setFont(f_b)
             bw = float(painter.fontMetrics().horizontalAdvance(clean_badge) + (22 if is_otp_action else 16))
             bh = 25.0 if is_otp_action else 22.0
-            b_rect = QRectF(inner.right() - bw, inner.center().y() - bh / 2.0, bw, bh)
+            b_rect = QRectF(inner_toast.right() - bw, inner_toast.center().y() - bh / 2.0, bw, bh)
+            painter.setPen(Qt.PenStyle.NoPen)
             if is_otp_action:
-                painter.setPen(QPen(cat_col.lighter(135), 1.1))
-                painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 195))
+                painter.setBrush(QColor("#FFFFFF"))
                 painter.drawRoundedRect(b_rect, bh / 2.0, bh / 2.0)
-                painter.setPen(QColor("#090B10"))
+                painter.setPen(QColor("#000000"))
             else:
-                painter.setPen(QPen(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 145), 1.0))
-                painter.setBrush(QColor(cat_col.red(), cat_col.green(), cat_col.blue(), 42))
+                painter.setBrush(QColor(255, 255, 255, 22))
                 painter.drawRoundedRect(b_rect, bh / 2.0, bh / 2.0)
-                painter.setPen(QColor("#F8FAFC"))
+                painter.setPen(QColor(theme.text_primary))
             painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, clean_badge)
-            right_badge_w = bw + 8.0
+            right_badge_w = bw + 10.0
 
-        txt_x = bx + badge_size + 10.0
-        txt_w = max(40.0, inner.right() - txt_x - right_badge_w)
-        t_rect = QRectF(txt_x, inner.top() + 2.0, txt_w, 19.0)
-        s_rect = QRectF(txt_x, inner.top() + 21.0, txt_w, 16.0)
+        txt_x = bx + badge_size + 12.0
+        txt_w = max(40.0, inner_toast.right() - txt_x - right_badge_w)
+        t_rect = QRectF(txt_x, inner_toast.top(), txt_w, 19.0)
+        s_rect = QRectF(txt_x, inner_toast.top() + 19.0, txt_w, 16.0)
 
-        f_title = QFont("Segoe UI", 12)
+        f_title = QFont("Segoe UI Variable", 12)
         f_title.setPixelSize(_fs(12, font_scale))
         f_title.setBold(True)
         painter.setFont(f_title)
@@ -430,7 +421,7 @@ def paint_compact_pill_content(
         painter.drawText(t_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_t)
 
         if toast_subtitle:
-            f_sub = QFont("Segoe UI", 11)
+            f_sub = QFont("Segoe UI Variable", 11)
             f_sub.setPixelSize(_fs(11, font_scale))
             painter.setFont(f_sub)
             painter.setPen(text_secondary)
@@ -443,25 +434,6 @@ def paint_compact_pill_content(
         return
 
     is_lyric_style = bool(show_lyrics and media.source != "none")
-
-    # Ondas inferiores ultra-discretas (el protagonismo rítmico vive en el difuminado inferior)
-    eff_int = max(0.0, min(1.0, float(audio_intensity)))
-    if media.source != "none" and wave_level > 0.01 and eff_int > 0.01:
-        c1, c2 = wave_colors if wave_colors is not None else (accent, accent.darker(135))
-        eff_level = wave_level * (0.18 + 0.38 * eff_int)
-        _paint_bottom_waves(
-            painter,
-            pill_rect,
-            radius,
-            c1,
-            c2,
-            anim_phase,
-            eff_level,
-            audio_peak=audio_peak,
-            audio_bands=audio_bands,
-            beat_energy=beat_energy,
-            intensity=eff_int,
-        )
 
     # ── Modo Letras estilo Nusa (siempre consistente al reproducir con letras activas) ──
     if is_lyric_style:
@@ -484,26 +456,10 @@ def paint_compact_pill_content(
 
         right_pad = 16.0
         if unread_notifs > 0:
-            bass_drv = float(audio_bands[0]) if (audio_bands and len(audio_bands) >= 1) else float(audio_peak)
-            dot_pulse = (
-                max(0.0, min(1.0, float(beat_energy) * 0.60 + bass_drv * 0.25 + float(audio_peak) * 0.15))
-                if media.is_playing
-                else 0.0
-            )
             dot_cx = pill_rect.right() - 11.0
-            warn_col = QColor(theme.warning)
-            if dot_pulse > 0.03:
-                halo_r = 6.5 + dot_pulse * 3.0
-                halo = QRadialGradient(QPointF(dot_cx, cy), halo_r)
-                halo.setColorAt(0.0, QColor(warn_col.red(), warn_col.green(), warn_col.blue(), int(58 * dot_pulse)))
-                halo.setColorAt(1.0, QColor(warn_col.red(), warn_col.green(), warn_col.blue(), 0))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(halo)
-                painter.drawEllipse(QPointF(dot_cx, cy), halo_r, halo_r)
-            dot_size = 6.0 + dot_pulse * 0.85
-            dot_r = QRectF(dot_cx - dot_size / 2.0, cy - dot_size / 2.0, dot_size, dot_size)
+            dot_r = QRectF(dot_cx - 3.0, cy - 3.0, 6.0, 6.0)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(warn_col.lighter(100 + int(18 * dot_pulse)))
+            painter.setBrush(QColor(255, 255, 255, 210))
             painter.drawEllipse(dot_r)
             right_pad = 24.0
 
@@ -603,17 +559,14 @@ def paint_compact_pill_content(
 
         painter.setPen(Qt.PenStyle.NoPen)
         if gaming_mode:
-            # Sin ojitos animados en juego: indicador OLED estático ultra-tenue en ámbar
-            painter.setBrush(QColor("#C2591A"))
+            painter.setBrush(QColor(255, 255, 255, 160))
             painter.drawEllipse(QRectF(inner.left() + 4.0, cy - 2.5, 5.0, 5.0))
         else:
             mood = (eye_mood or "normal").lower()
             if mood == "alert":
-                eye_col = QColor("#F59E0B")
-            elif unread_notifs > 0:
-                eye_col = QColor(theme.warning)
+                eye_col = QColor("#EAB365")
             else:
-                eye_col = QColor(theme.accent)
+                eye_col = QColor("#F5F5F7")
 
             paint_expressive_eyes(
                 painter,
@@ -643,7 +596,7 @@ def paint_compact_pill_content(
 
         right_edge = inner.right()
         if shelf_count > 0:
-            s_px = draw_icon_pixmap("shelf", size=12, color=theme.accent)
+            s_px = draw_icon_pixmap("shelf", size=12, color=theme.text_secondary)
             sx = right_edge - 12.0
             painter.drawPixmap(int(sx), int(cy - 6), s_px)
             right_edge = sx - 6.0
@@ -692,24 +645,24 @@ def paint_compact_pill_content(
     elif pomo_running:
         ring_size = 22.0
         ring_rect = QRectF(left_x, cy - ring_size / 2.0, ring_size, ring_size)
-        painter.setPen(QPen(QColor(theme.border_color), 2.5))
+        painter.setPen(QPen(QColor(255, 255, 255, 36), 2.5))
         painter.drawEllipse(ring_rect)
-        painter.setPen(QPen(accent, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.setPen(QPen(QColor("#6BA4C8"), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         span = int(-360 * 16 * max(0.0, min(1.0, pomo_progress)))
         painter.drawArc(ring_rect, 90 * 16, span)
         consumed_left = ring_size + 8.0
 
     else:
-        dot_rect = QRectF(left_x + 2, cy - 4, 8, 8)
+        dot_rect = QRectF(left_x + 2, cy - 3.5, 7, 7)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(theme.warning if unread_notifs > 0 else theme.accent))
+        painter.setBrush(QColor("#F5F5F7" if unread_notifs > 0 else "rgba(255,255,255,175)"))
         painter.drawEllipse(dot_rect)
-        consumed_left = 16.0
+        consumed_left = 15.0
 
     # ── Lado Derecho (Indicador de notificación + Clima) ──
     right_w = 0.0
     if unread_notifs > 0:
-        bell_px = draw_icon_pixmap("bell", size=14, color=theme.warning)
+        bell_px = draw_icon_pixmap("bell", size=14, color=theme.text_secondary)
         bell_x = inner.right() - 15.0
         painter.drawPixmap(int(bell_x), int(cy - 7), bell_px)
         right_w += 20.0

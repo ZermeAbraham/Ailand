@@ -5,13 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QEvent, QRectF, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -19,10 +20,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.glass import make_radial_glow_pixmap
 from app.icons import get_icon, wmo_to_icon_name
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.media_service import MediaSnapshot
-from app.themes import THEMES, ThemeSpec, accent_foreground_color
+from app.theme_tokens import resolve_tokens
+from app.themes import THEMES, ThemeSpec
 from app.ui.mascot import MascotWidget
 from app.ui.motion import fade_widget
 from app.ui.thumbs import load_thumb
@@ -64,10 +67,10 @@ def _round_pixmap(img: QImage, size: int, radius: int = 10) -> QPixmap:
 class _MiniPomoArc(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(46, 46)
+        self.setFixedSize(48, 48)
         self._prog = 1.0
-        self._accent = QColor("#5AC8FA")
-        self._track = QColor(255, 255, 255, 40)
+        self._accent = QColor("#6BA4C8")
+        self._track = QColor(255, 255, 255, 28)
 
     def set_data(self, progress: float, accent: str, track: str) -> None:
         self._prog = max(0.0, min(1.0, progress))
@@ -78,11 +81,47 @@ class _MiniPomoArc(QWidget):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        r = QRectF(5, 5, 36, 36)
-        p.setPen(QPen(self._track, 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        r = QRectF(5, 5, 38, 38)
+        p.setPen(QPen(self._track, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawEllipse(r)
-        p.setPen(QPen(self._accent, 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(self._accent, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawArc(r, 90 * 16, int(-360 * 16 * self._prog))
+        p.end()
+
+
+class _MusicHeroCard(QFrame):
+    """Tarjeta de música en Inicio con resplandor radial difuso ligero detrás de la portada."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("Card")
+        self._glow_px: Optional[QPixmap] = None
+        self._glow_alpha: float = 0.20
+        self.art_ref: Optional[QLabel] = None
+
+    def set_glow(self, color: Optional[QColor], alpha: float) -> None:
+        self._glow_alpha = max(0.0, min(0.45, float(alpha)))
+        if color is not None and color.isValid():
+            self._glow_px = make_radial_glow_pixmap(color, size=64, peak_alpha=0.92)
+        else:
+            self._glow_px = None
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._glow_px is None or self._glow_px.isNull() or self.art_ref is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(self.rect()), 12.0, 12.0)
+        p.setClipPath(clip)
+        p.setOpacity(self._glow_alpha)
+        ag = self.art_ref.geometry()
+        c = QPointF(ag.center())
+        r = max(56.0, ag.width() * 1.15)
+        p.drawPixmap(QRectF(c.x() - r, c.y() - r, r * 2.0, r * 2.0), self._glow_px, QRectF(self._glow_px.rect()))
         p.end()
 
 
@@ -144,70 +183,88 @@ class HomeTab(QWidget):
         self.hero_stack = QStackedWidget()
 
         # Index 0: Tarjeta Música + Letra en vivo
-        self.music_card = QFrame()
-        self.music_card.setObjectName("Card")
+        self.music_card = _MusicHeroCard()
         ml = QHBoxLayout(self.music_card)
         ml.setContentsMargins(14, 12, 14, 12)
         ml.setSpacing(12)
 
         self.art_label = QLabel()
-        self.art_label.setFixedSize(58, 58)
+        self.art_label.setFixedSize(64, 64)
         self.art_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.art_label.setStyleSheet("background: transparent; border: none; border-radius: 12px;")
         if self._on_focus_media_app is not None:
             self.art_label.setCursor(Qt.CursorShape.PointingHandCursor)
             self.art_label.setToolTip("Clic para enfocar app de música")
             self.art_label.installEventFilter(self)
-        ml.addWidget(self.art_label)
+        self.music_card.art_ref = self.art_label
+        ml.addWidget(self.art_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
         info_col = QVBoxLayout()
-        info_col.setSpacing(3)
+        info_col.setSpacing(4)
         self.song_title = QLabel("Sin reproducción")
         self.song_title.setObjectName("TitleMd")
+        self.song_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.song_title.setCursor(Qt.CursorShape.PointingHandCursor)
         self.song_title.setToolTip("Abrir reproductor completo")
         self.song_title.installEventFilter(self)
+
         self.song_artist = QLabel("Abre Spotify, YouTube o tu navegador")
         self.song_artist.setObjectName("Subtitle")
+        self.song_artist.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.song_artist.setCursor(Qt.CursorShape.PointingHandCursor)
         self.song_artist.installEventFilter(self)
+
         self.lyric_preview = QLabel("♪ Letras sincronizadas listas")
         self.lyric_preview.setObjectName("Badge")
+        self.lyric_preview.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.lyric_preview.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lyric_preview.installEventFilter(self)
-        info_col.addWidget(self.song_title)
-        info_col.addWidget(self.song_artist)
-        info_col.addWidget(self.lyric_preview)
-        ml.addLayout(info_col, 1)
 
-        ctrl_col = QVBoxLayout()
-        ctrl_col.setSpacing(6)
-        btns_row = QHBoxLayout()
-        btns_row.setSpacing(4)
+        self.media_progress = QProgressBar()
+        self.media_progress.setRange(0, 1000)
+        self.media_progress.setValue(0)
+        self.media_progress.setTextVisible(False)
+        self.media_progress.setFixedHeight(3)
+        self.media_progress.setStyleSheet(
+            "QProgressBar { background: rgba(255,255,255,34); border: none; border-radius: 1.5px; }"
+            "QProgressBar::chunk { background: #FFFFFF; border-radius: 1.5px; }"
+        )
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setContentsMargins(0, 2, 0, 0)
+        ctrl_row.setSpacing(6)
         self.btn_prev = QPushButton()
         self.btn_prev.setObjectName("GhostBtn")
-        self.btn_prev.setFixedSize(30, 30)
+        self.btn_prev.setFixedSize(28, 28)
         self.btn_prev.clicked.connect(on_prev)
 
         self.btn_play = QPushButton()
         self.btn_play.setObjectName("AccentBtn")
         self.btn_play.setFixedSize(34, 34)
+        self.btn_play.setStyleSheet("padding: 0px; border-radius: 17px;")
         self.btn_play.clicked.connect(on_play_pause)
 
         self.btn_next = QPushButton()
         self.btn_next.setObjectName("GhostBtn")
-        self.btn_next.setFixedSize(30, 30)
+        self.btn_next.setFixedSize(28, 28)
         self.btn_next.clicked.connect(on_next)
-
-        btns_row.addWidget(self.btn_prev)
-        btns_row.addWidget(self.btn_play)
-        btns_row.addWidget(self.btn_next)
-        ctrl_col.addLayout(btns_row)
 
         self.btn_player = QPushButton("Reproductor")
         self.btn_player.setObjectName("ChipBtn")
         self.btn_player.clicked.connect(lambda: on_switch_tab("music"))
-        ctrl_col.addWidget(self.btn_player)
-        ml.addLayout(ctrl_col)
+
+        ctrl_row.addWidget(self.btn_prev)
+        ctrl_row.addWidget(self.btn_play)
+        ctrl_row.addWidget(self.btn_next)
+        ctrl_row.addStretch()
+        ctrl_row.addWidget(self.btn_player)
+
+        info_col.addWidget(self.song_title)
+        info_col.addWidget(self.song_artist)
+        info_col.addWidget(self.lyric_preview)
+        info_col.addWidget(self.media_progress)
+        info_col.addLayout(ctrl_row)
+        ml.addLayout(info_col, 1)
         self.hero_stack.addWidget(self.music_card)
 
         # Index 1: Tarjeta útil en reposo (sin música): Reloj + Fecha + Reunión + Conversor/Gemini
@@ -294,9 +351,12 @@ class HomeTab(QWidget):
         self.weather_city_lbl.setObjectName("TitleMd")
         self.weather_desc_lbl = QLabel("Cargando clima local")
         self.weather_desc_lbl.setObjectName("Subtitle")
+        self.weather_meta_lbl = QLabel("Sensación --° • Humedad --%")
+        self.weather_meta_lbl.setObjectName("Muted")
         wl.addWidget(self.weather_city_lbl)
         wl.addWidget(self.weather_desc_lbl)
         wl.addStretch()
+        wl.addWidget(self.weather_meta_lbl)
         top_row.addWidget(self.weather_card, 1)
 
         # ── 3) Tarjeta Pomodoro Express (Row 1, Col 0) ───────────────────────
@@ -399,7 +459,7 @@ class HomeTab(QWidget):
         tl.addLayout(t_hdr)
 
         self.btn_gemini_quick = QPushButton("Preguntar a Gemini")
-        self.btn_gemini_quick.setObjectName("AccentBtn")
+        self.btn_gemini_quick.setObjectName("ChipBtn")
         self.btn_gemini_quick.clicked.connect(lambda: on_switch_tab("gemini"))
 
         cap_row = QHBoxLayout()
@@ -412,6 +472,10 @@ class HomeTab(QWidget):
         self.clip_count_lbl.setObjectName("Muted")
         self.proc_metrics_lbl = QLabel("Proceso: calculando...")
         self.proc_metrics_lbl.setObjectName("Muted")
+        self.proc_metrics_lbl.setStyleSheet("font-size: 10px; color: rgba(255, 255, 255, 92);")
+        self._raw_song_title = "Sin reproducción"
+        self._raw_song_artist = "Abre Spotify, YouTube o tu navegador"
+        self._raw_lyric_preview = "♪ Letras sincronizadas listas"
 
         # Tarjeta efímera de Portapapeles Reciente (visible 5 min tras copiar)
         self.recent_clip_card = QFrame()
@@ -557,19 +621,30 @@ class HomeTab(QWidget):
         self.idle_cmd_in.clear()
         self._on_quick_ask_submit(txt)
 
+    def set_diagnostics_visible(self, visible: bool) -> None:
+        self.proc_metrics_lbl.setVisible(bool(visible))
+
+    def set_album_glow(self, color: Optional[QColor]) -> None:
+        tk = resolve_tokens(self._theme) if self._theme is not None else resolve_tokens("dynamic_oled")
+        self.music_card.set_glow(color, float(tk.get("accent_glow_alpha", 0.20)))
+
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        btn_on_accent = accent_foreground_color(theme)
-        self.btn_prev.setIcon(get_icon("prev", 16, theme.text_primary))
-        self.btn_next.setIcon(get_icon("next", 16, theme.text_primary))
-        self.btn_play.setIcon(get_icon("play", 16, btn_on_accent))
-        self.btn_gemini_quick.setIcon(get_icon("gemini", 15, btn_on_accent))
-        self.btn_snip_region.setIcon(get_icon("screenshot", 14, theme.text_primary))
-        self.art_label.setStyleSheet(
-            f"background-color: {theme.surface_alt}; border-radius: 12px; border: 1px solid {theme.border_color};"
-        )
-        self.mini_arc.set_data(self.mini_arc._prog, theme.accent, theme.border_color)
+        tk = resolve_tokens(theme)
+        btn_fg = str(tk["btn_primary_fg"])
+        txt_p = str(tk["text_primary"])
+        self.btn_prev.setIcon(get_icon("prev", 15, txt_p))
+        self.btn_next.setIcon(get_icon("next", 15, txt_p))
+        self.btn_play.setIcon(get_icon("play", 15, btn_fg))
+        self.btn_gemini_quick.setIcon(get_icon("gemini", 14, txt_p))
+        self.btn_snip_region.setIcon(get_icon("screenshot", 14, txt_p))
+        self.art_label.setStyleSheet("background: transparent; border: none; border-radius: 12px;")
+        self.mini_arc.set_data(self.mini_arc._prog, str(tk["accent_semantic"]), str(tk["divider"]))
         self.mascot.set_theme(theme)
+        self.music_card.set_glow(
+            self.music_card._glow_px and QColor(theme.accent) if False else None,
+            float(tk.get("accent_glow_alpha", 0.20)),
+        ) if self.music_card._glow_px is None else self.music_card.update()
 
     def set_robot_name(self, name: str) -> None:
         clean = (name or "").strip()[:24] or "Ailo"
@@ -610,19 +685,44 @@ class HomeTab(QWidget):
             self.update_clock()
             return
 
-        self.song_title.setText(snap.title)
-        self.song_artist.setText(snap.artist or snap.app_name or "Reproductor")
+        self._raw_song_title = snap.title
+        self._raw_song_artist = snap.artist or snap.app_name or "Reproductor"
         if active_lyric:
-            self.lyric_preview.setText(f"♪ {active_lyric}")
+            self._raw_lyric_preview = f"♪ {active_lyric}"
         else:
-            self.lyric_preview.setText(f"Fuente: {snap.app_name or snap.source}")
+            self._raw_lyric_preview = f"Fuente: {snap.app_name or snap.source}"
+        self._refresh_elided_media_labels()
 
-        btn_on_accent = accent_foreground_color(theme)
-        self.btn_play.setIcon(get_icon("pause" if snap.is_playing else "play", 16, btn_on_accent))
+        tk = resolve_tokens(theme)
+        self.btn_play.setIcon(get_icon("pause" if snap.is_playing else "play", 15, str(tk["btn_primary_fg"])))
         if artwork is not None and not artwork.isNull():
-            self.art_label.setPixmap(_round_pixmap(artwork, 56, 10))
+            self.art_label.setPixmap(_round_pixmap(artwork, 64, 12))
         else:
-            self.art_label.setPixmap(get_icon("music", 26, theme.accent).pixmap(26, 26))
+            self.art_label.setPixmap(get_icon("music", 26, str(tk["text_secondary"])).pixmap(26, 26))
+
+    def _refresh_elided_media_labels(self) -> None:
+        avail_t = max(140, self.song_title.width() if self.song_title.width() > 40 else 280)
+        avail_l = max(140, avail_t - 16)
+        self.song_title.setText(
+            self.song_title.fontMetrics().elidedText(self._raw_song_title, Qt.TextElideMode.ElideRight, avail_t)
+        )
+        self.song_artist.setText(
+            self.song_artist.fontMetrics().elidedText(self._raw_song_artist, Qt.TextElideMode.ElideRight, avail_t)
+        )
+        self.lyric_preview.setText(
+            self.lyric_preview.fontMetrics().elidedText(self._raw_lyric_preview, Qt.TextElideMode.ElideRight, avail_l)
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._refresh_elided_media_labels()
+
+    def update_position(self, pos_ms: int, dur_ms: int) -> None:
+        if dur_ms > 0:
+            val = int(max(0, min(1000, round((max(0, pos_ms) / dur_ms) * 1000))))
+            self.media_progress.setValue(val)
+        else:
+            self.media_progress.setValue(0)
 
     def update_weather(self, weather: dict, theme: ThemeSpec) -> None:
         if not weather:
@@ -631,11 +731,15 @@ class HomeTab(QWidget):
             self.weather_temp_lbl.setText("--°C")
             self.weather_city_lbl.setText("Sin conexión")
             self.weather_desc_lbl.setText(str(weather["error"]))
+            self.weather_meta_lbl.setText("Verifica tu red")
             self.weather_icon_lbl.setPixmap(get_icon("weather_cloud", 26, theme.text_muted).pixmap(26, 26))
             return
         self.weather_temp_lbl.setText(f"{weather.get('temp', '--')}°C")
         self.weather_city_lbl.setText(str(weather.get("city", "Mi Ciudad")))
         self.weather_desc_lbl.setText(str(weather.get("condition", "")))
+        feels = weather.get("feels_like", "--")
+        hum = weather.get("humidity", "--")
+        self.weather_meta_lbl.setText(f"Sensación {feels}° • Humedad {hum}%")
         icon_name = wmo_to_icon_name(int(weather.get("code", 0)), bool(weather.get("is_day", True)))
         self.weather_icon_lbl.setPixmap(get_icon(icon_name, 26, theme.text_primary).pixmap(26, 26))
 
@@ -654,9 +758,8 @@ class HomeTab(QWidget):
         dots = " ".join("●" if i < min(4, sessions_today % 5) else "○" for i in range(4))
         self.pomo_streak_lbl.setText(f"Ciclos: {dots} ({sessions_today})")
         prog = (rem_sec / total_sec) if total_sec > 0 else 1.0
-        accent = self._theme.accent if self._theme else "#5AC8FA"
-        track = self._theme.border_color if self._theme else "#2A3040"
-        self.mini_arc.set_data(prog, accent, track)
+        tk = resolve_tokens(self._theme) if self._theme is not None else resolve_tokens("dynamic_oled")
+        self.mini_arc.set_data(prog, str(tk["accent_semantic"]), str(tk["divider"]))
 
     def update_todos_summary(
         self, pending_todos: int, done_todos: int, top_titles: list[str]
@@ -710,16 +813,16 @@ class HomeTab(QWidget):
             return
 
         kind = clip.get("item_type", "text")
-        col_acc = self._theme.accent if self._theme else "#5AC8FA"
+        col_ico = self._theme.text_secondary if self._theme else "#F5F5F7"
         if kind == "image" and clip.get("image_path"):
             px = load_thumb(str(clip["image_path"]), 26, 26, expand=True)
             if not px.isNull():
                 self.rc_thumb.setPixmap(px)
             else:
-                self.rc_thumb.setPixmap(get_icon("screenshot", 16, col_acc).pixmap(16, 16))
+                self.rc_thumb.setPixmap(get_icon("screenshot", 16, col_ico).pixmap(16, 16))
             self.rc_title.setText(str(clip.get("content_text") or "Imagen copiada"))
         else:
-            self.rc_thumb.setPixmap(get_icon("clipboard", 16, col_acc).pixmap(16, 16))
+            self.rc_thumb.setPixmap(get_icon("clipboard", 16, col_ico).pixmap(16, 16))
             one_line = " ".join(str(clip.get("content_text") or "").split())
             if len(one_line) > 34:
                 one_line = one_line[:31].rstrip() + "…"

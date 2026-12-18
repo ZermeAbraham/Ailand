@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from app.icons import get_icon, wmo_to_icon_name
 from app.services.weather_service import WeatherService
+from app.theme_tokens import resolve_tokens
 from app.themes import ThemeSpec
 
 
@@ -185,7 +186,7 @@ class WeatherTab(QWidget):
         self.humidity_lbl.setText(f"Humedad: {data.get('humidity', '--')}%")
         self.wind_lbl.setText(f"Viento: {data.get('wind_kmh', '--')} km/h")
 
-        icon_col = self._theme.text_primary if self._theme else "#FFFFFF"
+        icon_col = resolve_tokens(self._theme)["text_primary"] if self._theme else "#F5F5F7"
         icon_name = wmo_to_icon_name(int(data.get("code", 0)), bool(data.get("is_day", True)))
         self.icon_lbl.setPixmap(get_icon(icon_name, 52, icon_col).pixmap(52, 52))
 
@@ -225,10 +226,15 @@ class WeatherTab(QWidget):
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
-        for d in data.get("daily", [])[:5]:
+        for idx_d, d in enumerate(data.get("daily", [])[:5]):
+            if idx_d > 0:
+                sep = QFrame()
+                sep.setObjectName("Divider")
+                sep.setFixedHeight(1)
+                self.daily_layout.addWidget(sep)
             row = QWidget()
             rl = QHBoxLayout(row)
-            rl.setContentsMargins(2, 1, 2, 1)
+            rl.setContentsMargins(2, 2, 2, 2)
             rl.setSpacing(6)
             dl = QLabel(d["day"])
             dl.setFixedWidth(36)

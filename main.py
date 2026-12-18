@@ -36,6 +36,7 @@ from app.config import (
 )
 from app.icons import draw_icon_pixmap
 from app.storage import StorageManager
+from app.theme_tokens import build_qss
 from app.ui.island_window import GlobalHotkeyFilter, IslandWindow
 
 
@@ -359,6 +360,14 @@ def main() -> int:
     island.request_quit.connect(_quit_app)
     act_quit = menu.addAction("Salir de Ailand")
     act_quit.triggered.connect(_quit_app)
+
+    def _restyle_tray_menus(_theme=None) -> None:
+        qss = build_qss(island._effective_theme(), "window", island._font_scale)
+        menu.setStyleSheet(qss)
+        disp_menu.setStyleSheet(qss)
+
+    _restyle_tray_menus()
+    island.theme_changed.connect(_restyle_tray_menus)
     tray.setContextMenu(menu)
     tray.activated.connect(
         lambda reason: island.expand() if reason == QSystemTrayIcon.ActivationReason.Trigger else None

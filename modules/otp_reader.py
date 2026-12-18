@@ -427,10 +427,10 @@ def restore_clipboard_text_win32(prev_text: Optional[str]) -> bool:
 
 
 def send_ctrl_v_win32() -> bool:
-    """Inyecta Ctrl+V mediante SendInput nativo liberando antes modificadores residuales."""
+    """Inyecta Ctrl+V mediante SendInput nativo liberando antes modificadores L/R residuales."""
     events: list[tuple[int, int]] = []
-    # Si el usuario aún sostiene Alt/Shift/Win tras pulsar el atajo, soltarlos antes de Ctrl+V
-    for mod_vk in (0x10, 0x12, 0x5B, 0x5C):  # VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN
+    # Si el usuario aún sostiene Shift/Alt/Win (izq. o der.) tras pulsar el atajo, soltarlos antes de Ctrl+V
+    for mod_vk in (0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C, 0x10, 0x12):
         try:
             if int(_user32.GetAsyncKeyState(mod_vk)) & 0x8000:
                 events.append((mod_vk, _KEYEVENTF_KEYUP))

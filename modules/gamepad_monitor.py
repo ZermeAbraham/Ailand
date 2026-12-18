@@ -609,6 +609,8 @@ class _UnifiedInput:
     tab_prev: bool = False
     tab_next: bool = False
     guide_pressed: bool = False
+    rstick_x: float = 0.0
+    rstick_y: float = 0.0
 
 
 def _hat_to_direction(hat: int) -> Optional[str]:
@@ -623,6 +625,11 @@ def _hat_to_direction(hat: int) -> Optional[str]:
     return None
 
 
+def _normalize_byte_axis(raw_val: int, deadzone: float = 0.25) -> float:
+    norm = max(-1.0, min(1.0, (int(raw_val) - 128) / 127.0))
+    return 0.0 if abs(norm) < deadzone else norm
+
+
 def _decode_sony_stick_and_buttons(
     lx: int,
     ly: int,
@@ -631,6 +638,8 @@ def _decode_sony_stick_and_buttons(
     b2: int,
     bat_percent: Optional[int],
     bat_charging: Optional[bool],
+    rx: int = 128,
+    ry: int = 128,
 ) -> _UnifiedInput:
     direction = _hat_to_direction(b0 & 0x0F)
     if direction is None:
@@ -657,6 +666,8 @@ def _decode_sony_stick_and_buttons(
         battery_charging=bat_charging,
         tab_prev=tab_prev,
         tab_next=tab_next,
+        rstick_x=_normalize_byte_axis(rx),
+        rstick_y=_normalize_byte_axis(ry),
     )
 
 
@@ -686,21 +697,25 @@ def parse_dualsense_report(report: bytes, is_bluetooth: bool) -> Optional[_Unifi
     bat_percent: Optional[int] = None
     bat_charging: Optional[bool] = None
 
+    rx, ry = 128, 128
     if report_id == 0x31 and len(report) >= 55:
         lx, ly = report[2], report[3]
+        rx, ry = report[4], report[5]
         b0, b1, b2 = report[9], report[10], report[11]
         bat_percent, bat_charging = _decode_dualsense_battery(report[54])
     elif report_id == 0x01 and not is_bluetooth and len(report) >= 54:
         lx, ly = report[1], report[2]
+        rx, ry = report[3], report[4]
         b0, b1, b2 = report[8], report[9], report[10]
         bat_percent, bat_charging = _decode_dualsense_battery(report[53])
     elif report_id == 0x01 and is_bluetooth and len(report) >= 8:
         lx, ly = report[1], report[2]
+        rx, ry = report[3], report[4]
         b0, b1, b2 = report[5], report[6], report[7]
     else:
         return None
 
-    return _decode_sony_stick_and_buttons(lx, ly, b0, b1, b2, bat_percent, bat_charging)
+    return _decode_sony_stick_and_buttons(lx, ly, b0, b1, b2, bat_percent, bat_charging, rx=rx, ry=ry)
 
 
 def parse_dualshock4_report(report: bytes, is_bluetooth: bool) -> Optional[_UnifiedInput]:
@@ -711,21 +726,25 @@ def parse_dualshock4_report(report: bytes, is_bluetooth: bool) -> Optional[_Unif
     bat_percent: Optional[int] = None
     bat_charging: Optional[bool] = None
 
+    rx, ry = 128, 128
     if report_id == 0x11 and len(report) >= 33:
         lx, ly = report[3], report[4]
+        rx, ry = report[5], report[6]
         b0, b1, b2 = report[7], report[8], report[9]
         bat_percent, bat_charging = _decode_dualshock4_battery(report[32])
     elif report_id == 0x01 and not is_bluetooth and len(report) >= 31:
         lx, ly = report[1], report[2]
+        rx, ry = report[3], report[4]
         b0, b1, b2 = report[5], report[6], report[7]
         bat_percent, bat_charging = _decode_dualshock4_battery(report[30])
     elif report_id == 0x01 and is_bluetooth and len(report) >= 8:
         lx, ly = report[1], report[2]
+        rx, ry = report[3], report[4]
         b0, b1, b2 = report[5], report[6], report[7]
     else:
         return None
 
-    return _decode_sony_stick_and_buttons(lx, ly, b0, b1, b2, bat_percent, bat_charging)
+    return _decode_sony_stick_and_buttons(lx, ly, b0, b1, b2, bat_percent, bat_charging, rx=rx, ry=ry)
 
 
 # ---------------------------------------------------------------------------
@@ -2038,6 +2057,11 @@ def _parse_xinput_state(gp: _XINPUT_GAMEPAD, bat_pct: Optional[int], charging: b
         elif abs(lx) >= XINPUT_STICK_THRESHOLD:
             direction = "right" if lx > 0 else "left"
 
+    rx_raw = max(-1.0, min(1.0, float(gp.sThumbRX) / 32767.0))
+    ry_raw = max(-1.0, min(1.0, -float(gp.sThumbRY) / 32767.0))
+    rx_f = 0.0 if abs(rx_raw) < 0.25 else rx_raw
+    ry_f = 0.0 if abs(ry_raw) < 0.25 else ry_raw
+
     combo_held = (buttons & (_XINPUT_GAMEPAD_BACK | _XINPUT_GAMEPAD_START)) == (
         _XINPUT_GAMEPAD_BACK | _XINPUT_GAMEPAD_START
     )
@@ -2051,6 +2075,8 @@ def _parse_xinput_state(gp: _XINPUT_GAMEPAD, bat_pct: Optional[int], charging: b
         tab_prev=bool(buttons & _XINPUT_GAMEPAD_LEFT_SHOULDER),
         tab_next=bool(buttons & _XINPUT_GAMEPAD_RIGHT_SHOULDER),
         guide_pressed=bool(buttons & _XINPUT_GAMEPAD_GUIDE),
+        rstick_x=rx_f,
+        rstick_y=ry_f,
     )
 
 
@@ -2078,6 +2104,7 @@ class GamepadMonitor(QObject):
 
     combo_triggered = Signal()
     dpad_action = Signal(str)
+    right_stick_scroll = Signal(float, float)
     batteries_updated = Signal(dict)
     controller_changed = Signal(str)
     controller_event = Signal(str, str, int)  # ("connected"|"disconnected", display_name, total_count)
@@ -2731,6 +2758,9 @@ class GamepadMonitor(QObject):
         elif now >= st.dir_next_repeat:
             st.dir_next_repeat = now + self._nav_repeat_interval_sec
             self.dpad_action.emit(inp.direction)
+
+        if abs(inp.rstick_x) > 0.25 or abs(inp.rstick_y) > 0.25:
+            self.right_stick_scroll.emit(float(inp.rstick_x), float(inp.rstick_y))
 
         if inp.tab_prev and not st.prev_tab_prev:
             self.dpad_action.emit("tab_prev")

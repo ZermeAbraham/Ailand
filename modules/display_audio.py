@@ -120,6 +120,7 @@ _SDC_ALLOW_PATH_ORDER_CHANGES = 0x00002000
 _DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2
 _DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9
 _DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE = 10
+_DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15
 _DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE = 16
 _DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE = 1
 _DISPLAYCONFIG_PIXELFORMAT_32BPP = 4
@@ -212,6 +213,16 @@ class _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO(ctypes.Structure):
         ("value", wintypes.UINT),
         ("colorEncoding", wintypes.UINT),
         ("bitsPerColorChannel", wintypes.UINT),
+    ]
+
+
+class _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("value", wintypes.UINT),
+        ("colorEncoding", wintypes.UINT),
+        ("bitsPerColorChannel", wintypes.UINT),
+        ("activeColorMode", wintypes.UINT),
     ]
 
 
@@ -834,19 +845,32 @@ def _apply_display_topology(
 
 
 def _query_hdr_state(adapter_id: _LUID, target_id: int) -> tuple[bool, bool, int]:
-    """Consulta soporte y estado actual de HDR (Advanced Color) en DisplayConfig."""
+    """Consulta soporte y estado actual de HDR (Advanced Color + Win11 24H2 INFO_2) en DisplayConfig."""
     req = _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO()
     req.header.type = _DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
     req.header.size = ctypes.sizeof(_DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO)
     req.header.adapterId = adapter_id
     req.header.id = int(target_id)
-    if int(_user32.DisplayConfigGetDeviceInfo(ctypes.byref(req))) != 0:
-        return False, False, 8
-    val = int(req.value)
-    supported = bool(val & 0x1)
-    enabled = bool(val & 0x2)
-    bpc = int(req.bitsPerColorChannel or 8)
-    return supported, enabled, bpc
+    if int(_user32.DisplayConfigGetDeviceInfo(ctypes.byref(req))) == 0:
+        val = int(req.value)
+        supported = bool(val & 0x1)
+        enabled = bool(val & 0x2)
+        bpc = int(req.bitsPerColorChannel or 8)
+        return supported, enabled, bpc
+
+    req2 = _DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2()
+    req2.header.type = _DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2
+    req2.header.size = ctypes.sizeof(_DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2)
+    req2.header.adapterId = adapter_id
+    req2.header.id = int(target_id)
+    if int(_user32.DisplayConfigGetDeviceInfo(ctypes.byref(req2))) == 0:
+        val2 = int(req2.value)
+        supported = bool(val2 & 0x10) or bool(val2 & 0x1)
+        enabled = bool(val2 & 0x20) or int(req2.activeColorMode) == 2 or bool(val2 & 0x2)
+        bpc = int(req2.bitsPerColorChannel or 8)
+        return supported, enabled, bpc
+
+    return False, False, 8
 
 
 def list_monitors_hdr() -> list[dict[str, object]]:

@@ -24,7 +24,8 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.gemini_service import GeminiService
-from app.themes import ThemeSpec, accent_foreground_color
+from app.theme_tokens import build_qss, resolve_tokens
+from app.themes import ThemeSpec
 
 
 def _md_to_rich_html(text: str) -> str:
@@ -200,9 +201,9 @@ class GeminiTab(QWidget):
 
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        btn_on_accent = accent_foreground_color(theme)
-        self.btn_send.setIcon(get_icon("gemini", 14, btn_on_accent))
-        self.btn_model.setIcon(get_icon("chevron_down", 12, theme.text_secondary))
+        tk = resolve_tokens(theme)
+        self.btn_send.setIcon(get_icon("gemini", 14, tk["btn_primary_fg"]))
+        self.btn_model.setIcon(get_icon("chevron_down", 12, tk["text_secondary"]))
         missing = not bool(self.gemini.get_api_key())
         self.btn_key_warn.setVisible(missing)
         self.key_missing_banner.setVisible(missing)
@@ -239,6 +240,8 @@ class GeminiTab(QWidget):
     def _open_model_menu(self) -> None:
         self.gemini.refresh_available_models()
         menu = QMenu(self)
+        if self._theme is not None:
+            menu.setStyleSheet(build_qss(self._theme, "window"))
         current = self.gemini.get_model()
         for mid, short, desc in self.gemini.get_available_models():
             label = f"{short}  —  {desc}" if desc else short
@@ -400,8 +403,9 @@ class GeminiTab(QWidget):
         body.setWordWrap(True)
         body.setTextFormat(Qt.TextFormat.RichText)
         body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        if role == "error" and self._theme:
-            body.setStyleSheet(f"color: {self._theme.danger};")
+        if role == "error":
+            tk = resolve_tokens(self._theme) if self._theme else resolve_tokens("dynamic_oled")
+            body.setStyleSheet(f"color: {tk['prio_high']};")
         vl.addWidget(body)
         card._tag_lbl = tag  # type: ignore[attr-defined]
         card._body_lbl = body  # type: ignore[attr-defined]

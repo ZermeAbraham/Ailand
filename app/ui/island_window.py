@@ -159,6 +159,7 @@ from app.services.win32_windows import (
 )
 from app.crypto import dpapi_decrypt_b64, dpapi_encrypt_b64
 from app.storage import StorageManager
+from app.theme_tokens import apply_dwm_blur, resolve_tokens
 from app.themes import FONT_SCALES, ThemeSpec, build_stylesheet, get_theme, make_oled_gaming_theme
 from app.ui.compact_pill import (
     paint_compact_pill_content,
@@ -294,6 +295,7 @@ class IslandWindow(QWidget):
     """Dynamic Island flotante siempre visible arriba al centro con morph fluido 60fps."""
 
     request_quit = Signal()
+    theme_changed = Signal(object)
 
     def __init__(self, storage: StorageManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -309,10 +311,11 @@ class IslandWindow(QWidget):
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
 
-        # Preferencias persistidas
-        self._theme_id = str(storage.get_setting("theme_id", "album_aura"))
+        # Preferencias persistidas (dynamic_oled por defecto)
+        self._theme_id = str(storage.get_setting("theme_id", "dynamic_oled"))
         self._dynamic_accent = ""
         self._theme: ThemeSpec = self._window_theme_for(self._theme_id)
+        self._show_home_diagnostics = bool(storage.get_setting("show_home_diagnostics", True))
         self._ui_mode = str(storage.get_setting("ui_mode", "full"))
         if self._ui_mode not in ("full", "minimal"):
             self._ui_mode = "full"
@@ -668,11 +671,9 @@ class IslandWindow(QWidget):
         return make_oled_gaming_theme(self._theme) if self._gaming_mode_active else self._theme
 
     def _aura_enabled(self) -> bool:
-        return self._theme_id in ("album_aura", "oled_dynamic") and not self._gaming_mode_active
+        return self._theme_id in ("dynamic_oled", "glass_adapted", "album_aura", "oled_dynamic") and not self._gaming_mode_active
 
     def _window_theme_for(self, theme_id: str) -> ThemeSpec:
-        if theme_id == "album_aura":
-            return get_theme("liquid_glass")
         if theme_id == "oled_dynamic":
             return get_theme("oled_dynamic", dynamic_accent=self._dynamic_accent)
         return get_theme(theme_id)
@@ -680,9 +681,47 @@ class IslandWindow(QWidget):
     def _media_theme(self) -> ThemeSpec:
         if self._gaming_mode_active:
             return self._effective_theme()
-        if self._aura_enabled():
-            return get_theme(self._theme_id, dynamic_accent=self._dynamic_accent)
+        if self._theme_id == "oled_dynamic":
+            return get_theme("oled_dynamic", dynamic_accent=self._dynamic_accent)
         return self._theme
+
+    def _sync_dwm_backdrop(self) -> None:
+        """Aplica blur DWM recortado al área visible solo en Glass Adaptado y nunca en Modo Gamer."""
+        try:
+            hwnd = int(self.winId())
+        except Exception:
+            return
+        if not hwnd:
+            return
+        eff = self._effective_theme()
+        tk = resolve_tokens(eff)
+        animating = self._morph_anim.state() == QPropertyAnimation.State.Running
+        allow_blur = bool(
+            tk.get("backdrop_blur", False)
+            and not self._gaming_mode_active
+            and not animating
+            and self.isVisible()
+            and self._state in ("compact", "toast", "expanded", "quick_ask")
+            and self._current_rect.width() > 16
+            and self._current_rect.height() > 16
+        )
+        if not allow_blur:
+            apply_dwm_blur(hwnd, False, clip_rect=(0, 0, 0, 0, 0))
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        r = self._current_rect
+        rad = float(eff.corner_radius) if self._state == "expanded" else min(r.height() / 2.0, 22.0)
+        apply_dwm_blur(
+            hwnd,
+            True,
+            clip_rect=(
+                int(round(r.x() * dpr)),
+                int(round(r.y() * dpr)),
+                int(round(r.width() * dpr)),
+                int(round(r.height() * dpr)),
+                int(round(rad * dpr)),
+            ),
+        )
 
     def _target_aura_strength(self) -> float:
         if self._state in ("compact", "toast", "orb") or self._current_tab_id in ("home", "music"):
@@ -704,14 +743,7 @@ class IslandWindow(QWidget):
         self.update()
 
     def _is_oled_music_compact(self) -> bool:
-        if self._theme_id == "oled_dynamic":
-            return False
-        return bool(
-            self._state == "compact"
-            and self._show_lyrics
-            and self.media.snapshot.source != "none"
-            and not self._drag_hover_visual
-        )
+        return False
 
     def _animate_oled_mix(self) -> None:
         target = 1.0 if self._is_oled_music_compact() else 0.0
@@ -747,13 +779,15 @@ class IslandWindow(QWidget):
         nav_row.setSpacing(4)
 
         self.brand_dot = QFrame(self._hub_container)
-        self.brand_dot.setFixedSize(10, 10)
-        nav_row.addWidget(self.brand_dot)
+        self.brand_dot = QLabel(self._hub_container)
+        self.brand_dot.setObjectName("BrandDot")
+        self.brand_dot.setFixedSize(0, 0)
+        self.brand_dot.setVisible(False)
 
         self.nav_capsule = SlidingNavCapsule(self._hub_container)
         self.nav_capsule.installEventFilter(self)
         cap_lay = QHBoxLayout(self.nav_capsule)
-        cap_lay.setContentsMargins(3, 3, 3, 3)
+        cap_lay.setContentsMargins(0, 2, 0, 2)
         cap_lay.setSpacing(2)
 
         self._nav_buttons.clear()
@@ -835,6 +869,11 @@ class IslandWindow(QWidget):
         self.btn_gamer_return.setVisible(self._connected_controller_count > 0)
         hub_lay.addLayout(nav_row)
 
+        self.nav_divider = QFrame(self._hub_container)
+        self.nav_divider.setObjectName("Divider")
+        self.nav_divider.setFixedHeight(1)
+        hub_lay.addWidget(self.nav_divider)
+
         self.stack = QStackedWidget(self._hub_container)
         self.home_tab = HomeTab(
             converter=self.converter,
@@ -858,6 +897,7 @@ class IslandWindow(QWidget):
             weather=self._modules["weather"],
         )
         self.home_tab.set_robot_name(self._robot_name)
+        self.home_tab.set_diagnostics_visible(self._show_home_diagnostics)
         self.home_tab.mascot.set_animations_enabled(self._mascot_animations_enabled)
         self.music_tab = MusicTab(
             on_play_pause=self.media.toggle_play_pause,
@@ -1141,6 +1181,7 @@ class IslandWindow(QWidget):
         self._on_clipboard_changed()
         self.home_tab.set_recent_clip(self._recent_clip, animate=False)
         snap = self.media.snapshot
+        self.home_tab.update_position(snap.position_ms, snap.duration_ms)
         self.music_tab.update_position(snap.position_ms, snap.duration_ms)
         self.music_tab.set_lyrics_visible(self._show_lyrics)
         if self._active_lyrics:
@@ -1293,6 +1334,8 @@ class IslandWindow(QWidget):
                 otp_diagnostic=self.otp_reader.get_diagnostic_snapshot(),
                 mascot_animations_enabled=self._mascot_animations_enabled,
                 on_mascot_animations_enabled=self.set_mascot_animations_enabled,
+                show_home_diagnostics=self._show_home_diagnostics,
+                on_show_home_diagnostics=self.set_show_home_diagnostics,
             )
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
@@ -1396,6 +1439,7 @@ class IslandWindow(QWidget):
         self.game_tracker.gaming_mode_changed.connect(self._on_gaming_mode_changed)
         self.gamepad_monitor.combo_triggered.connect(self.toggle_game_bar)
         self.gamepad_monitor.dpad_action.connect(self._on_dpad_action)
+        self.gamepad_monitor.right_stick_scroll.connect(self._on_gamepad_right_stick)
         self.gamepad_monitor.batteries_updated.connect(self._on_batteries_updated)
         self.gamepad_monitor.controller_event.connect(self._on_controller_event)
         self.gamepad_monitor.bluetooth_device_changed.connect(self._on_bluetooth_device_changed)
@@ -1703,9 +1747,8 @@ class IslandWindow(QWidget):
         if self._hub_container is None:
             return
         count = self.notifications.unread_count if unread is None else unread
-        col = self._theme.warning if count > 0 else (
-            self._theme.accent if self._current_tab_id == "notifications" else self._theme.text_secondary
-        )
+        tk = resolve_tokens(self._theme)
+        col = str(tk["text_primary"]) if (count > 0 or self._current_tab_id == "notifications") else str(tk["text_secondary"])
         self.btn_notifs.setIcon(get_icon("bell", 15, col))
         self.btn_notifs.setToolTip(
             f"Notificaciones ({count} sin leer)" if count > 0 else "Notificaciones en tiempo real"
@@ -1714,7 +1757,8 @@ class IslandWindow(QWidget):
     def _update_settings_icon(self) -> None:
         if self._hub_container is None:
             return
-        col = self._theme.accent if self._current_tab_id == "settings" else self._theme.text_secondary
+        tk = resolve_tokens(self._theme)
+        col = str(tk["text_primary"]) if self._current_tab_id == "settings" else str(tk["text_secondary"])
         self.btn_settings.setIcon(get_icon("gear", 15, col))
 
     # ── Handlers de Servicios y Aura del Álbum ───────────────────────────────
@@ -1815,6 +1859,10 @@ class IslandWindow(QWidget):
             else:
                 self._apply_media_scope_theme()
             self.update()
+        if self._hub_container is not None and self.home_tab is not None:
+            self.home_tab.set_album_glow(
+                self._aura_to_p if (self._aura_enabled() and self.media.snapshot.source != "none") else None
+            )
 
     def _on_aura_tick(self, val: float) -> None:
         t = float(val)
@@ -1870,6 +1918,7 @@ class IslandWindow(QWidget):
 
     def _on_media_position(self, pos_ms: int, dur_ms: int) -> None:
         if self._hub_container is not None:
+            self.home_tab.update_position(pos_ms, dur_ms)
             self.music_tab.update_position(pos_ms, dur_ms)
         if self._minimal_hub is not None:
             self._minimal_hub.update_position(pos_ms, dur_ms)
@@ -2079,7 +2128,14 @@ class IslandWindow(QWidget):
         self._animate_oled_mix()
         self._sync_gaming_opacity()
         self._apply_theme_everywhere()
+        self._sync_dwm_backdrop()
         self.update()
+
+    def set_show_home_diagnostics(self, show: bool) -> None:
+        self._show_home_diagnostics = bool(show)
+        self.storage.set_setting("show_home_diagnostics", self._show_home_diagnostics)
+        if self._hub_container is not None and self.home_tab is not None:
+            self.home_tab.set_diagnostics_visible(self._show_home_diagnostics)
 
     def set_font_scale(self, scale_key: str) -> None:
         if scale_key not in FONT_SCALES:
@@ -2907,22 +2963,17 @@ class IslandWindow(QWidget):
     def _refresh_nav_icons(self) -> None:
         if self._hub_container is None:
             return
-        mt_acc = self._media_theme().accent
-        for tid, btn in self._nav_buttons.items():
-            is_act = tid == self._current_tab_id
-            if is_act:
-                col = mt_acc if (self._aura_enabled() and tid in ("home", "music")) else self._theme.accent
-            else:
-                col = self._theme.text_secondary
-            btn.setIcon(get_icon(_NAV_ICONS[tid], 13, col))
-        self.brand_dot.setStyleSheet(
-            f"background-color: {self._active_brand_accent()}; border-radius: 5px;"
-        )
+        tk = resolve_tokens(self._effective_theme())
+        for btn in self._nav_buttons.values():
+            btn.setIcon(btn.icon() if False else get_icon("", 0, "")) if False else None
         self.nav_capsule.set_colors(
-            self._active_brand_accent(), is_dark=self._theme.is_dark, radius=11.0
+            "#FFFFFF",
+            is_dark=True,
+            radius=999.0,
+            indicator_mode=str(tk.get("tab_mode", "dot")),
         )
         if hasattr(self, "btn_gamer_return"):
-            self.btn_gamer_return.setIcon(get_icon("gamepad", 15, self._theme.accent))
+            self.btn_gamer_return.setIcon(get_icon("gamepad", 15, str(tk["text_secondary"])))
             self.btn_gamer_return.setVisible(self._connected_controller_count > 0)
         self._update_settings_icon()
         self._update_bell_icon()
@@ -2930,14 +2981,17 @@ class IslandWindow(QWidget):
     def _apply_media_scope_theme(self) -> None:
         mt = self._media_theme()
         if self._hub_container is not None:
-            local_qss = build_stylesheet(mt, self._font_scale) if self._aura_enabled() else ""
-            self.home_tab.setStyleSheet(local_qss)
-            self.music_tab.setStyleSheet(local_qss)
+            self.home_tab.setStyleSheet("")
+            self.music_tab.setStyleSheet("")
             self.home_tab.apply_theme(mt)
+            self.home_tab.set_album_glow(
+                self._aura_to_p if (self._aura_enabled() and self.media.snapshot.source != "none") else None
+            )
             self.music_tab.apply_theme(mt)
             self.home_tab.update_media(
                 self.media.snapshot, self.media.artwork, self._active_lyric_line, mt
             )
+            self.home_tab.update_position(self.media.snapshot.position_ms, self.media.snapshot.duration_ms)
             self.home_tab.update_pomodoro(
                 self.pomodoro.remaining_sec,
                 self.pomodoro.total_sec,
@@ -2955,8 +3009,9 @@ class IslandWindow(QWidget):
 
     def _apply_theme_everywhere(self) -> None:
         eff = self._effective_theme()
-        self.setStyleSheet(build_stylesheet(eff, self._font_scale))
-        self.screenshot.set_accent_color(eff.accent)
+        tk = resolve_tokens(eff)
+        self.setStyleSheet(build_stylesheet(eff, self._font_scale, surface_mode="expanded"))
+        self.screenshot.set_accent_color("#FFFFFF")
         self._apply_media_scope_theme()
 
         if self._hub_container is not None:
@@ -2968,12 +3023,14 @@ class IslandWindow(QWidget):
                 else:
                     tab.apply_theme(eff)
 
-            self.btn_minimal.setIcon(get_icon("minimal", 15, eff.text_secondary))
-            self.btn_orb.setIcon(get_icon("orb", 15, eff.text_secondary))
+            txt_s = str(tk["text_secondary"])
+            txt_p = str(tk["text_primary"])
+            self.btn_minimal.setIcon(get_icon("minimal", 15, txt_s))
+            self.btn_orb.setIcon(get_icon("orb", 15, txt_s))
             self.btn_pin.setIcon(
-                get_icon("pin", 15, eff.accent if self._pinned_open else eff.text_secondary)
+                get_icon("pin", 15, txt_p if self._pinned_open else txt_s)
             )
-            self.btn_collapse.setIcon(get_icon("collapse", 16, eff.text_secondary))
+            self.btn_collapse.setIcon(get_icon("collapse", 16, txt_s))
             self._refresh_nav_icons()
 
         if self._quick_ask_widget is not None:
@@ -2984,6 +3041,8 @@ class IslandWindow(QWidget):
             self._vram_alert_widget.apply_theme(eff)
         if self._settings_window is not None:
             self._settings_window.apply_theme(eff, self._theme_id, self._font_scale)
+        self._sync_dwm_backdrop()
+        self.theme_changed.emit(eff)
 
     # ── Geometría Dinámica, Morph 60fps y Hover/Leave ────────────────────────
     def _screen_geometry(self) -> QRect:
@@ -3127,6 +3186,7 @@ class IslandWindow(QWidget):
         self._morph_anim.setEasingCurve(easing)
         self._morph_anim.setStartValue(0.0)
         self._morph_anim.setEndValue(1.0)
+        self._sync_dwm_backdrop()
         self._morph_anim.start()
 
     @Property(float)
@@ -3217,6 +3277,7 @@ class IslandWindow(QWidget):
         hwnd_rect, pill_rect = self._window_geometry_for_state(state)
         if snap_rect:
             self._atomic_set_geometry(hwnd_rect, pill_rect, pill_rect, pill_rect)
+            self._sync_dwm_backdrop()
         else:
             self._atomic_set_geometry(hwnd_rect, self._current_rect)
 
@@ -3532,6 +3593,7 @@ class IslandWindow(QWidget):
         self._overlap_fade_started = False
         self._update_pulse_rate()
         self._update_eyes_timer_state()
+        self._sync_dwm_backdrop()
         self.update()
 
     def _fade_in_widget(self, target: QWidget, duration_ms: int = ANIM_TAB_FADE_MS) -> None:
@@ -3618,14 +3680,12 @@ class IslandWindow(QWidget):
 
     def _toggle_pin_open(self) -> None:
         self._pinned_open = not self._pinned_open
+        tk = resolve_tokens(self._effective_theme())
+        col = str(tk["text_primary"]) if self._pinned_open else str(tk["text_secondary"])
         if self._hub_container is not None:
-            self.btn_pin.setIcon(
-                get_icon("pin", 15, self._theme.accent if self._pinned_open else self._theme.text_secondary)
-            )
+            self.btn_pin.setIcon(get_icon("pin", 15, col))
         if self._minimal_hub is not None and hasattr(self._minimal_hub, "btn_pin"):
-            self._minimal_hub.btn_pin.setIcon(
-                get_icon("pin", 13, self._theme.accent if self._pinned_open else self._theme.text_secondary)
-            )
+            self._minimal_hub.btn_pin.setIcon(get_icon("pin", 13, col))
 
     def _set_suppress_collapse(self, flag: bool) -> None:
         self._suppress_auto_collapse = flag
@@ -3919,8 +3979,8 @@ class IslandWindow(QWidget):
     def _sync_gaming_opacity(self) -> None:
         if self._gaming_mode_active:
             target = 0.94 if self._state in ("game_bar", "vram_alert") else OLED_GAMING_OPACITY
-        elif self._theme_id == "oled_dynamic":
-            # En OLED Dinámico nunca atenuamos windowOpacity para mantener negro sólido #000000
+        elif self._theme_id in ("dynamic_oled", "oled_dynamic"):
+            # En OLED Obsidian Minimal nunca atenuamos windowOpacity para mantener negro sólido #000000
             target = 1.0
         elif self._oled_care_active and self._eye_mood == "sleep" and self._state in ("compact", "orb"):
             target = 0.72
@@ -4158,6 +4218,10 @@ class IslandWindow(QWidget):
         if self._game_bar_widget is not None:
             self._game_bar_widget.update_batteries(self._last_batteries)
 
+    def _on_gamepad_right_stick(self, dx: float, dy: float) -> None:
+        if self._state == "game_bar" and self._game_bar_widget is not None:
+            self._game_bar_widget.scroll_by_right_stick(dx, dy)
+
     def _on_dpad_action(self, action: str) -> None:
         act = (action or "").strip().lower()
         if self._state == "game_bar" and self._game_bar_widget is not None:
@@ -4193,9 +4257,13 @@ class IslandWindow(QWidget):
             self._sync_gamer_isolation()
             self.hide()
             return
-        self.expand("home")
-        self._sync_gamer_isolation()
-        self._update_gamer_return_visibility()
+        self._suppress_auto_collapse = True
+        try:
+            self.expand("home")
+            self._sync_gamer_isolation()
+            self._update_gamer_return_visibility()
+        finally:
+            QTimer.singleShot(80, lambda: setattr(self, "_suppress_auto_collapse", False))
 
     def _return_to_gamer_mode(self) -> None:
         self._manual_desktop_override = False
@@ -4853,6 +4921,7 @@ class IslandWindow(QWidget):
             and not self._pinned_open
             and not self._suppress_auto_collapse
             and not self._drag_drop_in_progress
+            and self._morph_anim.state() != QPropertyAnimation.State.Running
             and event.type() == QEvent.Type.ApplicationDeactivate
         ):
             self.collapse()

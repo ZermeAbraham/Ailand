@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon
 from app.services.clipboard_service import ClipboardService
 from app.services.screenshot_service import ScreenshotService
-from app.themes import ThemeSpec, accent_foreground_color
+from app.theme_tokens import resolve_tokens
+from app.themes import ThemeSpec
 from app.ui.thumbs import load_thumb
 
 
@@ -116,8 +117,8 @@ class ClipboardTab(QWidget):
         scroll.setWidgetResizable(True)
         self.items_container = QWidget()
         self.items_layout = QVBoxLayout(self.items_container)
-        self.items_layout.setContentsMargins(0, 0, 4, 0)
-        self.items_layout.setSpacing(6)
+        self.items_layout.setContentsMargins(0, 0, 4, 8)
+        self.items_layout.setSpacing(2)
         self.items_layout.addStretch()
         scroll.setWidget(self.items_container)
         root.addWidget(scroll, 1)
@@ -126,8 +127,8 @@ class ClipboardTab(QWidget):
 
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        btn_on_accent = accent_foreground_color(theme)
-        self.btn_region.setIcon(get_icon("screenshot", 15, btn_on_accent))
+        tk = resolve_tokens(theme)
+        self.btn_region.setIcon(get_icon("screenshot", 15, tk["btn_primary_fg"]))
         self.refresh()
 
     def _capture_delayed(self) -> None:
@@ -160,6 +161,9 @@ class ClipboardTab(QWidget):
         try:
             dlg = QDialog(self)
             dlg.setWindowTitle("Vista previa de imagen")
+            dlg.setStyleSheet(
+                "QDialog { background-color: #000000; border: 1px solid rgba(255,255,255,24); color: #F5F5F7; }"
+            )
             dlg.resize(560, 400)
             vl = QVBoxLayout(dlg)
             lbl = QLabel()
@@ -194,14 +198,20 @@ class ClipboardTab(QWidget):
             self.items_layout.insertWidget(0, empty)
             return
 
-        icon_col = self._theme.text_secondary if self._theme else "#C2C7D6"
-        pin_active_col = self._theme.accent if self._theme else "#5AC8FA"
+        tk = resolve_tokens(self._theme) if self._theme else resolve_tokens("dynamic_oled")
+        icon_col = tk["text_secondary"]
+        pin_active_col = tk["text_primary"]
 
         for idx, item in enumerate(items):
+            if idx > 0:
+                sep = QFrame()
+                sep.setObjectName("Divider")
+                sep.setFixedHeight(1)
+                self.items_layout.insertWidget(self.items_layout.count() - 1, sep)
             card = QFrame()
-            card.setObjectName("CardAlt")
+            card.setObjectName("FlatRow")
             hl = QHBoxLayout(card)
-            hl.setContentsMargins(10, 7, 10, 7)
+            hl.setContentsMargins(10, 8, 10, 8)
             hl.setSpacing(10)
 
             if item["item_type"] == "image":
@@ -258,4 +268,4 @@ class ClipboardTab(QWidget):
             btn_del.clicked.connect(lambda _=False, iid=item["id"]: self.clip.delete_item(iid))
             hl.addWidget(btn_del)
 
-            self.items_layout.insertWidget(idx, card)
+            self.items_layout.insertWidget(self.items_layout.count() - 1, card)

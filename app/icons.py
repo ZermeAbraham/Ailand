@@ -119,29 +119,27 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
 
     elif name in ("weather_cloud", "weather_partly", "weather_rain", "weather_storm"):
         if name == "weather_partly":
-            p.setBrush(QColor("#FBBF24"))
-            p.setPen(QPen(QColor("#FBBF24"), 1.5))
-            p.drawEllipse(QPointF(s * 0.36, s * 0.36), s * 0.13, s * 0.13)
-            p.setPen(pen)
+            p.drawArc(QRectF(s * 0.22, s * 0.22, s * 0.26, s * 0.26), 20 * 16, 210 * 16)
         cloud = QPainterPath()
-        cloud.addRoundedRect(QRectF(s * 0.20, s * 0.44, s * 0.60, s * 0.24), s * 0.12, s * 0.12)
-        cloud.addEllipse(QPointF(s * 0.40, s * 0.43), s * 0.15, s * 0.15)
-        cloud.addEllipse(QPointF(s * 0.58, s * 0.46), s * 0.12, s * 0.12)
-        p.setBrush(col)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawPath(cloud)
+        cloud.moveTo(s * 0.28, s * 0.68)
+        cloud.lineTo(s * 0.72, s * 0.68)
+        cloud.cubicTo(s * 0.84, s * 0.68, s * 0.86, s * 0.50, s * 0.74, s * 0.47)
+        cloud.cubicTo(s * 0.72, s * 0.32, s * 0.50, s * 0.28, s * 0.42, s * 0.40)
+        cloud.cubicTo(s * 0.26, s * 0.38, s * 0.16, s * 0.52, s * 0.22, s * 0.64)
+        cloud.quadTo(s * 0.24, s * 0.68, s * 0.28, s * 0.68)
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(pen)
+        p.drawPath(cloud)
         if name == "weather_rain":
             p.drawLine(QPointF(s * 0.35, s * 0.74), QPointF(s * 0.31, s * 0.86))
             p.drawLine(QPointF(s * 0.51, s * 0.74), QPointF(s * 0.47, s * 0.86))
             p.drawLine(QPointF(s * 0.66, s * 0.74), QPointF(s * 0.62, s * 0.86))
         elif name == "weather_storm":
-            p.setPen(QPen(QColor("#FBBF24"), 1.8))
             bolt = QPainterPath()
-            bolt.moveTo(s * 0.52, s * 0.68)
-            bolt.lineTo(s * 0.42, s * 0.80)
-            bolt.lineTo(s * 0.52, s * 0.80)
-            bolt.lineTo(s * 0.45, s * 0.92)
+            bolt.moveTo(s * 0.52, s * 0.70)
+            bolt.lineTo(s * 0.42, s * 0.81)
+            bolt.lineTo(s * 0.52, s * 0.81)
+            bolt.lineTo(s * 0.45, s * 0.93)
             p.drawPath(bolt)
 
     elif name == "pomodoro":
@@ -433,6 +431,38 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
         p.drawLine(QPointF(s * 0.33, s * 0.48), QPointF(s * 0.50, s * 0.65))
         p.drawLine(QPointF(s * 0.67, s * 0.48), QPointF(s * 0.50, s * 0.65))
         p.drawLine(QPointF(s * 0.22, s * 0.80), QPointF(s * 0.78, s * 0.80))
+
+    elif name == "thermometer":
+        # Termómetro lineal discreto
+        p.drawRoundedRect(QRectF(s * 0.40, s * 0.16, s * 0.20, s * 0.46), s * 0.10, s * 0.10)
+        p.drawEllipse(QPointF(s * 0.50, s * 0.70), s * 0.15, s * 0.15)
+        p.drawLine(QPointF(s * 0.50, s * 0.36), QPointF(s * 0.50, s * 0.68))
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(s * 0.50, s * 0.70), s * 0.08, s * 0.08)
+
+    elif name == "plus":
+        p.drawLine(QPointF(s * 0.50, s * 0.24), QPointF(s * 0.50, s * 0.76))
+        p.drawLine(QPointF(s * 0.24, s * 0.50), QPointF(s * 0.76, s * 0.50))
+
+    elif name == "check":
+        path = QPainterPath()
+        path.moveTo(s * 0.24, s * 0.52)
+        path.lineTo(s * 0.43, s * 0.70)
+        path.lineTo(s * 0.76, s * 0.32)
+        p.drawPath(path)
+
+    elif name == "external_link":
+        p.drawLine(QPointF(s * 0.30, s * 0.70), QPointF(s * 0.72, s * 0.28))
+        p.drawLine(QPointF(s * 0.44, s * 0.28), QPointF(s * 0.72, s * 0.28))
+        p.drawLine(QPointF(s * 0.72, s * 0.28), QPointF(s * 0.72, s * 0.56))
+
+    elif name == "minimize":
+        p.drawLine(QPointF(s * 0.24, s * 0.50), QPointF(s * 0.76, s * 0.50))
+
+    elif name == "close":
+        p.drawLine(QPointF(s * 0.28, s * 0.28), QPointF(s * 0.72, s * 0.72))
+        p.drawLine(QPointF(s * 0.72, s * 0.28), QPointF(s * 0.28, s * 0.72))
 
     p.end()
     return px
