@@ -328,6 +328,10 @@ class SettingsTab(QWidget):
         on_test_otp_demo: Optional[Callable[[], None]] = None,
         show_home_diagnostics: bool = True,
         on_show_home_diagnostics: Optional[Callable[[bool], None]] = None,
+        contextual_mode: bool = True,
+        on_contextual_mode: Optional[Callable[[bool], None]] = None,
+        contextual_suggestions: bool = True,
+        on_contextual_suggestions: Optional[Callable[[bool], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -372,6 +376,10 @@ class SettingsTab(QWidget):
         self._on_test_otp_demo = on_test_otp_demo
         self._show_home_diagnostics = bool(show_home_diagnostics)
         self._on_show_home_diagnostics = on_show_home_diagnostics
+        self._contextual_mode = bool(contextual_mode)
+        self._on_contextual_mode = on_contextual_mode
+        self._contextual_suggestions = bool(contextual_suggestions)
+        self._on_contextual_suggestions = on_contextual_suggestions
         self._otp_imap_config: dict = dict(otp_imap_config or {})
         self._on_otp_imap_changed = on_otp_imap_changed
         self._on_otp_imap_cleared = on_otp_imap_cleared
@@ -607,6 +615,28 @@ class SettingsTab(QWidget):
         )
         vl.addWidget(g1)
 
+        vl.addWidget(self._section_label("Inteligencia Contextual"))
+        g_ctx = MacSettingsGroup()
+        self._ctx_mode_sw = self._make_switch(
+            self._contextual_mode,
+            lambda v: self._on_contextual_mode(v) if self._on_contextual_mode else None,
+        )
+        g_ctx.add_row(
+            "Isla contextual en reposo",
+            self._ctx_mode_sw,
+            "Muestra chips sutiles de Estudio, Código, Diseño, En llamada o pendientes",
+        )
+        self._ctx_sugg_sw = self._make_switch(
+            self._contextual_suggestions,
+            lambda v: self._on_contextual_suggestions(v) if self._on_contextual_suggestions else None,
+        )
+        g_ctx.add_row(
+            "Avisos y acciones discretas",
+            self._ctx_sugg_sw,
+            "Sugiere editar capturas, acciones tras descargar, Pomodoro y descansos con cooldown",
+        )
+        vl.addWidget(g_ctx)
+
         vl.addWidget(self._section_label("Gaming y Pantalla Completa"))
         g2 = MacSettingsGroup()
         self._fs_seg = self._make_seg(
@@ -617,11 +647,11 @@ class SettingsTab(QWidget):
         g2.add_row("Apps en pantalla completa", self._fs_seg, "Videos, streams o ventanas maximizadas")
 
         self._game_seg = self._make_seg(
-            [("suspend_hide", "Pausar y ocultar"), ("quit", "Cerrar"), ("off", "No")],
+            [("suspend_hide", "Gamer + Ocultar"), ("gamer_hud", "Gamer OLED"), ("quit", "Cerrar"), ("off", "No")],
             game_mode_action,
             on_game_mode_action,
         )
-        g2.add_row("Al detectar juego pesado", self._game_seg, "Libera CPU y DWM automáticamente al jugar")
+        g2.add_row("Al detectar juego pesado", self._game_seg, "Activa Modo Gamer automáticamente al abrir juegos")
 
         self._haptics_sw = self._make_switch(
             gamepad_haptics,
@@ -1540,7 +1570,7 @@ class SettingsTab(QWidget):
         if spec.id == "oled_dynamic":
             return "background: #000000; border: 1px solid rgba(255, 255, 255, 58); border-radius: 7px;"
         if spec.is_album_aura:
-            bg_css = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6D28D9, stop:0.5 #EC4899, stop:1 #06B6D4)"
+            bg_css = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #14080D, stop:0.55 #8F1730, stop:1 #E0526D)"
         elif spec.is_translucent:
             bg_css = "#17223B"
         else:

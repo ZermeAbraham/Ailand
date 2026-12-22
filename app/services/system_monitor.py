@@ -220,6 +220,105 @@ def is_heavy_game_exe(exe_name: str, custom_exes: Optional[set[str]] = None) -> 
     return False
 
 
+_GAME_LIBRARY_MARKERS: tuple[str, ...] = (
+    "\\steamapps\\common\\",
+    "\\epic games\\",
+    "\\riot games\\",
+    "\\xboxgames\\",
+    "\\gog galaxy\\games\\",
+    "\\ubisoft game launcher\\games\\",
+    "\\ea games\\",
+)
+
+_NON_GAME_EXE_SUBSTRINGS: tuple[str, ...] = (
+    "crash",
+    "launcher",
+    "updater",
+    "redist",
+    "vcredist",
+    "dxsetup",
+    "setup",
+    "uninstall",
+    "easyanticheat",
+    "battleye",
+    "vanguard",
+    "webhelper",
+    "overlay",
+    "cef",
+)
+
+_PRETTY_GAME_NAMES: dict[str, str] = {
+    "cs2.exe": "Counter-Strike 2",
+    "csgo.exe": "CS:GO",
+    "valorant-win64-shipping.exe": "Valorant",
+    "valorant.exe": "Valorant",
+    "eldenring.exe": "Elden Ring",
+    "cyberpunk2077.exe": "Cyberpunk 2077",
+    "gta5.exe": "GTA V",
+    "gtav.exe": "GTA V",
+    "playgtav.exe": "GTA V",
+    "rdr2.exe": "Red Dead Redemption 2",
+    "league of legends.exe": "League of Legends",
+    "fortniteclient-win64-shipping.exe": "Fortnite",
+    "bg3.exe": "Baldur's Gate 3",
+    "bg3_dx11.exe": "Baldur's Gate 3",
+    "helldivers2.exe": "Helldivers 2",
+    "rocketleague.exe": "Rocket League",
+    "dota2.exe": "Dota 2",
+    "overwatch.exe": "Overwatch 2",
+    "genshinimpact.exe": "Genshin Impact",
+    "honkaistarrail.exe": "Honkai: Star Rail",
+    "zenlesszonezero.exe": "Zenless Zone Zero",
+    "minecraft.windows.exe": "Minecraft",
+    "forzahorizon5.exe": "Forza Horizon 5",
+    "witcher3.exe": "The Witcher 3",
+    "starfield.exe": "Starfield",
+    "doometernalx64vk.exe": "DOOM Eternal",
+    "palworld-win64-shipping.exe": "Palworld",
+    "ryujinx.exe": "Ryujinx",
+    "yuzu.exe": "Yuzu",
+    "dolphin.exe": "Dolphin",
+    "rpcs3.exe": "RPCS3",
+    "pcsx2-qt.exe": "PCSX2",
+}
+
+
+def is_known_game_path(exe_name: str, exe_path: str) -> bool:
+    """Detecta juegos instalados dentro de bibliotecas conocidas (Steam/Epic/Riot/Xbox/GOG)."""
+    low_exe = (exe_name or "").strip().lower()
+    low_path = (exe_path or "").strip().lower().replace("/", "\\")
+    if not low_exe or not low_path or low_exe in _NON_GAME_FULLSCREEN_EXES:
+        return False
+    if any(bad in low_exe for bad in _NON_GAME_EXE_SUBSTRINGS):
+        return False
+    return any(marker in low_path for marker in _GAME_LIBRARY_MARKERS)
+
+
+def prettify_game_name(exe_name: str, exe_path: str = "") -> str:
+    """Convierte el nombre de ejecutable o ruta Steam en un título legible."""
+    low_exe = (exe_name or "").strip().lower()
+    if low_exe in _PRETTY_GAME_NAMES:
+        return _PRETTY_GAME_NAMES[low_exe]
+
+    norm_path = (exe_path or "").replace("/", "\\")
+    low_path = norm_path.lower()
+    marker = "\\steamapps\\common\\"
+    idx = low_path.find(marker)
+    if idx >= 0:
+        rest = norm_path[idx + len(marker) :]
+        folder = rest.split("\\", 1)[0].strip()
+        if folder:
+            return folder
+
+    stem = Path(exe_name or "Juego").stem
+    for suffix in ("-Win64-Shipping", "-win64-shipping", "-Win64-Test", "-win64-test"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    clean = stem.replace("_", " ").replace("-", " ").strip()
+    return clean.title() if clean else "Juego"
+
+
 def is_borderless_game(
     exe_name: str,
     exe_path: str,
@@ -229,11 +328,13 @@ def is_borderless_game(
     d3d_fs: bool,
     custom_exes: Optional[set[str]] = None,
 ) -> bool:
-    """Determina si la ventana en primer plano es un juego exclusivo o pantalla sin bordes."""
+    """Determina si la ventana en primer plano es un juego exclusivo, biblioteca o pantalla sin bordes."""
     low_exe = (exe_name or "").strip().lower()
     if low_exe in _NON_GAME_FULLSCREEN_EXES:
         return False
     if is_heavy_game_exe(low_exe, custom_exes):
+        return True
+    if is_known_game_path(low_exe, exe_path):
         return True
     if d3d_fs:
         return True

@@ -152,7 +152,7 @@ def _load_app_icon() -> QIcon:
         icon = QIcon(str(ico_path))
         if not icon.isNull():
             return icon
-    return QIcon(draw_icon_pixmap("gemini", size=32, color="#C084FC"))
+    return QIcon(draw_icon_pixmap("gemini", size=32, color="#E0526D"))
 
 
 def _run_smoke_test(app: QApplication) -> int:
@@ -174,6 +174,8 @@ def _run_smoke_test(app: QApplication) -> int:
             "app.ui.notifications_tab",
             "app.ui.onboarding_dialog",
             "app.ui.game_bar_widget",
+            "app.ui.screenshot_editor",
+            "app.services.context_service",
             "app.services.win32_windows",
             "modules.game_tracker",
             "modules.gamepad_monitor",

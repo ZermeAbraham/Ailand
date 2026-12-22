@@ -475,6 +475,72 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
         p.drawLine(QPointF(s * 0.44, s * 0.28), QPointF(s * 0.72, s * 0.28))
         p.drawLine(QPointF(s * 0.72, s * 0.28), QPointF(s * 0.72, s * 0.56))
 
+    elif name == "book":
+        p.drawLine(QPointF(s * 0.50, s * 0.28), QPointF(s * 0.50, s * 0.78))
+        left_p = QPainterPath()
+        left_p.moveTo(s * 0.50, s * 0.28)
+        left_p.quadTo(s * 0.34, s * 0.20, s * 0.16, s * 0.26)
+        left_p.lineTo(s * 0.16, s * 0.74)
+        left_p.quadTo(s * 0.34, s * 0.68, s * 0.50, s * 0.78)
+        p.drawPath(left_p)
+        right_p = QPainterPath()
+        right_p.moveTo(s * 0.50, s * 0.28)
+        right_p.quadTo(s * 0.66, s * 0.20, s * 0.84, s * 0.26)
+        right_p.lineTo(s * 0.84, s * 0.74)
+        right_p.quadTo(s * 0.66, s * 0.68, s * 0.50, s * 0.78)
+        p.drawPath(right_p)
+
+    elif name == "code":
+        left_b = QPainterPath()
+        left_b.moveTo(s * 0.34, s * 0.30)
+        left_b.lineTo(s * 0.16, s * 0.50)
+        left_b.lineTo(s * 0.34, s * 0.70)
+        p.drawPath(left_b)
+        right_b = QPainterPath()
+        right_b.moveTo(s * 0.66, s * 0.30)
+        right_b.lineTo(s * 0.84, s * 0.50)
+        right_b.lineTo(s * 0.66, s * 0.70)
+        p.drawPath(right_b)
+        p.drawLine(QPointF(s * 0.55, s * 0.24), QPointF(s * 0.45, s * 0.76))
+
+    elif name == "edit":
+        body = QPainterPath()
+        body.moveTo(s * 0.22, s * 0.78)
+        body.lineTo(s * 0.28, s * 0.58)
+        body.lineTo(s * 0.66, s * 0.20)
+        body.lineTo(s * 0.80, s * 0.34)
+        body.lineTo(s * 0.42, s * 0.72)
+        body.closeSubpath()
+        p.drawPath(body)
+        p.drawLine(QPointF(s * 0.58, s * 0.28), QPointF(s * 0.72, s * 0.42))
+
+    elif name == "folder":
+        fld = QPainterPath()
+        fld.moveTo(s * 0.16, s * 0.30)
+        fld.lineTo(s * 0.42, s * 0.30)
+        fld.lineTo(s * 0.50, s * 0.38)
+        fld.lineTo(s * 0.84, s * 0.38)
+        fld.lineTo(s * 0.84, s * 0.76)
+        fld.lineTo(s * 0.16, s * 0.76)
+        fld.closeSubpath()
+        p.drawPath(fld)
+
+    elif name == "extract":
+        p.drawRoundedRect(QRectF(s * 0.18, s * 0.42, s * 0.64, s * 0.38), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.50, s * 0.62), QPointF(s * 0.50, s * 0.18))
+        p.drawLine(QPointF(s * 0.34, s * 0.34), QPointF(s * 0.50, s * 0.18))
+        p.drawLine(QPointF(s * 0.66, s * 0.34), QPointF(s * 0.50, s * 0.18))
+
+    elif name == "coffee":
+        p.drawRoundedRect(QRectF(s * 0.20, s * 0.40, s * 0.48, s * 0.38), 3.0, 3.0)
+        handle = QPainterPath()
+        handle.moveTo(s * 0.68, s * 0.46)
+        handle.quadTo(s * 0.84, s * 0.54, s * 0.68, s * 0.66)
+        p.drawPath(handle)
+        p.drawLine(QPointF(s * 0.34, s * 0.28), QPointF(s * 0.34, s * 0.18))
+        p.drawLine(QPointF(s * 0.50, s * 0.30), QPointF(s * 0.50, s * 0.18))
+        p.drawLine(QPointF(s * 0.18, s * 0.82), QPointF(s * 0.72, s * 0.82))
+
     p.end()
     return px
 

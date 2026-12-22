@@ -389,8 +389,8 @@ class MinimalHubWidget(QWidget):
         self._pomodoro_enabled = True
         self._shelf_enabled = True
         self._weather_enabled = True
-        self._aura_primary = QColor("#C084FC")
-        self._aura_secondary = QColor("#38BDF8")
+        self._aura_primary = QColor("#E0526D")
+        self._aura_secondary = QColor("#661026")
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 10, 16, 12)
@@ -1411,7 +1411,7 @@ class MinimalHubWidget(QWidget):
             self.t_btn_add.setIcon(get_icon("plus", 14, play_ico_col))
 
         if not theme.is_album_aura:
-            acc_col = parse_css_color(theme.accent, "#C084FC")
+            acc_col = parse_css_color(theme.accent, "#E0526D")
             self.h_cover.set_aura_colors(acc_col, acc_col.darker(135), is_dark=theme.is_dark)
             self.m_cover.set_aura_colors(acc_col, acc_col.darker(135), is_dark=theme.is_dark)
         else:

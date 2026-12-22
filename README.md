@@ -23,7 +23,7 @@
 > El paquete `--onedir` incluye `LICENSE` y `THIRD_PARTY_NOTICES.md` junto a `Ailand.exe`, y mantiene las librerías de Qt/PySide6 separadas en el directorio de la aplicación para cumplir con la licencia LGPL-3.0 y acelerar el arranque.
 
 ### Opción B — Instalador para usuario (Inno Setup 6)
-Si compilas el paquete localmente con PyInstaller (`build_scripts\build_release.ps1`) y tienes **Inno Setup 6**, puedes compilar `build_scripts\Ailand.iss` para generar el instalador por usuario (`Ailand-4.3.3-Setup.exe`, sin requerir privilegios de administrador).
+Si compilas el paquete localmente con PyInstaller (`build_scripts\build_release.ps1`) y tienes **Inno Setup 6**, puedes compilar `build_scripts\Ailand.iss` para generar el instalador por usuario (`Ailand-4.4.0-Setup.exe`, sin requerir privilegios de administrador).
 
 ### Opción C — Ejecutar desde el código fuente
 Requiere **Windows 10/11** y **Python 3.12**:
@@ -56,7 +56,10 @@ python -m venv .venv
 
 ## Funciones principales
 
-- **Cápsula compacta reactiva a la música**: Carátula, título, aura difusa discreta concentrada en la zona inferior con la mitad superior oscura para mantener legibilidad, y **deslizador de intensidad del aura (`0–100%`)** en Ajustes.
+- **Apariencia base Nectar Wine (sin música)**: Tono obsidian oscuro con resplandor y acentos vino/carmesí inspirados en *Nectar* cuando no hay música; al reproducir una pista, el aura se adapta automáticamente a su carátula y vuelve suavemente al tono base al detenerla.
+- **Isla contextual en reposo y avisos discretos**: Detecta la actividad activa (Estudio, Código, Diseño, Notas o En llamada) para mostrar micro-chips discretos o el contador de pendientes en reposo, y sugiere acciones con cooldown anti-spam (iniciar Pomodoro tras estudiar/programar, descanso tras sesiones largas o pausar música en llamadas).
+- **Acciones rápidas tras capturas y descargas**: Al tomar una captura (o detectar una nueva en el portapapeles) ofrece abrir el **editor rápido integrado** (lápiz, flecha, rectángulo, difuminar, recorte, deshacer, copiar, guardar, Estante y Paint); tras una descarga sugiere Editar (imágenes), Extraer seguro (ZIP), Abrir o Carpeta.
+- **Modo Gamer automático mejorado**: Detecta juegos en bibliotecas conocidas (Steam, Epic, Riot, Xbox, GOG) con nombres legibles y permite elegir entre **Gamer + Ocultar** (por defecto) o **Gamer OLED** desde **Ajustes → General**.
 - **Letras sincronizadas con ancho dinámico**: Cuando hay reproducción activa y letra sincronizada, la cápsula ajusta dinámicamente su anchura según la longitud del verso manteniendo el aura continua durante la transición.
 - **Modos de vista**: Cápsula compacta, **Hub completo**, **Hub minimalista** (`Ctrl+Alt+V`) y **Modo Orbe flotante** (`Ctrl+Alt+S`).
 - **Perfiles de pantalla genéricos y HDR condicional**: Captura, renombra, sobrescribe, ordena y elimina perfiles de monitores desde **Ajustes → Pantallas** o el asistente inicial, con emparejamiento compatible incluso con varios monitores idénticos.

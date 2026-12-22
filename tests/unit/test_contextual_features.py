@@ -1,0 +1,206 @@
+"""Pruebas unitarias e integración ligera para Ailand v4.4.0 (Nectar Wine, contexto, editor y acciones)."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from PySide6.QtCore import QRectF, QTimer
+from PySide6.QtGui import QColor, QImage
+
+from app.glass import DEFAULT_NECTAR_ACCENT, extract_album_palette_and_wash
+from app.services.context_service import (
+    LONG_SESSION_SEC,
+    STUDY_DWELL_SEC,
+    ContextService,
+    classify_foreground_activity,
+)
+from app.services.system_monitor import is_known_game_path, prettify_game_name
+from app.storage import StorageManager
+from app.themes import THEMES, get_theme
+from app.ui.compact_pill import ToastAction, compute_toast_action_rects
+from app.ui.island_window import IslandWindow, _extract_zip_safely
+from app.ui.screenshot_editor import ScreenshotEditorDialog
+from tests._qt_helpers import clear_qt_warnings, ensure_qapp, pump_events, qt_warnings
+
+
+class ContextualFeaturesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        ensure_qapp()
+
+    def setUp(self) -> None:
+        clear_qt_warnings()
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_nectar_wine_base_theme(self) -> None:
+        aura = extract_album_palette_and_wash(None)
+        self.assertEqual(aura.accent_hex.upper(), DEFAULT_NECTAR_ACCENT.upper())
+        # Tono vino/carmesí: componente rojo claramente dominante sobre verde y azul
+        self.assertGreater(aura.primary.red(), aura.primary.green() * 2)
+        self.assertGreater(aura.primary.red(), aura.primary.blue() * 1.8)
+        self.assertEqual(THEMES["album_aura"].accent.upper(), "#E0526D")
+        self.assertEqual(get_theme("oled_dynamic").window_bg, "#000000")
+        self.assertEqual(get_theme("oled_dynamic").pill_bg, "#000000")
+
+    def test_classify_foreground_activity(self) -> None:
+        self.assertEqual(classify_foreground_activity("obsidian.exe").kind, "study")
+        self.assertEqual(classify_foreground_activity("code.exe").kind, "coding")
+        self.assertEqual(classify_foreground_activity("blender.exe").kind, "creative")
+        self.assertEqual(classify_foreground_activity("winword.exe").kind, "writing")
+        self.assertEqual(classify_foreground_activity("teams.exe").kind, "meeting")
+        self.assertEqual(classify_foreground_activity("chrome.exe", "Google Meet - Reunión").kind, "meeting")
+        self.assertEqual(classify_foreground_activity("msedge.exe", "Wikipedia - Cálculo").kind, "study")
+        self.assertEqual(classify_foreground_activity("firefox.exe", "GitHub - Ailand").kind, "coding")
+        self.assertEqual(classify_foreground_activity("explorer.exe", "Descargas").kind, "idle")
+
+    def test_context_service_dwell_and_cooldowns(self) -> None:
+        svc = ContextService()
+        seen: list[object] = []
+        svc.suggestion_ready.connect(seen.append)
+        try:
+            # Reunión + música -> sugerencia inmediata de pausar
+            svc.process_foreground("zoom.exe", "Zoom Meeting", now_mono=100.0, media_playing=True)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0].action_id, "pause_music")
+
+            # Cooldown evita repetir sugerencia de reunión enseguida
+            svc.process_foreground("zoom.exe", "Zoom Meeting", now_mono=120.0, media_playing=True)
+            self.assertEqual(len(seen), 1)
+
+            # Estudio durante 180s -> sugiere Pomodoro
+            svc.process_foreground("obsidian.exe", "Notas", now_mono=200.0)
+            self.assertIsNone(svc.evaluate_dwell(now_mono=300.0, idle_sec=0.0))
+            s_pomo = svc.evaluate_dwell(now_mono=200.0 + STUDY_DWELL_SEC + 5.0, idle_sec=0.0)
+            self.assertIsNotNone(s_pomo)
+            self.assertEqual(s_pomo.action_id, "start_pomodoro")
+
+            # Sesión larga (50+ min) después de respetar gap global -> sugiere descanso
+            s_break = svc.evaluate_dwell(now_mono=200.0 + LONG_SESSION_SEC + 10.0, idle_sec=5.0)
+            self.assertIsNotNone(s_break)
+            self.assertEqual(s_break.action_id, "start_break")
+
+            # Si el usuario está inactivo >= 180s, no sugiere descanso
+            self.assertIsNone(svc.evaluate_dwell(now_mono=9999.0, idle_sec=240.0))
+        finally:
+            svc.stop()
+
+        active_timers = [t for t in svc.findChildren(QTimer) if t.isActive()]
+        self.assertEqual(active_timers, [])
+
+    def test_game_path_and_pretty_name(self) -> None:
+        self.assertTrue(is_known_game_path("hades.exe", r"C:\SteamLibrary\steamapps\common\Hades\x64\Hades.exe"))
+        self.assertFalse(is_known_game_path("crashhandler.exe", r"C:\Steam\steamapps\common\Game\crashhandler.exe"))
+        self.assertFalse(is_known_game_path("steamwebhelper.exe", r"C:\Steam\steamapps\common\Game\steamwebhelper.exe"))
+        self.assertEqual(prettify_game_name("cs2.exe"), "Counter-Strike 2")
+        self.assertEqual(prettify_game_name("VALORANT-Win64-Shipping.exe"), "Valorant")
+        self.assertEqual(
+            prettify_game_name("game.exe", r"D:\Games\steamapps\common\Hollow Knight\game.exe"),
+            "Hollow Knight",
+        )
+
+    def test_toast_action_rects_bounds(self) -> None:
+        pill = QRectF(0.0, 0.0, 484.0, 56.0)
+        actions = [
+            ToastAction("edit", "Editar", True),
+            ToastAction("shelf", "Estante", False),
+        ]
+        rects = compute_toast_action_rects(pill, actions, 1.0)
+        self.assertEqual(len(rects), 2)
+        self.assertLess(rects[0].right(), rects[1].left())
+        for r in rects:
+            self.assertGreaterEqual(r.left(), pill.left())
+            self.assertLessEqual(r.right(), pill.right())
+            self.assertGreaterEqual(r.top(), pill.top())
+            self.assertLessEqual(r.bottom(), pill.bottom())
+
+    def test_extract_zip_safely_and_rejects_zip_slip(self) -> None:
+        good_zip = self.tmp / "ok.zip"
+        with zipfile.ZipFile(good_zip, "w") as zf:
+            zf.writestr("hello.txt", "hola mundo")
+        out_dir = _extract_zip_safely(good_zip)
+        self.assertIsNotNone(out_dir)
+        self.assertTrue((out_dir / "hello.txt").exists())
+
+        evil_zip = self.tmp / "evil.zip"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("../escape.txt", "boom")
+        self.assertIsNone(_extract_zip_safely(evil_zip))
+
+    def test_screenshot_editor_lifecycle(self) -> None:
+        img = QImage(320, 200, QImage.Format.Format_ARGB32)
+        img.fill(QColor("#202430"))
+        img_path = self.tmp / "sample.png"
+        self.assertTrue(img.save(str(img_path), "PNG"))
+
+        dlg = ScreenshotEditorDialog(image_path=str(img_path))
+        dlg.show()
+        pump_events(0.05)
+        dlg._select_tool("rect")
+        dlg._select_color("#22C55E")
+        dlg.canvas._push_undo()
+        dlg.canvas._image.setPixelColor(10, 10, QColor("#FFFFFF"))
+        self.assertTrue(dlg.canvas.undo())
+        dlg.close()
+        pump_events(0.05)
+        self.assertEqual(qt_warnings, [], f"Warnings Qt en ScreenshotEditor: {qt_warnings}")
+
+    def test_island_contextual_actions_and_clean_shutdown(self) -> None:
+        st = StorageManager(self.tmp / "ctx_island.db")
+        isl = IslandWindow(st)
+        isl.show()
+        pump_events(0.05)
+        try:
+            # Captura de pantalla -> toast accionable [Editar, Estante]
+            shot = QImage(200, 120, QImage.Format.Format_ARGB32)
+            shot.fill(QColor("#331122"))
+            shot_path = str(self.tmp / "shot.png")
+            shot.save(shot_path, "PNG")
+            isl._on_screenshot_done(shot_path, shot)
+            self.assertEqual(isl._state, "toast")
+            self.assertEqual([a.id for a in isl._toast_actions], ["edit", "shelf"])
+            isl._end_toast()
+            pump_events(0.05)
+
+            # Descarga ZIP -> toast accionable [Extraer, Carpeta]
+            dl_zip = self.tmp / "bundle.zip"
+            with zipfile.ZipFile(dl_zip, "w") as zf:
+                zf.writestr("a.txt", "ok")
+            isl._on_file_downloaded(str(dl_zip))
+            self.assertEqual(isl._state, "toast")
+            self.assertEqual([a.id for a in isl._toast_actions], ["extract", "reveal"])
+            isl._end_toast()
+            pump_events(0.05)
+
+            # Contexto en reposo no enciende _compact_pulse_timer
+            isl.collapse()
+            pump_events(0.05)
+            isl._on_context_changed(classify_foreground_activity("obsidian.exe"))
+            self.assertEqual(isl._current_context.kind, "study")
+            self.assertFalse(isl._compact_pulse_timer.isActive())
+        finally:
+            isl.shutdown()
+            isl.close()
+            pump_events(0.05)
+
+        active_timers = [t for t in isl.findChildren(QTimer) if t.isActive()]
+        self.assertEqual(active_timers, [], f"Timers activos tras shutdown: {active_timers}")
+        alive_non_main = [t.name for t in threading.enumerate() if t is not threading.main_thread() and t.is_alive()]
+        self.assertEqual(alive_non_main, [], f"Hilos activos tras shutdown: {alive_non_main}")
+        self.assertEqual(qt_warnings, [], f"Warnings Qt en integración contextual: {qt_warnings}")
+
+
+if __name__ == "__main__":
+    unittest.main()

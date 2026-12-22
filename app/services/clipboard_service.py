@@ -105,7 +105,7 @@ class ClipboardService(QObject):
             if mime.hasImage():
                 img = self._clipboard.image()
                 if not img.isNull():
-                    self.record_image(img)
+                    self.record_image(img, from_os_clipboard=True)
                     return
 
             if mime.hasText():
@@ -115,7 +115,12 @@ class ClipboardService(QObject):
         except Exception as exc:
             log.debug("Lectura temporal de portapapeles omitida: %s", exc)
 
-    def record_image(self, image: QImage, notify: bool = False) -> Optional[int]:
+    def record_image(
+        self,
+        image: QImage,
+        notify: bool = False,
+        from_os_clipboard: bool = False,
+    ) -> Optional[int]:
         if image.isNull():
             return None
         if image.width() > MAX_CLIPBOARD_IMAGE_DIM or image.height() > MAX_CLIPBOARD_IMAGE_DIM:
@@ -152,6 +157,7 @@ class ClipboardService(QObject):
                 "image_path": str(out_path),
                 "width": image.width(),
                 "height": image.height(),
+                "from_os_clipboard": bool(from_os_clipboard),
             }
         )
         if notify:

@@ -8,9 +8,12 @@ import logging
 import math
 import os
 import random
+import subprocess
 import time
+import zipfile
 from ctypes import wintypes
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import (
@@ -129,6 +132,9 @@ from app.glass import (
     AURA_DECAY_HIGH,
     AURA_DECAY_MID,
     AURA_DRIFT_SPEED,
+    DEFAULT_NECTAR_PRIMARY,
+    DEFAULT_NECTAR_SECONDARY,
+    DEFAULT_NECTAR_TERTIARY,
     AlbumAuraState,
     LiquidGlassRenderer,
     extract_album_palette_and_wash,
@@ -137,6 +143,12 @@ from app.glass import (
 from app.icons import get_icon
 from app.services.audio_meter_service import AudioMeterService
 from app.services.clipboard_service import ClipboardService
+from app.services.context_service import (
+    IDLE_CONTEXT,
+    ActivityContext,
+    ContextService,
+    ContextualSuggestion,
+)
 from app.services.converter_service import SmartConverterService
 from app.services.download_monitor import DownloadMonitorService, DownloadProgress
 from app.services.gemini_service import GeminiService
@@ -146,7 +158,7 @@ from app.services.notification_service import NotificationItem, NotificationServ
 from app.services.pomodoro_service import PomodoroService
 from app.services.screenshot_service import ScreenshotService
 from app.services.shelf_ocr_service import ShelfOcrService
-from app.services.system_monitor import SystemMonitorService
+from app.services.system_monitor import SystemMonitorService, prettify_game_name
 from app.services.telemetry_service import ProcessTelemetry
 from app.services.updater_service import UpdateInfo, UpdaterService
 from app.services.weather_service import WeatherService
@@ -168,6 +180,8 @@ from app.themes import (
     normalize_theme_id,
 )
 from app.ui.compact_pill import (
+    ToastAction,
+    compute_toast_action_rects,
     paint_compact_pill_content,
     paint_fullscreen_micro,
     paint_orb_content,
@@ -234,6 +248,69 @@ _PIXEL_SHIFT_OFFSETS: tuple[tuple[int, int], ...] = (
     (-2, 1),
     (-1, 0),
 )
+
+_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+_ARCHIVE_EXTS: frozenset[str] = frozenset({".rar", ".7z", ".tar", ".gz"})
+_INSTALLER_EXTS: frozenset[str] = frozenset({".exe", ".msi", ".msix"})
+_MAX_ZIP_EXTRACT_FILES = 500
+_MAX_ZIP_EXTRACT_BYTES = 512 * 1024 * 1024
+
+
+def _extract_zip_safely(zip_path: Path) -> Optional[Path]:
+    """Extrae un archivo ZIP en una subcarpeta segura previniendo Zip Slip y zip-bombs."""
+    if not zip_path.exists() or not zip_path.is_file():
+        return None
+    target_dir = zip_path.parent / zip_path.stem
+    idx = 1
+    while target_dir.exists() and any(target_dir.iterdir()):
+        target_dir = zip_path.parent / f"{zip_path.stem}_{idx}"
+        idx += 1
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_root = target_dir.resolve()
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_ZIP_EXTRACT_FILES:
+                log.warning("ZIP excede límite de archivos (%s)", len(infos))
+                return None
+            total_uncompressed = 0
+            for info in infos:
+                total_uncompressed += max(0, int(info.file_size))
+                if total_uncompressed > _MAX_ZIP_EXTRACT_BYTES:
+                    log.warning("ZIP excede límite de tamaño descomprimido")
+                    return None
+                dest = (target_root / info.filename).resolve()
+                if dest != target_root and target_root not in dest.parents:
+                    log.warning("ZIP rechazado por ruta insegura (Zip Slip): %s", info.filename)
+                    return None
+            for info in infos:
+                dest = (target_root / info.filename).resolve()
+                if info.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+        return target_dir
+    except Exception as exc:
+        log.warning("Error extrayendo ZIP (%s): %s", zip_path, exc)
+        return None
+
+
+def _reveal_in_explorer(file_path: str) -> None:
+    try:
+        norm = os.path.normpath(str(file_path))
+        if os.path.isdir(norm):
+            subprocess.Popen(["explorer.exe", norm])
+        else:
+            subprocess.Popen(["explorer.exe", f"/select,{norm}"])
+    except Exception as exc:
+        log.debug("No se pudo revelar en Explorador (%s): %s", file_path, exc)
 
 
 class GlobalHotkeyFilter(QAbstractNativeEventFilter):
@@ -340,6 +417,8 @@ class IslandWindow(QWidget):
         self._music_aura_intensity = max(0, min(100, int(storage.get_setting("music_aura_intensity", 35))))
         self._fullscreen_behavior = str(storage.get_setting("fullscreen_behavior", "micro"))
         self._game_mode_action = str(storage.get_setting("game_mode_action", "suspend_hide"))
+        self._contextual_mode = bool(storage.get_setting("contextual_mode", True))
+        self._contextual_suggestions = bool(storage.get_setting("contextual_suggestions", True))
         self._gamepad_haptics = bool(storage.get_setting("gamepad_haptics", True))
         self._auto_close_launchers = bool(storage.get_setting("auto_close_launchers", False))
         self._otp_reader_enabled = bool(storage.get_setting("otp_reader_enabled", False))
@@ -382,6 +461,12 @@ class IslandWindow(QWidget):
         self._connected_controller_count = 0
         self._game_bar_over_paused_game = False
         self._active_game_name = ""
+        self._auto_gamer_from_game = False
+        self._game_session_started_mono = 0.0
+        self._current_context: ActivityContext = IDLE_CONTEXT
+        self._pending_todos_count = 0
+        self._last_own_screenshot_mono = 0.0
+        self._screenshot_editor = None
         self._active_download: Optional[DownloadProgress] = None
         self._oled_pixel_shift_idx = 0
         self._oled_pixel_shift: tuple[int, int] = (0, 0)
@@ -476,13 +561,13 @@ class IslandWindow(QWidget):
         self._lyric_fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._lyric_fade_anim.valueChanged.connect(self._on_lyric_fade_tick)
 
-        # Transición de colores de Aura del Álbum
-        self._aura_from_p = QColor(110, 74, 210)
-        self._aura_from_s = QColor(46, 155, 224)
-        self._aura_from_t = QColor(186, 86, 138)
-        self._aura_to_p = QColor(110, 74, 210)
-        self._aura_to_s = QColor(46, 155, 224)
-        self._aura_to_t = QColor(186, 86, 138)
+        # Transición de colores de Aura del Álbum (base Nectar Wine oscuro)
+        self._aura_from_p = QColor(DEFAULT_NECTAR_PRIMARY)
+        self._aura_from_s = QColor(DEFAULT_NECTAR_SECONDARY)
+        self._aura_from_t = QColor(DEFAULT_NECTAR_TERTIARY)
+        self._aura_to_p = QColor(DEFAULT_NECTAR_PRIMARY)
+        self._aura_to_s = QColor(DEFAULT_NECTAR_SECONDARY)
+        self._aura_to_t = QColor(DEFAULT_NECTAR_TERTIARY)
         self._aura_wash = None
         self._aura_anim = QVariantAnimation(self)
         self._aura_anim.setDuration(550)
@@ -506,6 +591,10 @@ class IslandWindow(QWidget):
         self._toast_subtitle: str = ""
         self._toast_category: str = "info"
         self._toast_badge: str = ""
+        self._toast_actions: list[ToastAction] = []
+        self._toast_hovered_idx: int = -1
+        self._toast_paused_remaining_ms: int = 0
+        self._toast_hover_paused: bool = False
         self._toast_started_mono: float = 0.0
         self._toast_duration_ms: int = 2800
         self._toast_banner_timer = QTimer(self)
@@ -552,6 +641,21 @@ class IslandWindow(QWidget):
         )
         self.audio_meter = AudioMeterService()
         self.sys_monitor = SystemMonitorService(self)
+        self.context_service = ContextService(
+            own_hwnd_provider=lambda: int(self.winId()) if self.isVisible() else 0,
+            state_provider=lambda: {
+                "pomodoro_running": self.pomodoro.is_running,
+                "pomodoro_enabled": self._modules.get("pomodoro", True),
+                "media_playing": self.media.snapshot.is_playing,
+                "can_suggest": not (
+                    self._gamer_isolated
+                    or self._gaming_mode_active
+                    or self._paused_for_game
+                    or self._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast")
+                ),
+            },
+            parent=self,
+        )
         self.telemetry = ProcessTelemetry()
         self.updater = UpdaterService(self)
         self._updater_silent_check = True
@@ -1312,6 +1416,10 @@ class IslandWindow(QWidget):
             "otp_diagnostic": self.otp_reader.get_diagnostic_snapshot(),
             "show_home_diagnostics": self._show_home_diagnostics,
             "on_show_home_diagnostics": self.set_show_home_diagnostics,
+            "contextual_mode": self._contextual_mode,
+            "on_contextual_mode": self.set_contextual_mode,
+            "contextual_suggestions": self._contextual_suggestions,
+            "on_contextual_suggestions": self.set_contextual_suggestions,
         }
 
     def open_settings_window(self, open_integrations: bool = False):
@@ -1418,6 +1526,10 @@ class IslandWindow(QWidget):
 
         self.sys_monitor.fullscreen_changed.connect(self._on_fullscreen_changed)
         self.sys_monitor.heavy_game_changed.connect(self._on_heavy_game_changed)
+        self.context_service.context_changed.connect(self._on_context_changed)
+        self.context_service.suggestion_ready.connect(self._on_contextual_suggestion)
+        self.context_service.configure(self._contextual_mode, self._contextual_suggestions)
+        self.context_service.start()
 
         self.game_tracker.gaming_mode_changed.connect(self._on_gaming_mode_changed)
         self.gamepad_monitor.combo_triggered.connect(self.toggle_game_bar)
@@ -1906,7 +2018,10 @@ class IslandWindow(QWidget):
         if self._game_bar_widget is not None:
             self._game_bar_widget.update_media(snap, self.media.artwork, self._oled_gaming_theme())
         if snap.source != self._last_media_source:
+            prev_src = self._last_media_source
             self._last_media_source = snap.source
+            if snap.source == "none" and prev_src != "none":
+                self._update_album_aura_from_art(None)
             self._animate_oled_mix()
             self._refresh_compact_geometry()
         self._update_pulse_rate()
@@ -1979,6 +2094,8 @@ class IslandWindow(QWidget):
     def _refresh_todos_widgets(self) -> None:
         done, total = self.storage.todo_counts()
         pending = max(0, total - done)
+        prev_pending = self._pending_todos_count
+        self._pending_todos_count = pending
         top_titles = [t["title"] for t in self.storage.list_todos("pending")[:2]]
         if self._hub_container is not None:
             self.home_tab.update_todos_summary(pending, done, top_titles)
@@ -1986,7 +2103,7 @@ class IslandWindow(QWidget):
         if self._minimal_hub is not None:
             self._minimal_hub.update_todos_summary()
             self._minimal_hub.refresh_todos()
-        if self._state == "compact":
+        if self._state == "compact" and (pending != prev_pending or True):
             self._refresh_compact_geometry()
             self.update()
 
@@ -2035,6 +2152,61 @@ class IslandWindow(QWidget):
             self._minimal_hub.set_recent_clip(self._recent_clip, animate=True)
         if self._state == "compact":
             self._trigger_clip_pulse()
+        if (
+            self._contextual_suggestions
+            and item.get("item_type") == "image"
+            and item.get("from_os_clipboard", False)
+            and not (self._gamer_isolated or self._gaming_mode_active or self._paused_for_game)
+            and (time.monotonic() - self._last_own_screenshot_mono) > 2.0
+            and int(item.get("width", 0) or 0) >= 120
+            and int(item.get("height", 0) or 0) >= 80
+        ):
+            img_path = str(item.get("image_path") or "")
+            if img_path and Path(img_path).exists():
+                self.show_toast(
+                    "Captura detectada",
+                    f"{item.get('width')}×{item.get('height')} px • Lista para editar",
+                    duration_ms=6000,
+                    category="screenshot",
+                    actions=[
+                        ToastAction("edit", "Editar", True, lambda p=img_path: self.open_screenshot_editor(p)),
+                        ToastAction("shelf", "Estante", False, lambda p=img_path: self._add_file_to_shelf_with_toast(p)),
+                    ],
+                )
+
+    def _add_file_to_shelf_with_toast(self, path: str) -> None:
+        if self._modules.get("shelf", True) and path and Path(path).exists():
+            self.shelf_ocr.add_files([path], temporary=True)
+            self.show_toast("Guardado en Estante", Path(path).name, duration_ms=2200, category="shelf")
+
+    def open_screenshot_editor(self, image_path: str) -> None:
+        """Abre el editor rápido de capturas (0 MB cuando se cierra)."""
+        from app.ui.screenshot_editor import ScreenshotEditorDialog
+
+        if not image_path or not Path(image_path).exists():
+            return
+        if self._screenshot_editor is not None:
+            try:
+                self._screenshot_editor.close()
+            except RuntimeError:
+                pass
+            self._screenshot_editor = None
+        if self._state in ("expanded", "quick_ask"):
+            self.collapse()
+        dlg = ScreenshotEditorDialog(image_path=image_path)
+        dlg.image_copied.connect(lambda _img: setattr(self, "_last_own_screenshot_mono", time.monotonic()))
+        dlg.image_saved.connect(self._on_editor_image_saved)
+        dlg.send_to_shelf.connect(self._add_file_to_shelf_with_toast)
+        dlg.closed.connect(lambda: setattr(self, "_screenshot_editor", None))
+        self._screenshot_editor = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_editor_image_saved(self, path: str, _img) -> None:
+        self._last_own_screenshot_mono = time.monotonic()
+        self._on_clipboard_changed()
+        self.show_toast("Captura editada", Path(path).name, duration_ms=2400, category="screenshot")
 
     def _expire_recent_clip(self) -> None:
         self._recent_clip = None
@@ -2106,11 +2278,24 @@ class IslandWindow(QWidget):
         self.hide()
 
     def _on_screenshot_done(self, path: str, _img) -> None:
+        self._last_own_screenshot_mono = time.monotonic()
         self._suppress_auto_collapse = False
         self.show()
         self._on_clipboard_changed()
         fname = path.replace("\\", "/").split("/")[-1]
-        self.show_toast("Captura guardada y copiada", fname)
+        if self._contextual_suggestions:
+            self.show_toast(
+                "Captura lista",
+                fname,
+                duration_ms=6000,
+                category="screenshot",
+                actions=[
+                    ToastAction("edit", "Editar", True, lambda p=path: self.open_screenshot_editor(p)),
+                    ToastAction("shelf", "Estante", False, lambda p=path: self._add_file_to_shelf_with_toast(p)),
+                ],
+            )
+        else:
+            self.show_toast("Captura guardada y copiada", fname, category="screenshot")
 
     def _on_screenshot_cancelled(self) -> None:
         self._suppress_auto_collapse = False
@@ -2624,9 +2809,72 @@ class IslandWindow(QWidget):
         self._configure_system_monitor()
 
     def set_game_mode_action(self, action: str) -> None:
-        self._game_mode_action = action if action in ("suspend_hide", "quit", "off") else "suspend_hide"
+        self._game_mode_action = (
+            action if action in ("suspend_hide", "gamer_hud", "quit", "off") else "suspend_hide"
+        )
         self.storage.set_setting("game_mode_action", self._game_mode_action)
         self._configure_system_monitor()
+
+    def set_contextual_mode(self, enabled: bool) -> None:
+        self._contextual_mode = bool(enabled)
+        self.storage.set_setting("contextual_mode", self._contextual_mode)
+        self.context_service.set_enabled(self._contextual_mode)
+        if not self._contextual_mode:
+            self._current_context = IDLE_CONTEXT
+        if self._state == "compact":
+            self._refresh_compact_geometry()
+            self.update()
+
+    def set_contextual_suggestions(self, enabled: bool) -> None:
+        self._contextual_suggestions = bool(enabled)
+        self.storage.set_setting("contextual_suggestions", self._contextual_suggestions)
+        self.context_service.set_suggestions_enabled(self._contextual_suggestions)
+
+    def _on_context_changed(self, ctx: object) -> None:
+        if not isinstance(ctx, ActivityContext):
+            return
+        self._current_context = ctx if self._contextual_mode else IDLE_CONTEXT
+        if self._state == "compact" and self.media.snapshot.source == "none" and not self.pomodoro.is_running:
+            self._refresh_compact_geometry()
+            self.update()
+
+    def _on_contextual_suggestion(self, sugg: object) -> None:
+        if not isinstance(sugg, ContextualSuggestion):
+            return
+        if not self._contextual_suggestions:
+            return
+        if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
+            return
+
+        def _accept() -> None:
+            if sugg.action_id == "start_pomodoro":
+                if self._modules.get("pomodoro", True):
+                    self.pomodoro.set_mode("focus")
+                    self.pomodoro.start()
+                    self.show_toast("Enfoque iniciado", "25:00 • ¡Tú puedes!", duration_ms=2200, category="context_focus")
+            elif sugg.action_id == "start_break":
+                if self._modules.get("pomodoro", True):
+                    self.pomodoro.set_mode("short_break")
+                    self.pomodoro.start()
+                    self.show_toast("Descanso iniciado", "5:00 • Estira y hidrátate", duration_ms=2200, category="context_break")
+            elif sugg.action_id == "pause_music":
+                if self.media.snapshot.is_playing:
+                    self.media.toggle_play_pause()
+                    self.show_toast("Música pausada", "Buena llamada", duration_ms=2000, category="music")
+
+        def _dismiss() -> None:
+            self.context_service.dismiss_suggestion(sugg.kind)
+
+        self.show_toast(
+            sugg.title,
+            sugg.subtitle,
+            duration_ms=7500,
+            category=sugg.category,
+            actions=[
+                ToastAction(sugg.action_id, sugg.primary_label, True, _accept),
+                ToastAction("dismiss", sugg.secondary_label, False, _dismiss),
+            ],
+        )
 
     def set_clipboard_limits(self, max_texts: int, max_images: int) -> None:
         applied_t, applied_i = self.clipboard.set_limits(max_texts, max_images)
@@ -2807,27 +3055,100 @@ class IslandWindow(QWidget):
     def _on_file_downloaded(self, file_path: str) -> None:
         if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
             return
-        if not self._modules.get("shelf", True):
-            return
-        added = self.shelf_ocr.add_files([file_path], temporary=True)
-        if added > 0:
-            name = os.path.basename(file_path)
-            self._clip_pulse = 1.0
-            self._clip_pulse_anim.stop()
-            self._clip_pulse_anim.start()
-            self.notifications.push_notification(
-                "Estante",
-                "Descarga guardada en Estante",
-                name,
-                category="shelf",
-                trigger_toast=False,
-            )
+        name = os.path.basename(file_path)
+        ext = Path(file_path).suffix.lower()
+        if self._modules.get("shelf", True):
+            added = self.shelf_ocr.add_files([file_path], temporary=True)
+            if added > 0:
+                self._clip_pulse = 1.0
+                self._clip_pulse_anim.stop()
+                self._clip_pulse_anim.start()
+                self.notifications.push_notification(
+                    "Estante",
+                    "Descarga guardada en Estante",
+                    name,
+                    category="shelf",
+                    trigger_toast=False,
+                )
+
+        if not self._contextual_suggestions:
             self.show_toast(
                 "Guardado en Estante",
                 name,
                 duration_ms=2600,
                 category="shelf",
                 badge_text="SHELF",
+            )
+            return
+
+        if ext in _IMAGE_EXTS:
+            self.show_toast(
+                "Imagen descargada",
+                name,
+                duration_ms=6500,
+                category="download",
+                actions=[
+                    ToastAction("edit", "Editar", True, lambda p=file_path: self.open_screenshot_editor(p)),
+                    ToastAction("reveal", "Carpeta", False, lambda p=file_path: _reveal_in_explorer(p)),
+                ],
+            )
+        elif ext == ".zip":
+            def _do_extract(p: str = file_path) -> None:
+                out_dir = _extract_zip_safely(Path(p))
+                if out_dir is not None:
+                    self.show_toast("ZIP extraído", out_dir.name, duration_ms=2800, category="download")
+                    _reveal_in_explorer(str(out_dir))
+                else:
+                    self.show_toast("No se pudo extraer", Path(p).name, duration_ms=2600, category="alert")
+
+            self.show_toast(
+                "Archivo ZIP listo",
+                name,
+                duration_ms=6500,
+                category="download",
+                actions=[
+                    ToastAction("extract", "Extraer", True, _do_extract),
+                    ToastAction("reveal", "Carpeta", False, lambda p=file_path: _reveal_in_explorer(p)),
+                ],
+            )
+        elif ext in _ARCHIVE_EXTS:
+            self.show_toast(
+                "Archivo comprimido listo",
+                name,
+                duration_ms=6500,
+                category="download",
+                actions=[
+                    ToastAction("reveal", "Carpeta", True, lambda p=file_path: _reveal_in_explorer(p)),
+                    ToastAction("shelf", "Estante", False, lambda: self.expand("shelf")),
+                ],
+            )
+        elif ext in _INSTALLER_EXTS:
+            self.show_toast(
+                "Instalador descargado",
+                name,
+                duration_ms=6500,
+                category="download",
+                actions=[
+                    ToastAction("reveal", "Carpeta", True, lambda p=file_path: _reveal_in_explorer(p)),
+                    ToastAction("shelf", "Estante", False, lambda: self.expand("shelf")),
+                ],
+            )
+        else:
+            def _open_file(p: str = file_path) -> None:
+                try:
+                    os.startfile(p)
+                except OSError:
+                    _reveal_in_explorer(p)
+
+            self.show_toast(
+                "Descarga completada",
+                name,
+                duration_ms=6500,
+                category="download",
+                actions=[
+                    ToastAction("open", "Abrir", True, _open_file),
+                    ToastAction("reveal", "Carpeta", False, lambda p=file_path: _reveal_in_explorer(p)),
+                ],
             )
 
     def _on_launch_game(self, entry: object) -> None:
@@ -2867,6 +3188,7 @@ class IslandWindow(QWidget):
         close_launchers_for_game(self._pending_launcher_game, self.sys_monitor.active_game_path)
 
     def _on_heavy_game_changed(self, active: bool, exe_name: str) -> None:
+        pretty_name = prettify_game_name(exe_name, self.sys_monitor.active_game_path) if active else ""
         if active:
             self._schedule_launcher_close(exe_name)
         elif not self._gaming_mode_active:
@@ -2874,11 +3196,30 @@ class IslandWindow(QWidget):
         if self._game_mode_action == "off":
             return
         if active:
-            log.info("Juego pesado o sin bordes detectado (%s) -> acción %s", exe_name, self._game_mode_action)
+            log.info("Juego pesado o sin bordes detectado (%s -> %s) -> acción %s", exe_name, pretty_name, self._game_mode_action)
             if self._game_mode_action == "quit":
                 self.request_quit.emit()
                 return
+            if self._game_mode_action == "gamer_hud":
+                self._auto_gamer_from_game = True
+                self._game_session_started_mono = time.monotonic()
+                self._on_gaming_mode_changed(True, pretty_name)
+                self.show_toast(
+                    f"Modo Gamer · {pretty_name}",
+                    "Recursos aislados • Pulsa Guide o clic para HUD",
+                    duration_ms=2600,
+                    category="gamer",
+                    badge_text="GAMER",
+                )
+                return
             if not self._paused_for_game:
+                self._auto_gamer_from_game = True
+                self._game_session_started_mono = time.monotonic()
+                self._gaming_mode_active = True
+                self._gamer_hub_mode = True
+                self._active_game_name = pretty_name
+                self.vram_guard.set_active(True)
+                self.context_service.set_suspended(True)
                 self._paused_for_game = True
                 self._game_bar_over_paused_game = False
                 self._morph_anim.stop()
@@ -2900,9 +3241,36 @@ class IslandWindow(QWidget):
                 self.hide()
                 self.telemetry.trim_memory()
         else:
+            if self._game_mode_action == "gamer_hud" and self._auto_gamer_from_game:
+                dur_min = int((time.monotonic() - self._game_session_started_mono) // 60) if self._game_session_started_mono > 0 else 0
+                prev_game = self._active_game_name
+                self._auto_gamer_from_game = False
+                self._game_session_started_mono = 0.0
+                self._on_gaming_mode_changed(False, "")
+                if dur_min >= 1:
+                    self.show_toast(
+                        "Modo Gamer finalizado",
+                        f"{prev_game} • {dur_min} min",
+                        duration_ms=2800,
+                        category="gamepad",
+                    )
+                return
             if self._paused_for_game:
+                dur_min = int((time.monotonic() - self._game_session_started_mono) // 60) if self._game_session_started_mono > 0 else 0
+                prev_game = self._active_game_name
                 self._paused_for_game = False
                 self._game_bar_over_paused_game = False
+                if self._auto_gamer_from_game:
+                    self._auto_gamer_from_game = False
+                    self._game_session_started_mono = 0.0
+                    self._gaming_mode_active = False
+                    self._gamer_hub_mode = self._connected_controller_count > 0
+                    self._active_game_name = ""
+                    self.vram_guard.set_active(False)
+                    self.context_service.set_suspended(False)
+                    self._glass.clear()
+                    self._glass.set_album_aura(self._aura_to_p, self._aura_to_s, self._aura_wash, tertiary=self._aura_to_t)
+                    self._apply_theme_everywhere()
                 self.media.set_game_suspended(False)
                 self._sync_gamer_isolation()
                 self._schedule_next_minute_tick()
@@ -2912,8 +3280,16 @@ class IslandWindow(QWidget):
                         self.home_tab._clock_timer.start()
                 self.show()
                 self._position_window_for_state(self._state if self._state in ("compact", "orb") else "compact", snap_rect=True)
+                self._sync_gaming_opacity()
                 self._update_pulse_rate()
                 self.update()
+                if dur_min >= 1 and prev_game:
+                    self.show_toast(
+                        "Modo Gamer finalizado",
+                        f"{prev_game} • {dur_min} min",
+                        duration_ms=2800,
+                        category="gamepad",
+                    )
 
     def set_notch_mode(self, notch: bool) -> None:
         self._is_notch_mode = bool(notch)
@@ -3110,6 +3486,14 @@ class IslandWindow(QWidget):
         has_weather = bool(
             self._modules["weather"] and self.weather.current_weather and "temp" in self.weather.current_weather
         )
+        ctx_active = bool(self._contextual_mode and self._current_context.kind != "idle" and self._current_context.label)
+        if ctx_active:
+            f_ctx = QFont("Segoe UI", 11)
+            f_ctx.setPixelSize(max(9, int(round(11 * self._font_scale))))
+            f_ctx.setWeight(QFont.Weight.DemiBold)
+            lbl_w = min(92, int(math.ceil(QFontMetricsF(f_ctx, self).horizontalAdvance(self._current_context.label))) + 30)
+            base_w = lbl_w + 68 + (52 if has_weather else 0) + (12 if self.notifications.unread_count > 0 else 0)
+            return max(COMPACT_IDLE_W, min(268, ((base_w + 3) // 4) * 4))
         return COMPACT_IDLE_W if has_weather else 84
 
     def _stage_size(self) -> tuple[int, int]:
@@ -3290,7 +3674,12 @@ class IslandWindow(QWidget):
         elif state == "vram_alert":
             pw, ph = VRAM_ALERT_W, VRAM_ALERT_H + top_pad
         elif state == "toast":
-            pw, ph = TOAST_PILL_W, TOAST_PILL_H
+            if len(self._toast_actions) >= 2:
+                pw, ph = 484, TOAST_PILL_H
+            elif len(self._toast_actions) == 1:
+                pw, ph = 464, TOAST_PILL_H
+            else:
+                pw, ph = TOAST_PILL_W, TOAST_PILL_H
         elif state == "orb":
             pw, ph = ORB_DIAMETER, ORB_DIAMETER
         elif state == "fullscreen_micro":
@@ -3498,9 +3887,10 @@ class IslandWindow(QWidget):
         duration_ms: int = 2800,
         category: str = "info",
         badge_text: str = "",
+        actions: Optional[list[ToastAction]] = None,
     ) -> None:
         cat = category or "info"
-        if (self._gamer_isolated or self._gaming_mode_active) and cat not in ("gamepad", "display", "vram"):
+        if (self._gamer_isolated or self._gaming_mode_active) and cat not in ("gamepad", "gamer", "display", "vram"):
             return
         if self._paused_for_game or self._state in ("game_bar", "vram_alert"):
             return
@@ -3520,6 +3910,10 @@ class IslandWindow(QWidget):
         self._toast_subtitle = subtitle
         self._toast_category = cat
         self._toast_badge = badge_text or ""
+        self._toast_actions = list(actions) if actions else []
+        self._toast_hovered_idx = -1
+        self._toast_hover_paused = False
+        self._toast_paused_remaining_ms = 0
         self._toast_started_mono = time.monotonic()
         self._toast_duration_ms = max(1, int(duration_ms))
 
@@ -3541,6 +3935,10 @@ class IslandWindow(QWidget):
 
     def _end_toast(self) -> None:
         if self._state == "toast":
+            self._toast_actions = []
+            self._toast_hovered_idx = -1
+            self._toast_hover_paused = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
             self.collapse()
 
     def _maybe_start_overlap_fade(self) -> None:
@@ -4042,6 +4440,7 @@ class IslandWindow(QWidget):
             self.otp_reader.set_suspended(True)
             self.download_monitor.set_game_suspended(True)
             self.clipboard.set_suspended(True)
+            self.context_service.set_suspended(True)
             self.audio_meter.release()
             if defer_trim:
                 QTimer.singleShot(320, self, _do_trim)
@@ -4054,6 +4453,7 @@ class IslandWindow(QWidget):
             self.otp_reader.set_suspended(False)
             self.download_monitor.set_game_suspended(False)
             self.clipboard.set_suspended(not self._modules.get("clipboard", True))
+            self.context_service.set_suspended(False)
             self._schedule_next_minute_tick()
             self._update_pulse_rate()
         elif want and force_trim:
@@ -4664,6 +5064,13 @@ class IslandWindow(QWidget):
 
     def enterEvent(self, event) -> None:
         self._capture_external_foreground_hwnd()
+        if self._state == "toast" and self._toast_actions:
+            if self._toast_timer.isActive():
+                self._toast_paused_remaining_ms = max(1800, self._toast_timer.remainingTime())
+                self._toast_timer.stop()
+                self._toast_hover_paused = True
+            super().enterEvent(event)
+            return
         if self._gaming_mode_active:
             super().enterEvent(event)
             return
@@ -4686,6 +5093,15 @@ class IslandWindow(QWidget):
 
     def leaveEvent(self, event) -> None:
         self._hover_timer.stop()
+        if self._state == "toast" and self._toast_hover_paused:
+            self._toast_hover_paused = False
+            self._toast_hovered_idx = -1
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            rem = max(1500, self._toast_paused_remaining_ms)
+            self._toast_started_mono = time.monotonic()
+            self._toast_duration_ms = rem
+            self._toast_timer.start(rem)
+            self.update()
         if self._state in ("compact", "orb"):
             self._hover_glow_anim.stop()
             self._hover_glow_anim.setStartValue(self._glass._hover_glow)
@@ -4821,6 +5237,14 @@ class IslandWindow(QWidget):
         super().contextMenuEvent(event)
 
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton and self._state == "toast":
+            self._toast_timer.stop()
+            self._toast_actions = []
+            self._toast_hovered_idx = -1
+            self._toast_hover_paused = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.collapse()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             if event.modifiers() & Qt.KeyboardModifier.AltModifier:
                 self._drag_active = True
@@ -4839,6 +5263,28 @@ class IslandWindow(QWidget):
                     self._toast_timer.stop()
                     self.collapse()
                 return
+            if self._state == "toast" and self._toast_actions:
+                rects = compute_toast_action_rects(self._current_rect, self._toast_actions, self._font_scale)
+                pos = event.position()
+                chosen: Optional[ToastAction] = None
+                for act, a_rect in zip(self._toast_actions, rects):
+                    if a_rect.contains(pos):
+                        chosen = act
+                        break
+                if chosen is None and self._toast_actions[0].primary:
+                    chosen = self._toast_actions[0]
+                if chosen is not None:
+                    cb = chosen.callback
+                    self._toast_timer.stop()
+                    self._toast_actions = []
+                    self._toast_hovered_idx = -1
+                    self._toast_hover_paused = False
+                    self.setCursor(Qt.CursorShape.ArrowCursor)
+                    if cb is not None:
+                        cb()
+                    if self._state == "toast":
+                        self.collapse()
+                    return
             if self._state in ("compact", "toast"):
                 if self._state == "compact" and self.media.snapshot.source != "none":
                     cover_zone = QRectF(
@@ -4850,6 +5296,22 @@ class IslandWindow(QWidget):
                     if cover_zone.contains(event.position()):
                         self.focus_media_app()
                         return
+                elif (
+                    self._state == "compact"
+                    and self.media.snapshot.source == "none"
+                    and not (self._modules.get("pomodoro", True) and self.pomodoro.is_running)
+                    and event.position().x() <= self._current_rect.left() + 86.0
+                ):
+                    ctx_kind = self._current_context.kind if self._contextual_mode else "idle"
+                    if ctx_kind in ("study", "coding") and self._modules.get("pomodoro", True):
+                        self.expand("pomodoro")
+                        return
+                    if ctx_kind in ("creative", "writing") and self._modules.get("shelf", True):
+                        self.expand("shelf")
+                        return
+                    if ctx_kind == "idle" and self._pending_todos_count > 0:
+                        self.expand("todos")
+                        return
                 self.expand()
                 return
         super().mousePressEvent(event)
@@ -4859,6 +5321,19 @@ class IslandWindow(QWidget):
             dx = int(event.globalPosition().x()) - self._drag_start_x
             self._x_offset = self._drag_start_offset + dx
             self._position_window_for_state(self._state, snap_rect=True)
+            return
+        if self._state == "toast" and self._toast_actions:
+            rects = compute_toast_action_rects(self._current_rect, self._toast_actions, self._font_scale)
+            pos = event.position()
+            hov = -1
+            for idx, a_rect in enumerate(rects):
+                if a_rect.contains(pos):
+                    hov = idx
+                    break
+            if hov != self._toast_hovered_idx:
+                self._toast_hovered_idx = hov
+                self.setCursor(Qt.CursorShape.PointingHandCursor if hov >= 0 else Qt.CursorShape.ArrowCursor)
+                self.update()
             return
         super().mouseMoveEvent(event)
 
@@ -5008,6 +5483,12 @@ class IslandWindow(QWidget):
             audio_bands=self._audio_bands,
             beat_energy=self._audio_beat,
             audio_intensity=self._music_aura_intensity / 100.0,
+            toast_actions=self._toast_actions if toast_t else None,
+            toast_hovered_idx=self._toast_hovered_idx if toast_t else -1,
+            context_label=self._current_context.label if self._contextual_mode else "",
+            context_icon=self._current_context.icon_name if self._contextual_mode else "",
+            context_accent=self._current_context.accent_hex if self._contextual_mode else "",
+            pending_todos=self._pending_todos_count,
         )
         p.restore()
 
@@ -5471,10 +5952,15 @@ class IslandWindow(QWidget):
                 ov.deleteLater()
 
             _safe_call("perf_overlay.close", _close_ov)
+        if self._screenshot_editor is not None:
+            ed = self._screenshot_editor
+            self._screenshot_editor = None
+            _safe_call("screenshot_editor.close", ed.close)
         if self._settings_window is not None:
             sw = self._settings_window
             self._settings_window = None
             _safe_call("settings_window.close", sw.close)
+        _safe_call("context_service.stop", self.context_service.stop)
         _safe_call("pomodoro.shutdown", self.pomodoro.shutdown)
         _safe_call("clipboard.shutdown", self.clipboard.shutdown)
         _safe_call("screenshot.shutdown", self.screenshot.shutdown)

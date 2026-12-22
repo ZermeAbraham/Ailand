@@ -238,6 +238,10 @@ class SettingsWindow(QWidget):
         on_test_otp_demo: Optional[Callable[[], None]] = None,
         show_home_diagnostics: bool = True,
         on_show_home_diagnostics: Optional[Callable[[bool], None]] = None,
+        contextual_mode: bool = True,
+        on_contextual_mode: Optional[Callable[[bool], None]] = None,
+        contextual_suggestions: bool = True,
+        on_contextual_suggestions: Optional[Callable[[bool], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -327,6 +331,10 @@ class SettingsWindow(QWidget):
             on_test_otp_demo=on_test_otp_demo,
             show_home_diagnostics=show_home_diagnostics,
             on_show_home_diagnostics=on_show_home_diagnostics,
+            contextual_mode=contextual_mode,
+            on_contextual_mode=on_contextual_mode,
+            contextual_suggestions=contextual_suggestions,
+            on_contextual_suggestions=on_contextual_suggestions,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)

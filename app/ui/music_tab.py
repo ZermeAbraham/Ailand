@@ -70,7 +70,7 @@ class SyncedLyricsWidget(QWidget):
         self._scroll_y = 0.0
         self._line_height = 42.0
         self._theme: Optional[ThemeSpec] = None
-        self._aura_primary = QColor("#C084FC")
+        self._aura_primary = QColor("#E0526D")
         self.setMinimumHeight(240)
         self.setMouseTracking(True)
 
@@ -292,8 +292,8 @@ class MusicTab(QWidget):
         self._current_art: Optional[QImage] = None
         self._raw_title = "Sin reproducción"
         self._theme: Optional[ThemeSpec] = None
-        self._aura_primary = QColor("#C084FC")
-        self._aura_secondary = QColor("#38BDF8")
+        self._aura_primary = QColor("#E0526D")
+        self._aura_secondary = QColor("#661026")
 
         root = QHBoxLayout(self)
         root.setContentsMargins(6, 4, 6, 4)
@@ -618,7 +618,7 @@ class MusicTab(QWidget):
             self.cover_lbl.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=is_dark)
             self.lyrics_widget.set_aura_color(self._aura_primary)
         else:
-            acc = parse_css_color(theme.accent, "#C084FC")
+            acc = parse_css_color(theme.accent, "#E0526D")
             self.cover_lbl.set_aura_colors(acc, acc.darker(135), is_dark=is_dark)
             self.lyrics_widget.set_aura_color(acc)
         self._refresh_cover_pixmap()
@@ -639,7 +639,7 @@ class MusicTab(QWidget):
         if theme.is_album_aura:
             self.cover_lbl.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=theme.is_dark)
         else:
-            acc = parse_css_color(theme.accent, "#C084FC")
+            acc = parse_css_color(theme.accent, "#E0526D")
             self.cover_lbl.set_aura_colors(acc, acc.darker(135), is_dark=theme.is_dark)
 
         art_key = artwork.cacheKey() if (artwork is not None and not artwork.isNull()) else None

@@ -197,8 +197,8 @@ class HomeTab(QWidget):
         self._on_clip_to_shelf = on_clip_to_shelf
         self._on_focus_media_app = on_focus_media_app
         self._theme: Optional[ThemeSpec] = None
-        self._aura_primary = QColor("#C084FC")
-        self._aura_secondary = QColor("#38BDF8")
+        self._aura_primary = QColor("#E0526D")
+        self._aura_secondary = QColor("#661026")
         self._last_conv: Optional[ConversionResult] = None
         self._recent_clip: Optional[dict] = None
         self._clip_anim: Optional[QVariantAnimation] = None

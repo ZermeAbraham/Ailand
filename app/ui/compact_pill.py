@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRadialGradient,
+)
 
 from app.icons import draw_icon_pixmap, wmo_to_icon_name
 from app.services.media_service import MediaSnapshot
@@ -262,6 +274,50 @@ def paint_fullscreen_micro(
     painter.restore()
 
 
+@dataclass(frozen=True)
+class ToastAction:
+    """Botón de acción discreto dentro de una notificación toast."""
+
+    id: str
+    label: str
+    primary: bool = True
+    callback: Optional[Callable[[], None]] = None
+
+
+def _is_light_color(col: QColor) -> bool:
+    lum = (0.299 * col.red() + 0.587 * col.green() + 0.114 * col.blue()) / 255.0
+    return lum >= 0.58
+
+
+def compute_toast_action_rects(
+    pill_rect: QRectF,
+    actions: Sequence[ToastAction],
+    font_scale: float = 1.0,
+) -> list[QRectF]:
+    """Calcula rectángulos alineados a la derecha para los botones de acción del toast."""
+    if not actions:
+        return []
+    inner = pill_rect.adjusted(12.0, 4.0, -12.0, -4.0)
+    f = QFont("Segoe UI", 11)
+    f.setPixelSize(_fs(11, font_scale))
+    f.setBold(True)
+    fm = QFontMetricsF(f)
+
+    bh = 26.0
+    gap = 6.0
+    by = inner.center().y() - bh / 2.0
+    widths = [max(44.0, math.ceil(fm.horizontalAdvance(a.label)) + 20.0) for a in actions]
+
+    rects: list[QRectF] = []
+    right_x = inner.right()
+    for w in reversed(widths):
+        x = right_x - w
+        rects.append(QRectF(x, by, w, bh))
+        right_x = x - gap
+    rects.reverse()
+    return rects
+
+
 _TOAST_CATEGORY_STYLE: dict[str, tuple[str, str]] = {
     "bluetooth": ("#38BDF8", "bluetooth"),
     "gamepad": ("#22C55E", "gamepad"),
@@ -270,11 +326,18 @@ _TOAST_CATEGORY_STYLE: dict[str, tuple[str, str]] = {
     "tv": ("#A855F7", "tv"),
     "alert": ("#F59E0B", "alert"),
     "warning": ("#EF4444", "alert"),
-    "music": ("#C084FC", "music"),
+    "music": ("#E0526D", "music"),
     "clipboard": ("#5AC8FA", "clipboard"),
     "otp": ("#F59E0B", "clipboard"),
     "shelf": ("#34D399", "shelf"),
-    "info": ("#5AC8FA", "bell"),
+    "screenshot": ("#E0526D", "screenshot"),
+    "download": ("#34D399", "download"),
+    "context_focus": ("#E0526D", "pomodoro"),
+    "context_break": ("#6FCF97", "coffee"),
+    "context_meeting": ("#F59E0B", "video"),
+    "context_study": ("#E0526D", "book"),
+    "context_code": ("#6BA4C8", "code"),
+    "info": ("#E0526D", "bell"),
 }
 
 
@@ -316,17 +379,23 @@ def paint_compact_pill_content(
     audio_bands: Optional[tuple[float, ...] | list[float]] = None,
     beat_energy: float = 0.0,
     audio_intensity: float = 0.35,
+    toast_actions: Optional[Sequence[ToastAction]] = None,
+    toast_hovered_idx: int = -1,
+    context_label: str = "",
+    context_icon: str = "",
+    context_accent: str = "",
+    pending_todos: int = 0,
 ) -> None:
     """Dibuja el contenido nítido dentro de la píldora compacta, letras estilo Nusa o Toast Peek."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-    pad_x = 12.0
+    pad_x = 10.0 if (pill_rect.width() <= 130.0 and not toast_title) else 12.0
     inner = pill_rect.adjusted(pad_x, 4.0, -pad_x, -4.0)
     text_primary = parse_css_color(theme.text_primary, "#FFFFFF")
     text_secondary = parse_css_color(theme.text_secondary, "#CBD5E1")
-    accent = parse_css_color(theme.accent, "#C084FC")
+    accent = parse_css_color(theme.accent, "#E0526D")
 
     # Modo Drag-Over al arrastrar archivos sobre la píldora (fondo oscuro + foco de color sin líneas punteadas)
     if drag_hover:
@@ -403,7 +472,30 @@ def paint_compact_pill_content(
 
         right_badge_w = 0.0
         clean_badge = (toast_badge or "").strip()
-        if clean_badge:
+        if toast_actions:
+            act_rects = compute_toast_action_rects(pill_rect, toast_actions, font_scale)
+            f_act = QFont("Segoe UI", 11)
+            f_act.setPixelSize(_fs(11, font_scale))
+            f_act.setBold(True)
+            painter.setFont(f_act)
+            for idx, (act, a_rect) in enumerate(zip(toast_actions, act_rects)):
+                is_hov = idx == toast_hovered_idx
+                if act.primary:
+                    fill_col = cat_col.lighter(118) if is_hov else QColor(cat_col)
+                    fill_col.setAlpha(235 if is_hov else 210)
+                    painter.setPen(QPen(cat_col.lighter(140), 1.0))
+                    painter.setBrush(fill_col)
+                    painter.drawRoundedRect(a_rect, a_rect.height() / 2.0, a_rect.height() / 2.0)
+                    painter.setPen(QColor("#090B10") if _is_light_color(fill_col) else QColor("#FFFFFF"))
+                else:
+                    painter.setPen(QPen(QColor(255, 255, 255, 92 if is_hov else 54), 1.0))
+                    painter.setBrush(QColor(255, 255, 255, 38 if is_hov else 18))
+                    painter.drawRoundedRect(a_rect, a_rect.height() / 2.0, a_rect.height() / 2.0)
+                    painter.setPen(QColor("#F8FAFC"))
+                painter.drawText(a_rect, Qt.AlignmentFlag.AlignCenter, act.label)
+            if act_rects:
+                right_badge_w = max(0.0, inner.right() - act_rects[0].left()) + 8.0
+        elif clean_badge:
             is_otp_action = (toast_category or "").lower() == "otp"
             f_b = QFont("Segoe UI", 11 if is_otp_action else 10)
             f_b.setPixelSize(_fs(11 if is_otp_action else 10, font_scale))
@@ -597,7 +689,7 @@ def paint_compact_pill_content(
         painter.restore()
         return
 
-    # ── Modo Ultra-Compacto en Reposo (hora + clima si aplica) ──
+    # ── Modo Compacto en Reposo Contextual (badge/gema vino + hora + clima) ──
     if media.source == "none" and not pomo_running:
         cy = inner.center().y()
         cp = max(0.0, min(1.0, float(clip_pulse)))
@@ -622,40 +714,100 @@ def paint_compact_pill_content(
         time_w = float(fm.horizontalAdvance(now_str) + 2)
 
         has_weather = bool(weather and "temp" in weather)
-        dot_offset = 0.0
+        ctx_clean = (context_label or "").strip()
+        left_cluster_w = 0.0
+
         if gaming_mode:
             dot_x = inner.left() + 3.0 if has_weather else (inner.center().x() - (time_w + 10.0) / 2.0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#C2591A"))
             painter.drawEllipse(QRectF(dot_x, cy - 2.5, 5.0, 5.0))
-            dot_offset = 10.0
+            left_cluster_w = 11.0
+        elif ctx_clean:
+            ctx_col = parse_css_color(context_accent or accent.name(), "#E0526D")
+            f_ctx = QFont("Segoe UI", 11)
+            f_ctx.setPixelSize(_fs(11, font_scale))
+            f_ctx.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(f_ctx)
+            lbl_w = float(painter.fontMetrics().horizontalAdvance(ctx_clean))
+            chip_w = min(92.0, 22.0 + lbl_w + 8.0)
+            chip_h = 20.0
+            chip_r = QRectF(inner.left(), cy - chip_h / 2.0, chip_w, chip_h)
+            painter.setPen(QPen(QColor(ctx_col.red(), ctx_col.green(), ctx_col.blue(), 110), 1.0))
+            painter.setBrush(QColor(ctx_col.red(), ctx_col.green(), ctx_col.blue(), 36))
+            painter.drawRoundedRect(chip_r, chip_h / 2.0, chip_h / 2.0)
+            ico_px = draw_icon_pixmap(context_icon or "book", size=12, color=ctx_col.lighter(135).name())
+            painter.drawPixmap(int(chip_r.left() + 6.0), int(cy - 6.0), ico_px)
+            painter.setPen(QColor("#F8FAFC"))
+            txt_r = QRectF(chip_r.left() + 21.0, chip_r.top(), max(12.0, chip_r.width() - 26.0), chip_h)
+            elided_ctx = painter.fontMetrics().elidedText(ctx_clean, Qt.TextElideMode.ElideRight, int(txt_r.width()))
+            painter.drawText(txt_r, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_ctx)
+            left_cluster_w = chip_w + 8.0
+            painter.setFont(f_t)
+        elif pending_todos > 0:
+            wine_col = parse_css_color(accent.name(), "#E0526D")
+            count_txt = str(pending_todos) if pending_todos <= 9 else "9+"
+            badge_d = 16.0
+            badge_r = QRectF(inner.left(), cy - badge_d / 2.0, badge_d, badge_d)
+            painter.setPen(QPen(QColor(wine_col.red(), wine_col.green(), wine_col.blue(), 135), 1.0))
+            painter.setBrush(QColor(wine_col.red(), wine_col.green(), wine_col.blue(), 52))
+            painter.drawEllipse(badge_r)
+            f_cnt = QFont("Segoe UI", 9)
+            f_cnt.setPixelSize(9)
+            f_cnt.setBold(True)
+            painter.setFont(f_cnt)
+            painter.setPen(QColor("#FFFFFF"))
+            painter.drawText(badge_r, Qt.AlignmentFlag.AlignCenter, count_txt)
+            left_cluster_w = 19.0
+            painter.setFont(f_t)
+        else:
+            gem_col = parse_css_color(accent.name(), "#E0526D")
+            gx = inner.left() + 5.5
+            halo = QRadialGradient(QPointF(gx, cy), 8.0)
+            halo.setColorAt(0.0, QColor(gem_col.red(), gem_col.green(), gem_col.blue(), 115))
+            halo.setColorAt(1.0, QColor(gem_col.red(), gem_col.green(), gem_col.blue(), 0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(halo)
+            painter.drawEllipse(QPointF(gx, cy), 8.0, 8.0)
+            painter.setBrush(gem_col.lighter(115))
+            painter.drawEllipse(QRectF(gx - 2.6, cy - 2.6, 5.2, 5.2))
+            left_cluster_w = 13.0
 
-        painter.setPen(text_primary)
+        right_w = 0.0
+        if unread_notifs > 0:
+            nd_x = inner.right() - 6.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.warning))
+            painter.drawEllipse(QRectF(nd_x - 3.0, cy - 3.0, 6.0, 6.0))
+            right_w += 11.0
+
         if has_weather:
-            time_x = inner.left() + 2.0 + dot_offset
-            painter.drawText(
-                QRectF(time_x, inner.top(), time_w, inner.height()),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                now_str,
-            )
             temp_str = f"{weather['temp']}°"
             tw = float(fm.horizontalAdvance(temp_str) + 2)
             icon_name = wmo_to_icon_name(int(weather.get("code", 0)), bool(weather.get("is_day", True)))
-            icon_px = draw_icon_pixmap(icon_name, size=15, color=theme.text_primary)
-            rx = inner.right() - tw - 18.0
-            painter.drawPixmap(int(rx), int(cy - 7.5), icon_px)
+            icon_px = draw_icon_pixmap(icon_name, size=14, color=theme.text_primary)
+            rx = inner.right() - right_w - tw - 17.0
+            painter.drawPixmap(int(rx), int(cy - 7.0), icon_px)
+            painter.setPen(text_primary)
             painter.drawText(
-                QRectF(rx + 18.0, inner.top(), tw, inner.height()),
+                QRectF(rx + 17.0, inner.top(), tw, inner.height()),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 temp_str,
             )
+            right_w += tw + 22.0
+
+        painter.setPen(text_primary)
+        avail_left = inner.left() + left_cluster_w
+        avail_right = inner.right() - right_w
+        if avail_right - avail_left >= time_w:
+            tx = (avail_left + avail_right - time_w) * 0.5
         else:
-            tx = inner.center().x() - time_w / 2.0 + (dot_offset * 0.5)
-            painter.drawText(
-                QRectF(tx, inner.top(), time_w, inner.height()),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter,
-                now_str,
-            )
+            tx = avail_left
+        painter.drawText(
+            QRectF(tx, inner.top(), time_w, inner.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter,
+            now_str,
+        )
 
         painter.restore()
         return

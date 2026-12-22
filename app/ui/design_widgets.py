@@ -146,8 +146,8 @@ class AuraCoverWidget(QWidget):
         total = self._cover_size + self._glow_pad * 2
         self.setFixedSize(total, total)
         self._pixmap: Optional[QPixmap] = None
-        self._primary = QColor("#C084FC")
-        self._secondary = QColor("#38BDF8")
+        self._primary = QColor("#E0526D")
+        self._secondary = QColor("#661026")
         self._is_dark = True
         self._glow_strength = 1.0
 

@@ -152,8 +152,8 @@ class GamerHubWidget(QWidget):
 
         self._theme: Optional[ThemeSpec] = None
         self._is_playing = False
-        self._aura_primary = QColor("#C084FC")
-        self._aura_secondary = QColor("#38BDF8")
+        self._aura_primary = QColor("#E0526D")
+        self._aura_secondary = QColor("#661026")
         self._current_tab = "perf"
         self._focus_idx = 0
         self._game_name = ""
