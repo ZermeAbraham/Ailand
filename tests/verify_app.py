@@ -1118,7 +1118,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
 
         island._maybe_start_overlap_fade = _spy_overlap
         island.expand("home")
-        assert island._morph_anim.duration() <= 210
+        assert island._morph_anim.duration() <= 280
         assert island.geometry() == stage_geom
         for _ in range(25):
             QApplication.processEvents()
@@ -2964,7 +2964,7 @@ def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
     from app.ui.island_window import IslandWindow
     from modules.gamepad_monitor import _XINPUT_GAMEPAD, _parse_xinput_state, parse_dualsense_report
 
-    assert APP_VERSION == "4.3.2"
+    assert APP_VERSION == "4.3.3"
     assert (MINIMAL_HUB_W, MINIMAL_HUB_H) == (524, 188)
     assert (GAME_BAR_W, GAME_BAR_H) == (740, 348)
     assert len(THEMES) == 6
@@ -3282,6 +3282,135 @@ def test_v432_otp_colors_and_http(tmp_dir: Path) -> None:
     print("[PASS] v4.3.2 OTP Windows, parse_css_color, iconos expandidos luminosos y http max_bytes")
 
 
+def test_v433_instant_otp_and_smooth_ui(tmp_dir: Path) -> None:
+    import select as _select
+    from PySide6.QtWidgets import QPushButton
+    from app.icons import get_icon
+    from app.services.lyrics_service import LyricLine
+    from app.themes import get_theme
+    from app.ui.motion import SlidingNavCapsule
+    from app.ui.music_tab import MusicTab, SyncedLyricsWidget
+    from modules.otp_reader import ImapOtpWatcher, OtpReader
+
+    # 1) SyncedLyricsWidget no crashea con exponentes complejos (dist_norm > 1.0)
+    lw = SyncedLyricsWidget()
+    lw.resize(420, 260)
+    lines = [LyricLine(time_ms=i * 2000, text=f"Verso de prueba número {i}") for i in range(30)]
+    lw.set_lyrics(lines, "", "Sincronizada")
+    lw.set_active_index(12)
+    lw._scroll_y = 0.0
+    lw.show()
+    QApplication.processEvents()
+    px = lw.grab()
+    assert not px.isNull()
+    lw.close()
+
+    # 2) SlidingNavCapsule centra el punto blanco bajo el texto del botón (compensando icono)
+    cap = SlidingNavCapsule()
+    cap.set_indicator_style("dot")
+    cap.resize(300, 32)
+    btn_ico = QPushButton("Tareas", cap)
+    btn_ico.setIcon(get_icon("todos", 13, "#FFFFFF"))
+    btn_ico.setIconSize(btn_ico.iconSize())
+    btn_ico.setGeometry(10, 0, 96, 28)
+    dx_ico = cap._dot_x_for_button(btn_ico, QRectF(btn_ico.geometry()))
+    assert dx_ico > btn_ico.geometry().center().x() + 2.0, "Dot con icono debe desplazarse hacia el centro del texto"
+
+    btn_txt = QPushButton("Tareas", cap)
+    btn_txt.setGeometry(10, 0, 96, 28)
+    dx_txt = cap._dot_x_for_button(btn_txt, QRectF(btn_txt.geometry()))
+    assert abs(dx_txt - QRectF(btn_txt.geometry()).center().x()) < 0.5
+
+    # 3) ImapOtpWatcher: 128 KB body cap, vía rápida por asunto y wakeup socketpair < 50ms
+    watcher = ImapOtpWatcher()
+    assert watcher._MAX_BODY_BYTES >= 131072
+    fetched_specs: list[str] = []
+    emitted: list[tuple[str, str, str]] = []
+    watcher.otp_email_arrived.connect(lambda l, s, b: emitted.append((l, s, b)))
+
+    class _SubjectFastConn:
+        def uid(self, cmd, *args):
+            if cmd == "FETCH":
+                spec = str(args[1])
+                fetched_specs.append(spec)
+                if "HEADER.FIELDS" in spec:
+                    hdr = b"Subject: Tu codigo de verificacion es 612904\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                    return ("OK", [(b"20 (BODY[HEADER.FIELDS (...)] {70}", hdr)])
+                raise AssertionError("No debe descargar BODY.PEEK[TEXT] si el asunto ya trae el OTP")
+            return ("NO", [])
+
+    watcher._process_single_uid(_SubjectFastConn(), 20, "imap.gmail.com")
+    QApplication.processEvents()
+    assert emitted and emitted[-1][1].endswith("612904")
+    assert all("BODY.PEEK[TEXT]" not in s for s in fetched_specs)
+
+    # Wakeup socketpair instantáneo
+    watcher._enabled = True
+    watcher._host = "imap.gmail.com"
+    watcher._email = "u@example.com"
+    watcher._password = "app-password-test"
+    watcher._connected = True
+    assert watcher.trigger_instant_check("unit_test") is True
+    assert watcher._instant_check_requested is True
+    if watcher._wake_r is not None:
+        rdy, _, _ = _select.select([watcher._wake_r], [], [], 0.05)
+        assert watcher._wake_r in rdy, "Socketpair debe despertar de inmediato (<50ms)"
+    watcher.stop()
+
+    # Puente Notificación truncada -> trigger_instant_check IMAP
+    reader = OtpReader()
+    called_bridge: list[str] = []
+    reader.imap_watcher._connected = True
+    reader.imap_watcher.trigger_instant_check = lambda reason="": (called_bridge.append(reason), True)[1]
+    res = reader.on_notification(
+        "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows",
+        "Outlook",
+        "Portal Universidad",
+        "Estimado alumno, recibimos una solicitud de inicio de sesión...",
+    )
+    assert res is None
+    assert called_bridge == ["notif_bridge"]
+    assert "IMAP al instante" in reader.get_diagnostic_snapshot()["outcome"]
+    reader.shutdown()
+
+    # 4) IslandWindow expand usa snapshot offscreen y oculta _pill_clip_host durante morph
+    st = StorageManager(tmp_dir / "v433_smooth.db")
+    island = IslandWindow(st)
+    island.show()
+    QApplication.processEvents()
+    try:
+        island.expand("home")
+        assert island._expand_snapshot is not None and not island._expand_snapshot.isNull()
+        assert not island._pill_clip_host.isVisible(), "No debe mostrar _pill_clip_host real durante el morph"
+        _wait_morph(island)
+        assert island._expand_snapshot is None
+        assert island._pill_clip_host.isVisible()
+        assert island._hub_container.graphicsEffect() is None
+    finally:
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+        st.close()
+
+    # 5) MusicTab: sin cascada QSS unscoped que borre botones AccentBtn
+    mt = MusicTab(
+        on_play_pause=lambda: None,
+        on_prev=lambda: None,
+        on_next=lambda: None,
+        on_seek=lambda _ms: None,
+        on_volume_action=lambda _a: None,
+        on_offset_delta=lambda _d: None,
+        on_import_lrc=lambda _p: None,
+        on_dialog_state=lambda _f: None,
+        on_toggle_lyrics=lambda _v: None,
+    )
+    assert mt.styleSheet() == ""
+    assert mt.hero.styleSheet() == ""
+    mt.apply_theme(get_theme("album_aura"))
+    mt.close()
+    print("[PASS] v4.3.3 OTP instantáneo (puente notif->IMAP), lyrics sin crash, dot centrado y morph fluido")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -3336,6 +3465,8 @@ def main() -> int:
         test_v431_visual_system_and_hud(tmp_dir)
         gc.collect()
         test_v432_otp_colors_and_http(tmp_dir)
+        gc.collect()
+        test_v433_instant_otp_and_smooth_ui(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

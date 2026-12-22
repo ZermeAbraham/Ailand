@@ -35,7 +35,8 @@ class TodosTab(QWidget):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setStyleSheet("background: transparent;")
+        self.setObjectName("TodosTabRoot")
+        self.setStyleSheet("QWidget#TodosTabRoot { background: transparent; }")
         self.storage = storage
         self._on_changed = on_changed
         self._filter = "all"
@@ -131,7 +132,8 @@ class TodosTab(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_container = QWidget()
-        self.list_container.setStyleSheet("background: transparent;")
+        self.list_container.setObjectName("TodosListBox")
+        self.list_container.setStyleSheet("QWidget#TodosListBox { background: transparent; }")
         self.list_layout = QVBoxLayout(self.list_container)
         self.list_layout.setContentsMargins(2, 0, 8, 6)
         self.list_layout.setSpacing(0)

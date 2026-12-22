@@ -28,7 +28,8 @@ class WeatherTab(QWidget):
 
     def __init__(self, weather_service: WeatherService, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setStyleSheet("background: transparent;")
+        self.setObjectName("WeatherTabRoot")
+        self.setStyleSheet("QWidget#WeatherTabRoot { background: transparent; }")
         self.weather = weather_service
         self._theme: Optional[ThemeSpec] = None
 

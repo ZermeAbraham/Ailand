@@ -1098,6 +1098,7 @@ class MinimalHubWidget(QWidget):
             self.refresh_shelf()
         self._update_shelf_nav_visibility()
         self.nav_capsule.set_active_button(self._nav_btns.get(tid), animate=animate)
+        QTimer.singleShot(0, self.nav_capsule.sync_to_active)
         if animate and changed and self.isVisible():
             if self._tab_fade_anim is not None:
                 try:

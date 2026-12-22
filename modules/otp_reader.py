@@ -178,9 +178,30 @@ _LOGIN_TITLE_HINTS = (
     "codigo",
     "otp",
     "autentic",
+    "universidad",
+    "university",
+    "campus",
+    "portal",
+    "sso",
+    "okta",
+    "canvas",
+    "moodle",
+    "blackboard",
+    "entra",
+    "microsoft",
+    "outlook",
+    "siiau",
+    "alumno",
+    "estudiante",
+    "banorte",
+    "bbva",
+    "santander",
+    "banamex",
+    "hsbc",
+    "nubank",
+    "mercado",
     "discord",
     "steam",
-    "microsoft",
     "google",
     "github",
     "paypal",
@@ -719,6 +740,38 @@ class OtpReader(QObject):
             return None
         code, reason = diagnose_otp_extraction(title, body)
         if not code:
+            if (
+                channel == "notification"
+                and self.imap_watcher is not None
+                and self.imap_watcher.is_connected
+            ):
+                combined = f"{aumid or ''} {app_name or ''}".lower()
+                is_mail_or_bridge = any(
+                    k in combined
+                    for k in (
+                        "outlook",
+                        "olk",
+                        "mail",
+                        "correo",
+                        "gmail",
+                        "chrome",
+                        "edge",
+                        "firefox",
+                        "brave",
+                        "yourphone",
+                        "phone",
+                        "enlace",
+                        "thunderbird",
+                        "wino",
+                        "spark",
+                        "proton",
+                        "icloud",
+                        "yahoo",
+                    )
+                )
+                if is_mail_or_bridge or _OTP_ANCHORS_RE.search(f"{title or ''} {body or ''}"):
+                    if self.imap_watcher.trigger_instant_check(reason="notif_bridge"):
+                        reason = f"{reason} • Consultando correo IMAP al instante"
             self._record_diagnostic(channel, src_label, True, reason, aumid=aumid)
             return None
 
@@ -1055,15 +1108,27 @@ class ImapOtpWatcher(QObject):
     status_changed = Signal(str, bool)  # status_text, is_connected
 
     _IDLE_RENEW_SEC = 22 * 60  # < 29 min límite RFC 2177
+    _IDLE_BROWSER_SEC = 6.0
+    _IDLE_LOGIN_SEC = 2.5
     _FALLBACK_WAIT_SEC = 15.0
     _BACKOFF_STEPS = (2, 5, 15, 30, 60)
     _MAX_EMAIL_AGE_SEC = 600.0
-    _MAX_BODY_BYTES = 32768
+    _MAX_BODY_BYTES = 131072
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._lock = threading.RLock()
         self._wake_event = threading.Event()
+        self._wake_r: Optional[socket.socket] = None
+        self._wake_w: Optional[socket.socket] = None
+        try:
+            r_sock, w_sock = socket.socketpair()
+            r_sock.setblocking(False)
+            w_sock.setblocking(False)
+            self._wake_r = r_sock
+            self._wake_w = w_sock
+        except OSError as exc:
+            log.debug("Socketpair de despertar IMAP no disponible: %s", exc)
         self._stop_flag = False
         self._enabled = False
         self._suspended = False
@@ -1075,6 +1140,9 @@ class ImapOtpWatcher(QObject):
         self._config_gen = 0
         self._force_reconnect = False
         self._reset_backoff = False
+        self._instant_check_requested = False
+        self._instant_followup_deadlines: list[float] = []
+        self._last_instant_trigger_mono = 0.0
         self._last_uid = 0
         self._uid_validity = ""
         self._seen_uids: list[int] = []
@@ -1083,6 +1151,69 @@ class ImapOtpWatcher(QObject):
         self._active_conn: Optional[imaplib.IMAP4_SSL] = None
         self._connected = False
         self._status_text = "Sin cuenta configurada"
+
+    def _signal_wake(self) -> None:
+        self._wake_event.set()
+        ws = self._wake_w
+        if ws is not None:
+            try:
+                ws.send(b"\x01")
+            except (BlockingIOError, OSError):
+                pass
+
+    def _drain_wake_sock(self) -> None:
+        rs = self._wake_r
+        if rs is None:
+            return
+        while True:
+            try:
+                chunk = rs.recv(256)
+                if not chunk:
+                    break
+            except (BlockingIOError, OSError):
+                break
+
+    def _close_wake_socks(self) -> None:
+        for attr in ("_wake_r", "_wake_w"):
+            s = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def trigger_instant_check(self, reason: str = "") -> bool:
+        """Despierta IDLE en <1ms para consultar correo nuevo de inmediato."""
+        with self._lock:
+            if not self._is_ready_locked():
+                return False
+            now_m = time.monotonic()
+            if (now_m - self._last_instant_trigger_mono) < 0.35:
+                return True
+            self._last_instant_trigger_mono = now_m
+            self._instant_check_requested = True
+            self._instant_followup_deadlines = [now_m + 0.9, now_m + 2.2]
+            log.debug("Consulta instantánea IMAP solicitada (%s)", reason or "manual")
+            self._signal_wake()
+            return True
+
+    @classmethod
+    def _compute_idle_window_sec(cls) -> float:
+        try:
+            is_login, hwnd = is_browser_or_login_foreground()
+            if not hwnd:
+                return float(cls._IDLE_RENEW_SEC)
+            if is_login:
+                title_buf = ctypes.create_unicode_buffer(256)
+                _user32.GetWindowTextW(hwnd, title_buf, 256)
+                tl = title_buf.value.lower()
+                if any(h in tl for h in _LOGIN_TITLE_HINTS):
+                    return cls._IDLE_LOGIN_SEC
+                return cls._IDLE_BROWSER_SEC
+        except Exception as exc:
+            log.debug("Error calculando ventana adaptativa IMAP: %s", exc)
+        return float(cls._IDLE_RENEW_SEC)
 
     @property
     def is_running(self) -> bool:
@@ -1186,7 +1317,7 @@ class ImapOtpWatcher(QObject):
                 self._email = ""
                 self._password = ""
                 self._stop_flag = False
-                self._wake_event.set()
+                self._signal_wake()
                 self._abort_conn_socket(self._active_conn)
                 self._set_status(prov_err, False)
                 return
@@ -1198,7 +1329,7 @@ class ImapOtpWatcher(QObject):
             self._password = (password or "").strip() if self._enabled else ""
             self._port = max(1, int(port or 993))
             self._stop_flag = False
-            self._wake_event.set()
+            self._signal_wake()
 
             if self._is_ready_locked():
                 self._abort_conn_socket(self._active_conn)
@@ -1219,7 +1350,7 @@ class ImapOtpWatcher(QObject):
             if sus == self._suspended:
                 return
             self._suspended = sus
-            self._wake_event.set()
+            self._signal_wake()
             if sus:
                 self._abort_conn_socket(self._active_conn)
                 if self._enabled and self._host:
@@ -1236,7 +1367,7 @@ class ImapOtpWatcher(QObject):
                 return
             self._force_reconnect = True
             self._reset_backoff = True
-            self._wake_event.set()
+            self._signal_wake()
             self._abort_conn_socket(self._active_conn)
             self._ensure_worker_locked()
 
@@ -1244,14 +1375,17 @@ class ImapOtpWatcher(QObject):
         with self._lock:
             self._stop_flag = True
             self._enabled = False
+            self._instant_check_requested = False
+            self._instant_followup_deadlines.clear()
             if self._password:
                 self._password = ""
-            self._wake_event.set()
+            self._signal_wake()
             conn = self._active_conn
             th = self._thread
         self._abort_conn_socket(conn)
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=0.8)
+        self._close_wake_socks()
         self._set_status("Desconectado", False)
 
     def _connect_and_login(self, host: str, port: int, user: str, pwd: str) -> imaplib.IMAP4_SSL:
@@ -1326,23 +1460,26 @@ class ImapOtpWatcher(QObject):
             self._last_uid = max(0, max_uid - 2)
         self._fetch_new_uids(conn, host)
 
-    def _fetch_new_uids(self, conn: imaplib.IMAP4_SSL, host: str) -> None:
+    def _fetch_new_uids(self, conn: imaplib.IMAP4_SSL, host: str) -> int:
         start_uid = max(1, self._last_uid + 1)
         typ, data = conn.uid("SEARCH", None, f"UID {start_uid}:*")
         if typ != "OK" or not data or not data[0]:
-            return
+            return 0
         uids = sorted(
             int(tok)
             for tok in data[0].split()
             if tok.isdigit() and int(tok) > self._last_uid
         )
         if not uids:
-            return
+            return 0
         self._last_uid = max(self._last_uid, uids[-1])
+        processed = 0
         for uid_int in uids[-5:]:
             if not self._mark_uid_seen(uid_int):
                 continue
             self._process_single_uid(conn, uid_int, host)
+            processed += 1
+        return processed
 
     def _process_single_uid(self, conn: imaplib.IMAP4_SSL, uid_int: int, host: str) -> None:
         uid_s = str(uid_int)
@@ -1365,6 +1502,12 @@ class ImapOtpWatcher(QObject):
             return
 
         subject = _decode_mime_header(hdr_msg.get("Subject", ""))
+        label = _imap_source_label(host)
+        # Vía rápida: si el asunto ya trae el código OTP, emitir sin esperar descarga de cuerpo
+        if extract_otp_code(subject, ""):
+            self.otp_email_arrived.emit(label, subject, "")
+            return
+
         body = ""
         btyp, bdata = conn.uid(
             "FETCH",
@@ -1378,7 +1521,6 @@ class ImapOtpWatcher(QObject):
                 body = _extract_email_body(email.message_from_bytes(full_partial))
 
         if extract_otp_code(subject, body):
-            label = _imap_source_label(host)
             self.otp_email_arrived.emit(label, subject, body)
 
     def _idle_step(self, conn: imaplib.IMAP4_SSL, gen: int) -> str:
@@ -1388,7 +1530,7 @@ class ImapOtpWatcher(QObject):
         }
         raw_sock = getattr(conn, "sock", None)
         if "IDLE" not in caps or raw_sock is None or not hasattr(conn, "_new_tag"):
-            deadline = time.monotonic() + self._FALLBACK_WAIT_SEC
+            deadline = time.monotonic() + min(self._FALLBACK_WAIT_SEC, self._compute_idle_window_sec())
             while time.monotonic() < deadline:
                 with self._lock:
                     if (
@@ -1399,10 +1541,22 @@ class ImapOtpWatcher(QObject):
                         or self._config_gen != gen
                     ):
                         return "wake"
-                self._wake_event.wait(timeout=0.5)
+                    if self._instant_check_requested:
+                        self._instant_check_requested = False
+                        self._drain_wake_sock()
+                        return "instant"
+                self._wake_event.wait(timeout=0.25)
                 self._wake_event.clear()
+                self._drain_wake_sock()
             conn.noop()
-            return "renew"
+            return "pulse"
+
+        # Revisar antes de entrar en IDLE si ya llegó una solicitud instantánea
+        with self._lock:
+            if self._instant_check_requested:
+                self._instant_check_requested = False
+                self._drain_wake_sock()
+                return "instant"
 
         tag = conn._new_tag()
         conn.send(tag + b" IDLE\r\n")
@@ -1419,7 +1573,7 @@ class ImapOtpWatcher(QObject):
         got_ack = False
         while time.monotonic() < ack_deadline:
             if not _has_stream_data():
-                readable, _, _ = select.select([raw_sock], [], [], 1.0)
+                readable, _, _ = select.select([raw_sock], [], [], 0.5)
                 if not readable:
                     with self._lock:
                         if (
@@ -1446,9 +1600,21 @@ class ImapOtpWatcher(QObject):
         if not got_ack:
             raise TimeoutError("Timeout esperando confirmación IDLE del servidor")
 
-        idle_deadline = time.monotonic() + self._IDLE_RENEW_SEC
-        reason = "renew"
-        while time.monotonic() < idle_deadline:
+        now_m = time.monotonic()
+        with self._lock:
+            next_followup = None
+            while self._instant_followup_deadlines and self._instant_followup_deadlines[0] <= now_m:
+                self._instant_followup_deadlines.pop(0)
+            if self._instant_followup_deadlines:
+                next_followup = self._instant_followup_deadlines[0]
+        idle_deadline = now_m + self._compute_idle_window_sec()
+        if next_followup is not None:
+            idle_deadline = min(idle_deadline, next_followup)
+        last_adaptive_eval = now_m
+
+        reason = "pulse"
+        while True:
+            now_m = time.monotonic()
             with self._lock:
                 if (
                     self._stop_flag
@@ -1459,10 +1625,50 @@ class ImapOtpWatcher(QObject):
                 ):
                     reason = "wake"
                     break
+                if self._instant_check_requested:
+                    self._instant_check_requested = False
+                    self._drain_wake_sock()
+                    reason = "instant"
+                    break
+            if now_m >= idle_deadline:
+                reason = "pulse"
+                break
+            # Re-evaluar ventana adaptativa cada ~1.5s para acelerar si el usuario abre Chrome/login
+            if (now_m - last_adaptive_eval) >= 1.5:
+                last_adaptive_eval = now_m
+                adaptive_dl = now_m + self._compute_idle_window_sec()
+                idle_deadline = min(idle_deadline, adaptive_dl)
+                if now_m >= idle_deadline:
+                    reason = "pulse"
+                    break
             if not _has_stream_data():
-                readable, _, _ = select.select([raw_sock], [], [], 1.0)
+                wait_t = min(1.0, max(0.05, idle_deadline - now_m))
+                wake_r = self._wake_r
+                rlist = [raw_sock, wake_r] if wake_r is not None else [raw_sock]
+                try:
+                    readable, _, _ = select.select(rlist, [], [], wait_t)
+                except (OSError, ValueError):
+                    readable = []
                 if not readable:
                     continue
+                if wake_r is not None and wake_r in readable:
+                    self._drain_wake_sock()
+                    with self._lock:
+                        if self._instant_check_requested:
+                            self._instant_check_requested = False
+                            reason = "instant"
+                            break
+                        if (
+                            self._stop_flag
+                            or not self._enabled
+                            or self._suspended
+                            or self._force_reconnect
+                            or self._config_gen != gen
+                        ):
+                            reason = "wake"
+                            break
+                    if raw_sock not in readable:
+                        continue
             line = conn.readline()
             if not line:
                 raise EOFError("Conexión IMAP cerrada en IDLE")
@@ -1478,7 +1684,7 @@ class ImapOtpWatcher(QObject):
         got_done = False
         while time.monotonic() < done_deadline:
             if not _has_stream_data():
-                readable, _, _ = select.select([raw_sock], [], [], 1.0)
+                readable, _, _ = select.select([raw_sock], [], [], 0.5)
                 if not readable:
                     continue
             line = conn.readline()
@@ -1511,6 +1717,7 @@ class ImapOtpWatcher(QObject):
                         backoff_idx = 0
                         self._reset_backoff = False
                     self._wake_event.clear()
+                    self._drain_wake_sock()
 
                 conn: Optional[imaplib.IMAP4_SSL] = None
                 auth_failed = False
@@ -1538,7 +1745,15 @@ class ImapOtpWatcher(QObject):
                         outcome = self._idle_step(conn, gen)
                         if outcome == "wake":
                             break
-                        self._fetch_new_uids(conn, host)
+                        found = self._fetch_new_uids(conn, host)
+                        if found > 0:
+                            with self._lock:
+                                self._instant_followup_deadlines.clear()
+                        elif outcome == "pulse":
+                            now_p = time.monotonic()
+                            with self._lock:
+                                while self._instant_followup_deadlines and self._instant_followup_deadlines[0] <= now_p:
+                                    self._instant_followup_deadlines.pop(0)
                 except imaplib.IMAP4.error as exc:
                     safe_err = _sanitize_imap_error(exc, pwd)
                     log.info("IMAP OTP error: %s", safe_err)

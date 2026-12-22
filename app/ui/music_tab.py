@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon
 from app.services.lyrics_service import LyricLine
 from app.services.media_service import MediaSnapshot
-from app.themes import ThemeSpec, accent_foreground_color
+from app.themes import ThemeSpec, accent_foreground_color, parse_css_color
 from app.ui.design_widgets import AuraCoverWidget, ElidedLabel
 
 
@@ -161,81 +161,81 @@ class SyncedLyricsWidget(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        is_dark = self._theme.is_dark if self._theme else True
-        text_primary = QColor("#FFFFFF" if is_dark else "#141821")
-        text_sec = QColor(255, 255, 255, 165) if is_dark else QColor(20, 24, 33, 165)
-        text_muted = QColor(255, 255, 255, 96) if is_dark else QColor(20, 24, 33, 98)
+            is_dark = self._theme.is_dark if self._theme else True
+            text_primary = QColor("#FFFFFF" if is_dark else "#141821")
+            text_sec = QColor(255, 255, 255, 165) if is_dark else QColor(20, 24, 33, 165)
+            text_muted = QColor(255, 255, 255, 96) if is_dark else QColor(20, 24, 33, 98)
 
-        if not self._lines and not self._plain_lines:
-            f = QFont("Segoe UI Variable", 13)
-            f.setPixelSize(13)
-            p.setFont(f)
-            p.setPen(text_muted)
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._status_msg)
+            if not self._lines and not self._plain_lines:
+                f = QFont("Segoe UI Variable", 13)
+                f.setPixelSize(13)
+                p.setFont(f)
+                p.setPen(text_muted)
+                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._status_msg)
+                return
+
+            display_list = [l.text for l in self._lines] if self._lines else self._plain_lines
+            h = max(1.0, float(self.height()))
+            lh = self._line_height
+            y_start = -self._scroll_y
+
+            for i, line_txt in enumerate(display_list):
+                y = y_start + i * lh
+                if y + lh < 0 or y > h:
+                    continue
+
+                row_rect = QRectF(8.0, y, self.width() - 16.0, lh)
+                line_center = y + lh * 0.5
+                dist_norm = abs(line_center - h * 0.5) / (h * 0.52)
+                fade = max(0.08, min(1.0, max(0.0, 1.0 - dist_norm) ** 1.35))
+
+                is_active = bool(self._lines) and (i == self._active_idx)
+                is_near = bool(self._lines) and (abs(i - self._active_idx) == 1)
+
+                if is_active:
+                    f = QFont("Segoe UI Variable", 19)
+                    f.setPixelSize(19)
+                    f.setBold(True)
+                    p.setFont(f)
+
+                    # Halo ambiental difuso detrás del verso activo con el color del álbum
+                    ac = self._aura_primary
+                    if is_dark:
+                        tw = float(p.fontMetrics().horizontalAdvance(line_txt))
+                        rx = max(120.0, min(row_rect.width() * 0.48, tw * 0.58 + 36.0))
+                        p.save()
+                        p.translate(row_rect.center())
+                        p.scale(1.0, 0.28)
+                        halo = QRadialGradient(QPointF(0.0, 0.0), rx)
+                        halo.setColorAt(0.0, QColor(ac.red(), ac.green(), ac.blue(), int(54 * fade)))
+                        halo.setColorAt(0.60, QColor(ac.red(), ac.green(), ac.blue(), int(20 * fade)))
+                        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(halo)
+                        p.drawEllipse(QPointF(0.0, 0.0), rx, rx)
+                        p.restore()
+
+                    col = QColor(text_primary)
+                    col.setAlpha(int(col.alpha() * fade))
+                    p.setPen(col)
+                else:
+                    f = QFont("Segoe UI Variable", 14 if (is_near or not self._lines) else 13)
+                    f.setPixelSize(14 if (is_near or not self._lines) else 13)
+                    p.setFont(f)
+                    col = QColor(text_sec if (is_near or not self._lines) else text_muted)
+                    col.setAlpha(int(col.alpha() * fade))
+                    p.setPen(col)
+
+                elided = p.fontMetrics().elidedText(
+                    line_txt, Qt.TextElideMode.ElideRight, max(20, int(row_rect.width() - 20))
+                )
+                p.drawText(row_rect, Qt.AlignmentFlag.AlignCenter, elided)
+        finally:
             p.end()
-            return
-
-        display_list = [l.text for l in self._lines] if self._lines else self._plain_lines
-        h = max(1.0, float(self.height()))
-        lh = self._line_height
-        y_start = -self._scroll_y
-
-        for i, line_txt in enumerate(display_list):
-            y = y_start + i * lh
-            if y + lh < 0 or y > h:
-                continue
-
-            row_rect = QRectF(8.0, y, self.width() - 16.0, lh)
-            line_center = y + lh * 0.5
-            dist_norm = abs(line_center - h * 0.5) / (h * 0.52)
-            fade = max(0.08, min(1.0, (1.0 - dist_norm) ** 1.35))
-
-            is_active = bool(self._lines) and (i == self._active_idx)
-            is_near = bool(self._lines) and (abs(i - self._active_idx) == 1)
-
-            if is_active:
-                f = QFont("Segoe UI Variable", 19)
-                f.setPixelSize(19)
-                f.setBold(True)
-                p.setFont(f)
-
-                # Halo ambiental difuso detrás del verso activo con el color del álbum
-                ac = self._aura_primary
-                if is_dark:
-                    tw = float(p.fontMetrics().horizontalAdvance(line_txt))
-                    rx = max(120.0, min(row_rect.width() * 0.48, tw * 0.58 + 36.0))
-                    p.save()
-                    p.translate(row_rect.center())
-                    p.scale(1.0, 0.28)
-                    halo = QRadialGradient(QPointF(0.0, 0.0), rx)
-                    halo.setColorAt(0.0, QColor(ac.red(), ac.green(), ac.blue(), int(54 * fade)))
-                    halo.setColorAt(0.60, QColor(ac.red(), ac.green(), ac.blue(), int(20 * fade)))
-                    halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(halo)
-                    p.drawEllipse(QPointF(0.0, 0.0), rx, rx)
-                    p.restore()
-
-                col = QColor(text_primary)
-                col.setAlpha(int(col.alpha() * fade))
-                p.setPen(col)
-            else:
-                f = QFont("Segoe UI Variable", 14 if (is_near or not self._lines) else 13)
-                f.setPixelSize(14 if (is_near or not self._lines) else 13)
-                p.setFont(f)
-                col = QColor(text_sec if (is_near or not self._lines) else text_muted)
-                col.setAlpha(int(col.alpha() * fade))
-                p.setPen(col)
-
-            elided = p.fontMetrics().elidedText(
-                line_txt, Qt.TextElideMode.ElideRight, max(20, int(row_rect.width() - 20))
-            )
-            p.drawText(row_rect, Qt.AlignmentFlag.AlignCenter, elided)
-
-        p.end()
 
 
 class PlayerHeroPanel(QWidget):
@@ -244,7 +244,7 @@ class PlayerHeroPanel(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setAutoFillBackground(False)
-        self.setStyleSheet("background: transparent; border: none;")
+        self.setObjectName("PlayerHeroPanel")
         self._theme: Optional[ThemeSpec] = None
         self._backdrop: Optional[QPixmap] = None
         self.cover_lbl: Optional[QWidget] = None
@@ -278,7 +278,7 @@ class MusicTab(QWidget):
     ) -> None:
         super().__init__(parent)
         self.setAutoFillBackground(False)
-        self.setStyleSheet("background: transparent; border: none;")
+        self.setObjectName("MusicTabRoot")
         self._on_seek = on_seek
         self._on_import_lrc = on_import_lrc
         self._on_dialog_state = on_dialog_state
@@ -343,9 +343,10 @@ class MusicTab(QWidget):
         hl.addLayout(top_row)
 
         center_wrap = QWidget()
+        center_wrap.setObjectName("PlayerCenterWrap")
         center_wrap.setMaximumWidth(360)
         center_wrap.setAutoFillBackground(False)
-        center_wrap.setStyleSheet("background: transparent; border: none;")
+        center_wrap.setStyleSheet("QWidget#PlayerCenterWrap { background: transparent; border: none; }")
         cl = QVBoxLayout(center_wrap)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(4)
@@ -602,7 +603,7 @@ class MusicTab(QWidget):
         is_dark = theme.is_dark
         btn_on_accent = accent_foreground_color(theme)
         fg_main = "#F5F5F7" if is_dark else "#141821"
-        fg_sec = "rgba(255,255,255,165)" if is_dark else "#4B5563"
+        fg_sec = "#D8DDE8" if is_dark else "#4B5563"
         self.btn_prev.setIcon(get_icon("prev", 16, fg_main))
         self.btn_next.setIcon(get_icon("next", 16, fg_main))
         self.btn_play.setIcon(get_icon("play", 19, btn_on_accent))
@@ -617,7 +618,7 @@ class MusicTab(QWidget):
             self.cover_lbl.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=is_dark)
             self.lyrics_widget.set_aura_color(self._aura_primary)
         else:
-            acc = QColor(theme.accent)
+            acc = parse_css_color(theme.accent, "#C084FC")
             self.cover_lbl.set_aura_colors(acc, acc.darker(135), is_dark=is_dark)
             self.lyrics_widget.set_aura_color(acc)
         self._refresh_cover_pixmap()
@@ -638,7 +639,7 @@ class MusicTab(QWidget):
         if theme.is_album_aura:
             self.cover_lbl.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=theme.is_dark)
         else:
-            acc = QColor(theme.accent)
+            acc = parse_css_color(theme.accent, "#C084FC")
             self.cover_lbl.set_aura_colors(acc, acc.darker(135), is_dark=theme.is_dark)
 
         art_key = artwork.cacheKey() if (artwork is not None and not artwork.isNull()) else None

@@ -397,6 +397,8 @@ class IslandWindow(QWidget):
         self._target_rect = QRectF()
         self._collapse_snapshot: Optional[QPixmap] = None
         self._collapse_snapshot_rect = QRectF()
+        self._expand_snapshot: Optional[QPixmap] = None
+        self._expand_snapshot_rect = QRectF()
         self._morph_kind: str = ""
         self._morph_progress: float = 1.0
         self._raw_morph_progress: float = 1.0
@@ -585,8 +587,9 @@ class IslandWindow(QWidget):
 
         # Host interno recortado que anima dentro del HWND de tamaño máximo fijo (DWM sin resize)
         self._pill_clip_host = QWidget(self)
+        self._pill_clip_host.setObjectName("PillClipHost")
         self._pill_clip_host.setAutoFillBackground(False)
-        self._pill_clip_host.setStyleSheet("background: transparent;")
+        self._pill_clip_host.setStyleSheet("QWidget#PillClipHost { background: transparent; border: none; }")
         self._pill_clip_host.hide()
 
         # Animación principal de morph sobre widget interno (OutCubic ~200 ms)
@@ -874,6 +877,7 @@ class IslandWindow(QWidget):
             on_dismiss_recent_clip=self._dismiss_recent_clip,
             on_clip_to_shelf=self._send_recent_clip_to_shelf,
             on_focus_media_app=self.focus_media_app,
+            parent=self.stack,
         )
         self.home_tab.set_modules_state(
             gemini=self._modules["gemini"],
@@ -896,9 +900,10 @@ class IslandWindow(QWidget):
             on_toggle_lyrics=self.set_show_lyrics,
             show_lyrics=self._show_lyrics,
             on_focus_media_app=self.focus_media_app,
+            parent=self.stack,
         )
-        self.todos_tab = TodosTab(self.storage, on_changed=self._refresh_todos_widgets)
-        self.pomodoro_tab = PomodoroTab(self.pomodoro, self.storage)
+        self.todos_tab = TodosTab(self.storage, on_changed=self._refresh_todos_widgets, parent=self.stack)
+        self.pomodoro_tab = PomodoroTab(self.pomodoro, self.storage, parent=self.stack)
 
         self._tabs.clear()
         self._tab_indices.clear()
@@ -1159,7 +1164,7 @@ class IslandWindow(QWidget):
             tab.hide()
             tab.setParent(None)
             tab.deleteLater()
-            self.stack.insertWidget(idx, QWidget())
+            self.stack.insertWidget(idx, QWidget(self.stack))
             del self._tabs[tid]
 
     def _sync_full_hub_state(self) -> None:
@@ -1594,7 +1599,8 @@ class IslandWindow(QWidget):
         self._raw_morph_progress = 0.0
         self._overlap_fade_started = False
         qa.setVisible(False)
-        self._prelayout_child_widget(qa, target_pill)
+        self._pill_clip_host.hide()
+        self._capture_expand_snapshot(qa, target_pill)
         self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
 
         self._update_snow_state()
@@ -2188,19 +2194,23 @@ class IslandWindow(QWidget):
                 self._ensure_full_hub()
                 self._sync_full_hub_state()
 
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        QPixmapCache.clear()
-        gc.collect()
-        self._apply_theme_everywhere()
+        if was_expanded:
+            QTimer.singleShot(320, self._deferred_post_switch_cleanup)
+        else:
+            QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            QPixmapCache.clear()
+            gc.collect()
+        if not (target == "full" and was_expanded):
+            self._apply_theme_everywhere()
         if self._settings_window is not None:
             self._settings_window.settings_tab.set_ui_mode_state(target)
         if was_expanded:
             hwnd_rect, target_pill = self._window_geometry_for_state("expanded")
             hub = self._active_hub_widget()
-            self._prelayout_child_widget(hub, target_pill)
             if hub is not None:
                 hub.setVisible(False)
             self._pill_clip_host.hide()
+            self._capture_expand_snapshot(hub, target_pill)
             mapped_start = QRectF(
                 old_global_rect.x() - float(hwnd_rect.x()),
                 old_global_rect.y() - float(hwnd_rect.y()),
@@ -2700,7 +2710,7 @@ class IslandWindow(QWidget):
                 tab.hide()
                 tab.setParent(None)
                 tab.deleteLater()
-                self.stack.insertWidget(idx, QWidget())
+                self.stack.insertWidget(idx, QWidget(self.stack))
                 del self._tabs[module_id]
             if self._current_tab_id == module_id:
                 self.switch_tab("home", animate=False)
@@ -3212,6 +3222,41 @@ class IslandWindow(QWidget):
             if self._pill_clip_host.isVisible():
                 self._pill_clip_host.hide()
 
+    def _deferred_post_switch_cleanup(self) -> None:
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QPixmapCache.clear()
+        gc.collect()
+
+    def _capture_expand_snapshot(self, hub: Optional[QWidget], target_pill: QRectF) -> None:
+        """Renderiza offscreen el hub destino sin mostrarlo en pantalla (elimina flash/lag de morph)."""
+        if hub is None:
+            self._expand_snapshot = None
+            self._expand_snapshot_rect = QRectF()
+            return
+        self._prelayout_child_widget(hub, target_pill)
+        lay = hub.layout()
+        if lay is not None:
+            lay.activate()
+        try:
+            px = hub.grab()
+        except Exception as exc:
+            log.debug("No se pudo capturar snapshot de expansión: %s", exc)
+            self._expand_snapshot = None
+            self._expand_snapshot_rect = QRectF()
+            return
+        if px.isNull():
+            self._expand_snapshot = None
+            self._expand_snapshot_rect = QRectF()
+            return
+        top_pad = 0 if self._is_notch_mode else 6
+        self._expand_snapshot = px
+        self._expand_snapshot_rect = QRectF(
+            target_pill.left(),
+            target_pill.top() + float(top_pad),
+            float(hub.width()),
+            float(hub.height()),
+        )
+
     def _capture_collapse_snapshot(self, visible_w: Optional[QWidget]) -> None:
         if visible_w is not None and visible_w.width() > 10 and visible_w.height() > 10:
             self._collapse_snapshot = visible_w.grab()
@@ -3422,9 +3467,9 @@ class IslandWindow(QWidget):
         hub = self._ensure_minimal_hub() if self._ui_mode == "minimal" else self._ensure_full_hub()
         hub.setVisible(False)
         self._pill_clip_host.hide()
-        self._prelayout_child_widget(hub, target_pill)
         if self._ui_mode == "minimal":
             self._sync_minimal_hub_state()
+        self._capture_expand_snapshot(hub, target_pill)
 
         self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         self._animate_aura_mix()
@@ -3554,16 +3599,10 @@ class IslandWindow(QWidget):
             return
         dur = max(1, self._morph_anim.duration())
         raw_t = min(1.0, float(self._morph_anim.currentTime()) / float(dur)) if self._morph_anim.state() == QPropertyAnimation.State.Running else self._raw_morph_progress
-        if raw_t < 0.35 and self._raw_morph_progress < 0.35:
+        if raw_t < 0.28 and self._raw_morph_progress < 0.28:
             return
-        target = self._active_hub_widget()
-        if target is None:
-            return
+        # El cross-fade corre en _paint_surface sobre _expand_snapshot (sin QGraphicsOpacityEffect ni flash)
         self._overlap_fade_started = True
-        target.setVisible(True)
-        self._sync_clip_host_during_morph()
-        fade_ms = 110 if self._state in ("quick_ask", "vram_alert") else 130
-        self._fade_in_widget(target, duration_ms=fade_ms)
 
     def _on_morph_tick(self, value: float) -> None:
         t = max(0.0, min(1.0, float(value)))
@@ -3590,8 +3629,6 @@ class IslandWindow(QWidget):
         bounds = QRectF(0.0, 0.0, float(max(1, self.width())), float(max(1, self.height())))
         self._current_rect = lerp_rect_clamped(self._start_rect, self._target_rect, k, bounds)
         self._maybe_start_overlap_fade()
-        if self._overlap_fade_started:
-            self._sync_clip_host_during_morph()
         self.update()
 
     def _on_morph_finished(self) -> None:
@@ -3600,6 +3637,8 @@ class IslandWindow(QWidget):
         self._compact_resizing = False
         self._collapse_snapshot = None
         self._collapse_snapshot_rect = QRectF()
+        self._expand_snapshot = None
+        self._expand_snapshot_rect = QRectF()
         self._morph_kind = ""
         self._morph_progress = 1.0
         self._raw_morph_progress = 1.0
@@ -3608,32 +3647,36 @@ class IslandWindow(QWidget):
         if self._state == "expanded":
             hub = self._ensure_minimal_hub() if self._ui_mode == "minimal" else self._ensure_full_hub()
             self._position_child_widget(hub, self._current_rect)
+            hub.setGraphicsEffect(None)
+            hub.setVisible(True)
             self._pill_clip_host.show()
-            if not self._overlap_fade_started:
-                self._fade_in_widget(hub, duration_ms=130)
+            if self._ui_mode == "minimal" and hasattr(hub, "nav_capsule"):
+                QTimer.singleShot(0, hub.nav_capsule.sync_to_active)
+            elif self._ui_mode == "full" and getattr(self, "nav_capsule", None) is not None:
+                QTimer.singleShot(0, self.nav_capsule.sync_to_active)
             self._outside_ticks = 0
             self._leave_watch_timer.start()
         elif self._state == "quick_ask":
             qa = self._ensure_quick_ask_widget()
             self._position_child_widget(qa, self._current_rect)
+            qa.setGraphicsEffect(None)
+            qa.setVisible(True)
             self._pill_clip_host.show()
-            if not self._overlap_fade_started:
-                self._fade_in_widget(qa, duration_ms=110)
             self._outside_ticks = 0
             self._leave_watch_timer.start()
         elif self._state == "game_bar":
             gb = self._ensure_game_bar_widget()
             self._position_child_widget(gb, self._current_rect)
+            gb.setGraphicsEffect(None)
+            gb.setVisible(True)
             self._pill_clip_host.show()
-            if not self._overlap_fade_started:
-                self._fade_in_widget(gb, duration_ms=120)
             gb.setFocus()
         elif self._state == "vram_alert":
             va = self._ensure_vram_alert_widget()
             self._position_child_widget(va, self._current_rect)
+            va.setGraphicsEffect(None)
+            va.setVisible(True)
             self._pill_clip_host.show()
-            if not self._overlap_fade_started:
-                self._fade_in_widget(va, duration_ms=100)
         elif self._state == "orb":
             self._pill_clip_host.hide()
             if finished_kind == "to_orb":
@@ -3718,6 +3761,7 @@ class IslandWindow(QWidget):
 
         self._refresh_nav_icons()
         self.nav_capsule.set_active_button(self._nav_buttons.get(tab_id), animate=animate)
+        QTimer.singleShot(0, self.nav_capsule.sync_to_active)
 
         if tab_id == "notifications":
             self.notifications.mark_all_read()
@@ -4260,7 +4304,7 @@ class IslandWindow(QWidget):
         self._overlap_fade_started = False
         gb.setVisible(False)
         self._pill_clip_host.hide()
-        self._prelayout_child_widget(gb, target_pill)
+        self._capture_expand_snapshot(gb, target_pill)
 
         self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         self.gamepad_monitor.set_navigation_mode(True)
@@ -4630,7 +4674,7 @@ class IslandWindow(QWidget):
         self._overlap_fade_started = False
         va.setVisible(False)
         self._pill_clip_host.hide()
-        self._prelayout_child_widget(va, target_pill)
+        self._capture_expand_snapshot(va, target_pill)
 
         self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         self.gamepad_monitor.set_navigation_mode(True)
@@ -5008,8 +5052,14 @@ class IslandWindow(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        self._paint_surface(p, self.width(), self.height())
-        p.end()
+        try:
+            # Limpiar explícitamente el backing store alfa para impedir ghosting/estelas en morph
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.fillRect(0, 0, self.width(), self.height(), Qt.GlobalColor.transparent)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            self._paint_surface(p, self.width(), self.height())
+        finally:
+            p.end()
 
     def _paint_surface(self, p: QPainter, surf_w: int, surf_h: int) -> None:
         anim_running = self._morph_anim.state() == QPropertyAnimation.State.Running
@@ -5124,6 +5174,25 @@ class IslandWindow(QWidget):
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             p.setOpacity(max(0.0, min(1.0, opacity)))
             p.drawPixmap(self._collapse_snapshot_rect.topLeft(), self._collapse_snapshot)
+            p.restore()
+
+        def _paint_expand_snapshot(opacity: float, r_val: float) -> None:
+            if (
+                self._expand_snapshot is None
+                or self._expand_snapshot.isNull()
+                or opacity <= 0.01
+            ):
+                return
+            p.save()
+            clip = QPainterPath()
+            clip.addRoundedRect(draw_rect, r_val, r_val)
+            p.setClipPath(clip)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.setOpacity(max(0.0, min(1.0, opacity)))
+            top_pad = 0.0 if self._is_notch_mode else 6.0
+            dx = draw_rect.center().x() - self._expand_snapshot_rect.width() * 0.5
+            dy = draw_rect.top() + top_pad
+            p.drawPixmap(QPointF(dx, dy), self._expand_snapshot)
             p.restore()
 
         r_pill = min(draw_rect.height() / 2.0, 22.0)
@@ -5369,8 +5438,10 @@ class IslandWindow(QWidget):
             p.restore()
 
         if is_animating and self._morph_kind == "mode_switch":
-            if t_prog < 0.42:
-                _paint_snapshot(1.0 - t_prog / 0.42, radius)
+            if t_prog < 0.40:
+                _paint_snapshot(1.0 - t_prog / 0.40, radius)
+            if t_prog >= 0.35:
+                _paint_expand_snapshot(min(1.0, (t_prog - 0.35) / 0.65), radius)
             return
 
         if is_animating and self._morph_kind == "collapse":
@@ -5380,8 +5451,11 @@ class IslandWindow(QWidget):
                 _paint_compact_contents(min(1.0, (t_prog - 0.48) / 0.52), radius)
             return
 
-        if is_animating and self._morph_kind in ("expand", "game_bar", "vram_alert", "quick_ask") and t_prog < 0.35:
-            _paint_compact_contents(1.0 - t_prog / 0.35, radius)
+        if is_animating and self._morph_kind in ("expand", "game_bar", "vram_alert", "quick_ask"):
+            if t_prog < 0.32:
+                _paint_compact_contents(1.0 - t_prog / 0.32, radius)
+            if t_prog >= 0.28:
+                _paint_expand_snapshot(min(1.0, (t_prog - 0.28) / 0.72), radius)
             return
 
         if is_compact_like and (not is_animating or self._compact_resizing):
@@ -5400,6 +5474,7 @@ class IslandWindow(QWidget):
             except Exception:
                 pass
         self._collapse_snapshot = None
+        self._expand_snapshot = None
         self._launcher_close_timer.stop()
         self._toast_phase_timer.stop()
         self._compact_pulse_timer.stop()

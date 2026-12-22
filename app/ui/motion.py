@@ -46,8 +46,8 @@ def eval_spring(t: float, stiffness: float = 260.0, damping: float = 20.0) -> fl
 
 
 def spring_expand(t: float) -> float:
-    """Rebote suave estilo Dynamic Island (~4-5% overshoot)."""
-    return eval_spring(t, stiffness=255.0, damping=23.0)
+    """Rebote suave estilo Dynamic Island (~2% asentamiento orgánico sin golpes bruscos)."""
+    return eval_spring(t, stiffness=250.0, damping=26.5)
 
 
 def spring_collapse(t: float) -> float:
@@ -184,6 +184,9 @@ class SlidingNavCapsule(QFrame):
         self._pill_rect = QRectF()
         self._start_rect = QRectF()
         self._target_rect = QRectF()
+        self._dot_x = 0.0
+        self._start_dot_x = 0.0
+        self._target_dot_x = 0.0
         self._active_btn: Optional[QPushButton] = None
         self._pill_opacity = 1.0
         self._indicator_style = "pill"
@@ -222,6 +225,18 @@ class SlidingNavCapsule(QFrame):
             self._dot_color = QColor("#FFFFFF" if is_dark else "#141821")
         self.update()
 
+    @staticmethod
+    def _dot_x_for_button(btn: Optional[QPushButton], rect: QRectF) -> float:
+        """Calcula el centro horizontal real del texto del botón (compensando icono izquierdo)."""
+        if btn is not None and btn.text() and not btn.icon().isNull():
+            txt_w = float(btn.fontMetrics().horizontalAdvance(btn.text()))
+            ico_w = float(btn.iconSize().width()) if btn.iconSize().width() > 0 else 13.0
+            gap = 5.0
+            total_w = ico_w + gap + txt_w
+            content_left = rect.center().x() - total_w * 0.5
+            return content_left + ico_w + gap + txt_w * 0.5
+        return rect.center().x()
+
     def set_active_button(self, btn: Optional[QPushButton], animate: bool = True) -> None:
         self._active_btn = btn
         if btn is None or not btn.isVisible():
@@ -236,27 +251,34 @@ class SlidingNavCapsule(QFrame):
         if g.width() <= 4 or g.height() <= 4 or not self.isVisible():
             if g.width() > 4 and g.height() > 4:
                 self._pill_rect = QRectF(g)
+                self._dot_x = self._dot_x_for_button(btn, self._pill_rect)
             QTimer.singleShot(0, self.sync_to_active)
             return
 
         target = QRectF(g)
+        target_dx = self._dot_x_for_button(btn, target)
         if not animate or self._pill_rect.width() <= 4.0:
             self._slide_anim.stop()
             self._pill_rect = target
+            self._dot_x = target_dx
             self.update()
             return
 
         if (
             abs(target.x() - self._pill_rect.x()) < 0.8
             and abs(target.width() - self._pill_rect.width()) < 0.8
+            and abs(target_dx - self._dot_x) < 0.8
         ):
             self._slide_anim.stop()
             self._pill_rect = target
+            self._dot_x = target_dx
             self.update()
             return
 
         self._start_rect = QRectF(self._pill_rect)
         self._target_rect = target
+        self._start_dot_x = self._dot_x if self._dot_x > 0.0 else self._start_rect.center().x()
+        self._target_dot_x = target_dx
         self._slide_anim.stop()
         self._slide_anim.start()
 
@@ -267,17 +289,22 @@ class SlidingNavCapsule(QFrame):
         g = btn.geometry()
         if g.width() <= 4 or g.height() <= 4:
             return
+        target = QRectF(g)
+        target_dx = self._dot_x_for_button(btn, target)
         if self._slide_anim.state() == QVariantAnimation.State.Running:
-            self._target_rect = QRectF(g)
+            self._target_rect = target
+            self._target_dot_x = target_dx
             return
         self._pill_opacity = 1.0
-        self._pill_rect = QRectF(g)
+        self._pill_rect = target
+        self._dot_x = target_dx
         self.update()
 
     def _on_slide_tick(self, value: float) -> None:
         k = spring_expand(float(value))
         bounds = QRectF(2.0, 2.0, max(4.0, float(self.width()) - 4.0), max(4.0, float(self.height()) - 4.0))
         self._pill_rect = lerp_rect_clamped(self._start_rect, self._target_rect, k, bounds, margin=0.5)
+        self._dot_x = self._start_dot_x + (self._target_dot_x - self._start_dot_x) * k
         self.update()
 
     def _on_slide_finished(self) -> None:
@@ -285,6 +312,7 @@ class SlidingNavCapsule(QFrame):
             g = self._active_btn.geometry()
             if g.width() > 4 and g.height() > 4:
                 self._pill_rect = QRectF(g)
+                self._dot_x = self._dot_x_for_button(self._active_btn, self._pill_rect)
         self.update()
 
     def showEvent(self, event) -> None:
@@ -306,7 +334,7 @@ class SlidingNavCapsule(QFrame):
         p.setOpacity(max(0.0, min(1.0, self._pill_opacity)))
 
         if self._indicator_style == "dot":
-            cx = self._pill_rect.center().x()
+            cx = self._dot_x if self._dot_x > 0.0 else self._pill_rect.center().x()
             cy = float(self.height()) - 2.6
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(self._dot_color)

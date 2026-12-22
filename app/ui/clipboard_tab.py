@@ -42,7 +42,8 @@ class ClipboardTab(QWidget):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setStyleSheet("background: transparent;")
+        self.setObjectName("ClipboardTabRoot")
+        self.setStyleSheet("QWidget#ClipboardTabRoot { background: transparent; }")
         self.clip = clipboard_service
         self.screenshot = screenshot_service
         self._on_toast = on_toast
@@ -143,7 +144,8 @@ class ClipboardTab(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.items_container = QWidget()
-        self.items_container.setStyleSheet("background: transparent;")
+        self.items_container.setObjectName("ClipboardListBox")
+        self.items_container.setStyleSheet("QWidget#ClipboardListBox { background: transparent; }")
         self.items_layout = QVBoxLayout(self.items_container)
         self.items_layout.setContentsMargins(2, 0, 6, 4)
         self.items_layout.setSpacing(0)
