@@ -3,12 +3,73 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import re
+
+from PySide6.QtGui import QColor
 
 # Acentos semánticos unificados en toda la aplicación (cromo siempre neutro)
 SEMANTIC_PROGRESS = "#6BA4C8"  # Azul pizarra suave para progreso y tareas hechas
 SEMANTIC_HIGH = "#E57373"      # Coral suave (prioridad Alta / temperatura crítica)
 SEMANTIC_MEDIUM = "#EAB365"    # Ámbar suave (prioridad Media / advertencia)
 SEMANTIC_LOW = "#6FCF97"       # Verde salvia suave (prioridad Baja / óptima)
+
+_CSS_RGBA_RE = re.compile(
+    r"^\s*rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_css_color(value: str | QColor, fallback: str = "#F5F5F7") -> QColor:
+    """Convierte '#hex', 'rgb(r,g,b)' o 'rgba(r,g,b,a)' (alfa 0..255 o 0..1) a QColor válido."""
+    if isinstance(value, QColor):
+        return QColor(value) if value.isValid() else QColor(fallback)
+    raw = str(value or "").strip()
+    if not raw:
+        return QColor(fallback)
+    m = _CSS_RGBA_RE.match(raw)
+    if m:
+        r = max(0, min(255, int(m.group(1))))
+        g = max(0, min(255, int(m.group(2))))
+        b = max(0, min(255, int(m.group(3))))
+        a_str = m.group(4)
+        if a_str is None:
+            a = 255
+        elif "." in a_str:
+            a_f = float(a_str)
+            a = max(0, min(255, int(round(a_f * 255.0))))
+        else:
+            a_i = int(a_str)
+            a = max(0, min(255, a_i))
+        return QColor(r, g, b, a)
+    c = QColor(raw)
+    return c if c.isValid() else QColor(fallback)
+
+
+def blend_high_contrast_icon_color(
+    base_hex: str,
+    accent_hex: str,
+    mix: float = 0.34,
+    min_luma: float = 0.72,
+) -> str:
+    """Mezcla blanco/base con un color de acento asegurando luminancia alta legible en fondos oscuros."""
+    base = parse_css_color(base_hex, "#EDF1F7")
+    acc = parse_css_color(accent_hex, "#FFFFFF")
+    t = max(0.0, min(1.0, float(mix)))
+    r = int(round(base.red() * (1.0 - t) + acc.red() * t))
+    g = int(round(base.green() * (1.0 - t) + acc.green() * t))
+    b = int(round(base.blue() * (1.0 - t) + acc.blue() * t))
+    c = QColor(max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
+    target = max(0.0, min(0.95, float(min_luma)))
+    # Subir luminancia suavemente hacia blanco si el color del álbum es muy oscuro
+    for _ in range(12):
+        if _relative_luminance(c) >= target:
+            break
+        c = QColor(
+            min(255, int(round(c.red() + (255 - c.red()) * 0.22))),
+            min(255, int(round(c.green() + (255 - c.green()) * 0.22))),
+            min(255, int(round(c.blue() + (255 - c.blue()) * 0.22))),
+        )
+    return c.name()
 
 
 @dataclass(frozen=True)

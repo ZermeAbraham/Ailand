@@ -322,6 +322,10 @@ class SettingsTab(QWidget):
         on_notif_listener_enabled: Optional[Callable[[bool], None]] = None,
         otp_reader_enabled: bool = False,
         on_otp_reader_enabled: Optional[Callable[[bool], None]] = None,
+        otp_allow_any_app: bool = False,
+        on_otp_allow_any_app: Optional[Callable[[bool], None]] = None,
+        on_recheck_notif_permission: Optional[Callable[[], None]] = None,
+        on_test_otp_demo: Optional[Callable[[], None]] = None,
         show_home_diagnostics: bool = True,
         on_show_home_diagnostics: Optional[Callable[[bool], None]] = None,
         parent: Optional[QWidget] = None,
@@ -362,6 +366,10 @@ class SettingsTab(QWidget):
         self._on_notif_listener_enabled = on_notif_listener_enabled
         self._otp_reader_enabled = bool(otp_reader_enabled)
         self._on_otp_reader_enabled = on_otp_reader_enabled
+        self._otp_allow_any_app = bool(otp_allow_any_app)
+        self._on_otp_allow_any_app = on_otp_allow_any_app
+        self._on_recheck_notif_permission = on_recheck_notif_permission
+        self._on_test_otp_demo = on_test_otp_demo
         self._show_home_diagnostics = bool(show_home_diagnostics)
         self._on_show_home_diagnostics = on_show_home_diagnostics
         self._otp_imap_config: dict = dict(otp_imap_config or {})
@@ -1186,6 +1194,16 @@ class SettingsTab(QWidget):
             "Desactivado por defecto. Extrae códigos de verificación en RAM por 30s sin guardarlos en BD ni en el historial Win+V.",
         )
 
+        self._otp_any_app_sw = self._make_switch(
+            self._otp_allow_any_app,
+            self._handle_otp_allow_any_app_toggle,
+        )
+        go.add_row(
+            "Aceptar OTP de cualquier app de notificaciones",
+            self._otp_any_app_sw,
+            "Desactivado por defecto (lista permitida estricta). Actívalo si tu app de banco/SMS/2FA aparece como 'No' en Diagnóstico.",
+        )
+
         self.otp_win_badge = QLabel("Activo" if self._otp_reader_enabled else "Desactivado")
         self.otp_win_badge.setObjectName("Badge")
         go.add_row(
@@ -1374,6 +1392,24 @@ class SettingsTab(QWidget):
             self.diag_outcome_lbl,
             "Solo muestra estado técnico; nunca guarda asuntos, mensajes ni códigos.",
         )
+        diag_btn_wrap = QWidget()
+        dbw = QHBoxLayout(diag_btn_wrap)
+        dbw.setContentsMargins(4, 8, 4, 8)
+        dbw.setSpacing(8)
+        self.btn_recheck_notif = QPushButton("Reverificar permiso Windows")
+        self.btn_recheck_notif.setObjectName("ChipBtn")
+        self.btn_recheck_notif.clicked.connect(
+            lambda: self._on_recheck_notif_permission() if self._on_recheck_notif_permission else None
+        )
+        self.btn_test_otp_demo = QPushButton("Probar código OTP")
+        self.btn_test_otp_demo.setObjectName("ChipBtn")
+        self.btn_test_otp_demo.clicked.connect(
+            lambda: self._on_test_otp_demo() if self._on_test_otp_demo else None
+        )
+        dbw.addWidget(self.btn_recheck_notif)
+        dbw.addWidget(self.btn_test_otp_demo)
+        dbw.addStretch()
+        gd.add_custom_row(diag_btn_wrap)
         vl.addWidget(gd)
         self.update_otp_diagnostic(self._otp_diagnostic)
 
@@ -1567,6 +1603,11 @@ class SettingsTab(QWidget):
         self.otp_win_badge.setText("Activo" if self._otp_reader_enabled else "Desactivado")
         if self._on_otp_reader_enabled is not None:
             self._on_otp_reader_enabled(self._otp_reader_enabled)
+
+    def _handle_otp_allow_any_app_toggle(self, enabled: bool) -> None:
+        self._otp_allow_any_app = bool(enabled)
+        if self._on_otp_allow_any_app is not None:
+            self._on_otp_allow_any_app(self._otp_allow_any_app)
 
     def sync_privacy_switches(self, notif_enabled: bool, otp_enabled: bool) -> None:
         self._notif_listener_enabled = bool(notif_enabled)

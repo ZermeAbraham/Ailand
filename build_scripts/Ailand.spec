@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand v4.3.1."""
+"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand v4.3.2."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files

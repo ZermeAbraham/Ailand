@@ -359,7 +359,8 @@ class MediaService(QObject):
                         reader.read_bytes(part)
                         chunks.extend(part)
                     return bytes(chunks) if chunks else None
-            except Exception:
+            except Exception as exc:
+                log.debug("No se pudo leer miniatura SMTC: %s", exc)
                 return None
             finally:
                 if reader is not None:
@@ -748,6 +749,7 @@ class MediaService(QObject):
             img = img.convertToFormat(QImage.Format.Format_RGBA8888)
             self._last_thumb_cache = (sig, img)
             return img
-        except Exception:
+        except Exception as exc:
+            log.debug("Error decodificando carátula SMTC: %s", exc)
             self._last_thumb_cache = (sig, None)
             return None

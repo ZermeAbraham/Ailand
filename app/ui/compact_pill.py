@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPai
 
 from app.icons import draw_icon_pixmap, wmo_to_icon_name
 from app.services.media_service import MediaSnapshot
-from app.themes import ThemeSpec
+from app.themes import ThemeSpec, parse_css_color
 from app.ui.mascot import paint_expressive_eyes
 
 
@@ -315,9 +315,9 @@ def paint_compact_pill_content(
 
     pad_x = 12.0
     inner = pill_rect.adjusted(pad_x, 4.0, -pad_x, -4.0)
-    text_primary = QColor(theme.text_primary)
-    text_secondary = QColor(theme.text_secondary)
-    accent = QColor(theme.accent)
+    text_primary = parse_css_color(theme.text_primary, "#FFFFFF")
+    text_secondary = parse_css_color(theme.text_secondary, "#CBD5E1")
+    accent = parse_css_color(theme.accent, "#C084FC")
 
     # Modo Drag-Over al arrastrar archivos sobre la píldora (fondo oscuro + foco de color sin líneas punteadas)
     if drag_hover:
@@ -692,7 +692,7 @@ def paint_compact_pill_content(
     elif pomo_running:
         ring_size = 22.0
         ring_rect = QRectF(left_x, cy - ring_size / 2.0, ring_size, ring_size)
-        painter.setPen(QPen(QColor(theme.border_color), 2.5))
+        painter.setPen(QPen(parse_css_color(theme.border_color, "#FFFFFF"), 2.5))
         painter.drawEllipse(ring_rect)
         painter.setPen(QPen(accent, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         span = int(-360 * 16 * max(0.0, min(1.0, pomo_progress)))

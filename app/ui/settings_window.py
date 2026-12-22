@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from app.config import DEFAULT_OTP_PASTE_HOTKEY
 from app.services.gemini_service import GeminiService
-from app.themes import ThemeSpec, build_stylesheet
+from app.themes import ThemeSpec, build_stylesheet, parse_css_color
 from app.ui.settings_tab import SettingsTab
 from modules.display_audio import DisplayAudioManager
 
@@ -232,6 +232,10 @@ class SettingsWindow(QWidget):
         on_notif_listener_enabled: Optional[Callable[[bool], None]] = None,
         otp_reader_enabled: bool = False,
         on_otp_reader_enabled: Optional[Callable[[bool], None]] = None,
+        otp_allow_any_app: bool = False,
+        on_otp_allow_any_app: Optional[Callable[[bool], None]] = None,
+        on_recheck_notif_permission: Optional[Callable[[], None]] = None,
+        on_test_otp_demo: Optional[Callable[[], None]] = None,
         show_home_diagnostics: bool = True,
         on_show_home_diagnostics: Optional[Callable[[bool], None]] = None,
         parent: Optional[QWidget] = None,
@@ -317,6 +321,10 @@ class SettingsWindow(QWidget):
             on_notif_listener_enabled=on_notif_listener_enabled,
             otp_reader_enabled=otp_reader_enabled,
             on_otp_reader_enabled=on_otp_reader_enabled,
+            otp_allow_any_app=otp_allow_any_app,
+            on_otp_allow_any_app=on_otp_allow_any_app,
+            on_recheck_notif_permission=on_recheck_notif_permission,
+            on_test_otp_demo=on_test_otp_demo,
             show_home_diagnostics=show_home_diagnostics,
             on_show_home_diagnostics=on_show_home_diagnostics,
             parent=self,
@@ -388,7 +396,7 @@ class SettingsWindow(QWidget):
             spec.setColorAt(1.0, QColor(255, 255, 255, 32))
             p.setPen(QPen(spec, 1.0))
         else:
-            bg = QColor(t.window_bg)
+            bg = parse_css_color(t.window_bg, "#000000")
             p.fillPath(clip, bg)
             p.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
         p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 18.0, 18.0)

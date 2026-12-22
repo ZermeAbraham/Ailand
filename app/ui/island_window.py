@@ -162,6 +162,7 @@ from app.storage import StorageManager
 from app.themes import (
     FONT_SCALES,
     ThemeSpec,
+    blend_high_contrast_icon_color,
     build_stylesheet,
     get_theme,
     make_oled_gaming_theme,
@@ -343,6 +344,7 @@ class IslandWindow(QWidget):
         self._auto_close_launchers = bool(storage.get_setting("auto_close_launchers", False))
         self._mascot_animations_enabled = bool(storage.get_setting("mascot_animations_enabled", True))
         self._otp_reader_enabled = bool(storage.get_setting("otp_reader_enabled", False))
+        self._otp_allow_any_app = bool(storage.get_setting("otp_allow_any_app", False))
         self._otp_paste_hotkey = str(
             storage.get_setting("otp_paste_hotkey", DEFAULT_OTP_PASTE_HOTKEY) or DEFAULT_OTP_PASTE_HOTKEY
         )
@@ -657,6 +659,10 @@ class IslandWindow(QWidget):
         self.stack = None
 
         self._connect_services()
+        self.otp_reader.set_allow_any_app(self._otp_allow_any_app)
+        if self._otp_reader_enabled and not self.notifications.listener_enabled:
+            self.notifications.set_listener_enabled(True)
+        self.notifications.set_fast_poll(self._otp_reader_enabled)
         self.otp_reader.set_notification_permission(self.notifications.access_status_label)
         self._apply_stored_imap_config()
         QApplication.instance().installEventFilter(self)
@@ -1310,6 +1316,10 @@ class IslandWindow(QWidget):
                 on_notif_listener_enabled=self.set_notif_listener_enabled,
                 otp_reader_enabled=self._otp_reader_enabled,
                 on_otp_reader_enabled=self.set_otp_reader_enabled,
+                otp_allow_any_app=self._otp_allow_any_app,
+                on_otp_allow_any_app=self.set_otp_allow_any_app,
+                on_recheck_notif_permission=self.notifications.recheck_listener,
+                on_test_otp_demo=self.test_otp_notification_demo,
                 otp_imap_config=self.get_otp_imap_config_summary(),
                 on_otp_imap_changed=self.configure_otp_imap,
                 on_otp_imap_cleared=self.clear_otp_imap_account,
@@ -1703,6 +1713,8 @@ class IslandWindow(QWidget):
         notif_tab = self._tabs.get("notifications")
         if notif_tab is not None:
             notif_tab.refresh()
+        if self._state == "toast" and self._toast_category == "otp":
+            return
         if self._state not in ("orb", "fullscreen_micro") and not self._paused_for_game:
             badge = (item.source_app or "")[:10].upper()
             self.show_toast(
@@ -1731,9 +1743,11 @@ class IslandWindow(QWidget):
     def _update_bell_icon(self, unread: Optional[int] = None) -> None:
         if self._hub_container is None:
             return
+        eff = self._effective_theme()
+        idle_hex, active_hex = self._expanded_chrome_icon_colors()
         count = self.notifications.unread_count if unread is None else unread
-        col = self._theme.warning if count > 0 else (
-            self._theme.accent if self._current_tab_id == "notifications" else self._theme.text_secondary
+        col = eff.warning if count > 0 else (
+            active_hex if self._current_tab_id == "notifications" else idle_hex
         )
         self.btn_notifs.setIcon(get_icon("bell", 15, col))
         self.btn_notifs.setToolTip(
@@ -1743,7 +1757,8 @@ class IslandWindow(QWidget):
     def _update_settings_icon(self) -> None:
         if self._hub_container is None:
             return
-        col = self._theme.accent if self._current_tab_id == "settings" else self._theme.text_secondary
+        idle_hex, active_hex = self._expanded_chrome_icon_colors()
+        col = active_hex if self._current_tab_id == "settings" else idle_hex
         self.btn_settings.setIcon(get_icon("gear", 15, col))
 
     # ── Handlers de Servicios y Aura del Álbum ───────────────────────────────
@@ -2373,6 +2388,7 @@ class IslandWindow(QWidget):
         self.storage.set_setting("otp_reader_enabled", enabled)
         if enabled and not self.notifications.listener_enabled:
             self.notifications.set_listener_enabled(True)
+        self.notifications.set_fast_poll(enabled)
         if not enabled:
             self.otp_reader.expire_and_wipe()
         self._apply_stored_imap_config()
@@ -2381,6 +2397,23 @@ class IslandWindow(QWidget):
                 self.notifications.listener_enabled,
                 self._otp_reader_enabled,
             )
+
+    def set_otp_allow_any_app(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self._otp_allow_any_app = enabled
+        self.storage.set_setting("otp_allow_any_app", enabled)
+        self.otp_reader.set_allow_any_app(enabled)
+
+    def test_otp_notification_demo(self) -> None:
+        if not self._otp_reader_enabled:
+            self.set_otp_reader_enabled(True)
+        self.otp_reader._recent_codes.pop(self.otp_reader._code_dedup_key("482910"), None)
+        self.otp_reader.on_notification(
+            "Microsoft.YourPhone_8wekyb3d8bbwe!App",
+            "Enlace Móvil (Prueba)",
+            "Verificación de seguridad",
+            "Tu código de verificación de un solo uso es 482-910. Válido por 10 minutos.",
+        )
 
     def get_otp_imap_config_summary(self) -> dict:
         watcher = self.otp_reader.imap_watcher
@@ -2437,11 +2470,14 @@ class IslandWindow(QWidget):
         if not self._otp_reader_enabled:
             self._otp_reader_enabled = True
             self.storage.set_setting("otp_reader_enabled", True)
-            if self._settings_window is not None:
-                self._settings_window.settings_tab.sync_privacy_switches(
-                    self.notifications.listener_enabled,
-                    self._otp_reader_enabled,
-                )
+        if not self.notifications.listener_enabled:
+            self.notifications.set_listener_enabled(True)
+        self.notifications.set_fast_poll(True)
+        if self._settings_window is not None:
+            self._settings_window.settings_tab.sync_privacy_switches(
+                self.notifications.listener_enabled,
+                self._otp_reader_enabled,
+            )
 
         self._apply_stored_imap_config()
 
@@ -2953,12 +2989,49 @@ class IslandWindow(QWidget):
             return self._media_theme().accent
         return self._theme.accent
 
+    def _expanded_chrome_icon_colors(self) -> tuple[str, str]:
+        """Devuelve (idle_hex, active_hex) con alto contraste en barra superior expandida."""
+        eff = self._effective_theme()
+        if eff.is_dark:
+            album_accent = (
+                self._media_theme().accent
+                if (self._aura_enabled() and self.media.snapshot.source != "none")
+                else ""
+            )
+            idle_hex = (
+                blend_high_contrast_icon_color("#EDF1F7", album_accent, mix=0.35, min_luma=0.78)
+                if album_accent
+                else "#E4E8F0"
+            )
+            active_hex = blend_high_contrast_icon_color(
+                "#FFFFFF",
+                self._active_brand_accent(),
+                mix=0.78,
+                min_luma=0.68,
+            )
+            return idle_hex, active_hex
+        return "#363E4E", eff.accent
+
+    def _refresh_top_bar_icons(self) -> None:
+        if self._hub_container is None:
+            return
+        idle_hex, active_hex = self._expanded_chrome_icon_colors()
+        self.btn_minimal.setIcon(get_icon("minimal", 15, idle_hex))
+        self.btn_orb.setIcon(get_icon("orb", 15, idle_hex))
+        self.btn_pin.setIcon(get_icon("pin", 15, active_hex if self._pinned_open else idle_hex))
+        self.btn_collapse.setIcon(get_icon("collapse", 16, idle_hex))
+        if hasattr(self, "btn_gamer_return"):
+            self.btn_gamer_return.setIcon(get_icon("gamepad", 15, idle_hex))
+            self.btn_gamer_return.setVisible(self._connected_controller_count > 0)
+        self._update_settings_icon()
+        self._update_bell_icon()
+
     def _refresh_nav_icons(self) -> None:
         if self._hub_container is None:
             return
         eff = self._effective_theme()
         fg_act = eff.text_primary
-        fg_sec = eff.text_secondary
+        fg_sec, _active_hex = self._expanded_chrome_icon_colors()
         for tid, btn in self._nav_buttons.items():
             is_act = tid == self._current_tab_id
             btn.setIcon(get_icon(_NAV_ICONS[tid], 13, fg_act if is_act else fg_sec))
@@ -2969,11 +3042,7 @@ class IslandWindow(QWidget):
             radius=11.0,
             dot_color="#FFFFFF" if eff.is_dark else "#141821",
         )
-        if hasattr(self, "btn_gamer_return"):
-            self.btn_gamer_return.setIcon(get_icon("gamepad", 15, fg_sec))
-            self.btn_gamer_return.setVisible(self._connected_controller_count > 0)
-        self._update_settings_icon()
-        self._update_bell_icon()
+        self._refresh_top_bar_icons()
 
     def _apply_media_scope_theme(self) -> None:
         mt = self._media_theme()
@@ -3020,12 +3089,6 @@ class IslandWindow(QWidget):
                 else:
                     tab.apply_theme(eff)
 
-            self.btn_minimal.setIcon(get_icon("minimal", 15, eff.text_secondary))
-            self.btn_orb.setIcon(get_icon("orb", 15, eff.text_secondary))
-            self.btn_pin.setIcon(
-                get_icon("pin", 15, eff.accent if self._pinned_open else eff.text_secondary)
-            )
-            self.btn_collapse.setIcon(get_icon("collapse", 16, eff.text_secondary))
             self._refresh_nav_icons()
 
         if self._quick_ask_widget is not None:
@@ -3442,6 +3505,8 @@ class IslandWindow(QWidget):
             return
         if self._paused_for_game or self._state in ("game_bar", "vram_alert"):
             return
+        if self._state == "toast" and self._toast_category == "otp" and cat != "otp":
+            return
         if self._state in ("orb", "fullscreen_micro", "expanded", "quick_ask") and cat != "otp":
             if self._state == "expanded" and self._hub_container is not None:
                 msg = f"{title} — {subtitle}" if subtitle else title
@@ -3676,14 +3741,12 @@ class IslandWindow(QWidget):
 
     def _toggle_pin_open(self) -> None:
         self._pinned_open = not self._pinned_open
+        idle_hex, active_hex = self._expanded_chrome_icon_colors()
+        pin_col = active_hex if self._pinned_open else idle_hex
         if self._hub_container is not None:
-            self.btn_pin.setIcon(
-                get_icon("pin", 15, self._theme.accent if self._pinned_open else self._theme.text_secondary)
-            )
+            self.btn_pin.setIcon(get_icon("pin", 15, pin_col))
         if self._minimal_hub is not None and hasattr(self._minimal_hub, "btn_pin"):
-            self._minimal_hub.btn_pin.setIcon(
-                get_icon("pin", 13, self._theme.accent if self._pinned_open else self._theme.text_secondary)
-            )
+            self._minimal_hub.btn_pin.setIcon(get_icon("pin", 13, pin_col))
 
     def _set_suppress_collapse(self, flag: bool) -> None:
         self._suppress_auto_collapse = flag

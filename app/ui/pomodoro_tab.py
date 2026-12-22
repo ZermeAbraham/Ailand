@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from app.services.pomodoro_service import PomodoroService
 from app.storage import StorageManager
-from app.themes import SEMANTIC_HIGH, ThemeSpec
+from app.themes import SEMANTIC_HIGH, ThemeSpec, parse_css_color
 
 
 class PomodoroRingWidget(QWidget):
@@ -40,8 +40,8 @@ class PomodoroRingWidget(QWidget):
     def set_theme(self, theme: ThemeSpec) -> None:
         self._accent = QColor(SEMANTIC_HIGH if theme.is_dark else theme.accent)
         self._track = QColor(255, 255, 255, 26) if theme.is_dark else QColor(20, 24, 33, 26)
-        self._text_col = QColor(theme.text_primary)
-        self._sub_col = QColor(theme.text_secondary)
+        self._text_col = parse_css_color(theme.text_primary, "#FFFFFF")
+        self._sub_col = parse_css_color(theme.text_secondary, "#CBD5E1")
         self.update()
 
     def set_state(self, remaining_sec: int, total_sec: int, mode_label: str) -> None:

@@ -808,7 +808,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         mime_drag = QMimeData()
         mime_drag.setUrls([QUrl.fromLocalFile(str(sample_doc)), QUrl.fromLocalFile(str(sample_img))])
         drag_ev = QDragEnterEvent(
-            QPointF(210, 40).toPoint(),
+            QPointF(210, 40),
             Qt.DropAction.CopyAction,
             mime_drag,
             Qt.MouseButton.LeftButton,
@@ -816,7 +816,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         )
         island.dragEnterEvent(drag_ev)
         move_ev = QDragMoveEvent(
-            QPointF(260, 95).toPoint(),
+            QPointF(260, 95),
             Qt.DropAction.CopyAction,
             mime_drag,
             Qt.MouseButton.LeftButton,
@@ -860,7 +860,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         island._set_outgoing_drag_state(True)
         assert not island.acceptDrops(), "IslandWindow debe desactivar acceptDrops durante drag-out"
         self_drag_ev = QDragEnterEvent(
-            QPointF(210, 40).toPoint(),
+            QPointF(210, 40),
             Qt.DropAction.CopyAction,
             mime_drag,
             Qt.MouseButton.LeftButton,
@@ -1757,6 +1757,9 @@ def test_v341_fixes(tmp_dir: Path) -> None:
     island.show()
     QApplication.processEvents()
     try:
+        from app.services.media_service import MediaSnapshot
+
+        island.media.inject_preview(MediaSnapshot(source="none"), None)
         island._oled_care_active = True
         island._eye_mood = "sleep"
         island.set_theme("oled_dynamic")
@@ -2961,7 +2964,7 @@ def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
     from app.ui.island_window import IslandWindow
     from modules.gamepad_monitor import _XINPUT_GAMEPAD, _parse_xinput_state, parse_dualsense_report
 
-    assert APP_VERSION == "4.3.1"
+    assert APP_VERSION == "4.3.2"
     assert (MINIMAL_HUB_W, MINIMAL_HUB_H) == (524, 188)
     assert (GAME_BAR_W, GAME_BAR_H) == (740, 348)
     assert len(THEMES) == 6
@@ -3125,6 +3128,160 @@ def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
     print("[PASS] v4.3.1 Visual System & HUD: 6 temas ZIP, Ajustes, HUD Gamer 740x348, RS scroll, hotkeys y seguridad Updater")
 
 
+def test_v432_otp_colors_and_http(tmp_dir: Path) -> None:
+    import io as _io
+    from app.http_client import HttpClientError, _read_bounded
+    from app.icons import draw_icon_pixmap
+    from app.services.media_service import MediaSnapshot, _generate_demo_artwork
+    from app.themes import blend_high_contrast_icon_color, get_theme, parse_css_color
+    from modules.otp_reader import extract_otp_code, is_allowed_otp_source
+
+    # 1) parse_css_color y render de iconos sobre rgba(...) nunca negros
+    c1 = parse_css_color("rgba(255, 255, 255, 178)")
+    assert c1.isValid() and (c1.red(), c1.green(), c1.blue(), c1.alpha()) == (255, 255, 255, 178)
+    c2 = parse_css_color("rgba(255, 255, 255, 0.5)")
+    assert c2.isValid() and 126 <= c2.alpha() <= 129
+    c3 = parse_css_color("rgb(10, 20, 30)")
+    assert c3.isValid() and (c3.red(), c3.green(), c3.blue(), c3.alpha()) == (10, 20, 30, 255)
+    c4 = parse_css_color("#C084FC")
+    assert c4.isValid() and c4.name().upper() == "#C084FC"
+    c5 = parse_css_color("not-a-color", "#123456")
+    assert c5.isValid() and c5.name().upper() == "#123456"
+
+    # Icono dibujado con rgba(...) blanco debe tener píxeles luminosos (no negro!)
+    px_img = draw_icon_pixmap("gear", 16, "rgba(255, 255, 255, 178)").toImage()
+    opaque_lum = []
+    for y in range(px_img.height()):
+        for x in range(px_img.width()):
+            qc = px_img.pixelColor(x, y)
+            if qc.alpha() > 80:
+                opaque_lum.append((qc.red() + qc.green() + qc.blue()) / 3.0)
+    assert opaque_lum and (sum(opaque_lum) / len(opaque_lum)) > 200.0, "Icono rgba blanco no debe salir negro"
+
+    # Mezcla de alto contraste con color oscuro del álbum mantiene alta luminancia
+    bright_hex = blend_high_contrast_icon_color("#EDF1F7", "#120820", mix=0.5, min_luma=0.72)
+    bright_q = parse_css_color(bright_hex)
+    assert (bright_q.red() + bright_q.green() + bright_q.blue()) / 3.0 > 180.0
+
+    # 2) Extractor OTP reforzado para notificaciones reales de Windows
+    assert extract_otp_code("Security", "Your login code is 482910") == "482910"
+    assert extract_otp_code("Microsoft", "Your Microsoft single-use code is 819204") == "819204"
+    assert extract_otp_code("Instagram", "482910 is your Instagram code. Don't share it.") == "482910"
+    assert extract_otp_code("Verify", "Use 739104 to verify your account") == "739104"
+    assert extract_otp_code("Verificar", "Usa 512839 para verificar tu identidad") == "512839"
+    assert extract_otp_code("BBVA", "Tu NIP dinámico es 482910") == "482910"
+    assert extract_otp_code("Google", "G-918273 is your Google verification code.") == "918273"
+    assert extract_otp_code("Banco", "Cuenta terminada en 4512. Tu código de verificación es 839201") == "839201"
+    assert extract_otp_code("Verificación", "Tu código es 482\u00a0910") == "482910"
+    verbose = (
+        "Notificación de seguridad de tu cuenta corporativa en línea — "
+        "alguien solicitó iniciar sesión desde un nuevo navegador en Windows 11. "
+        "Código temporal: 604821"
+    )
+    assert extract_otp_code("Aviso de seguridad", verbose) == "604821"
+
+    # Falsos positivos rechazados
+    assert extract_otp_code("Address", "Update your zip code 90210") is None
+    assert extract_otp_code("Offer", "Use promo code 2026 today") is None
+    assert extract_otp_code("Support", "Error code 4040 occurred") is None
+    assert extract_otp_code("Compra", "Total $1,250.00 MXN aprobado") is None
+    assert extract_otp_code("Envío", "Pedido #849201 en camino") is None
+    assert extract_otp_code("Resumen", "Fecha 12/04/2026 estado de cuenta") is None
+    assert extract_otp_code("Soporte", "Tel: 55123456 para aclaraciones") is None
+
+    # Allowlist ampliada pero conservando bloqueos estrictos por defecto
+    assert is_allowed_otp_source("Intel.Unison", "Intel Unison")
+    assert is_allowed_otp_source("org.kde.kdeconnect", "KDE Connect")
+    assert is_allowed_otp_source("Discord", "Discord")
+    assert is_allowed_otp_source("Signal", "Signal")
+    assert not is_allowed_otp_source("Steam.exe", "Steam")
+    assert not is_allowed_otp_source("notepad.exe", "Notepad")
+
+    # 3) _read_bounded en http_client.py
+    class _FakeResp:
+        def __init__(self, data: bytes) -> None:
+            self._buf = _io.BytesIO(data)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+    assert _read_bounded(_FakeResp(b"hello"), 10) == b"hello"
+    exceeded = False
+    try:
+        _read_bounded(_FakeResp(b"0123456789X"), 10)
+    except HttpClientError:
+        exceeded = True
+    assert exceeded is True
+
+    # 4) Integración en IslandWindow: iconos barra superior luminosos, anti-clobber OTP, IMAP->listener y allow_any_app
+    st = StorageManager(tmp_dir / "v432_otp_icons.db")
+    island = IslandWindow(st)
+    orig_connect = island.otp_reader.imap_watcher._connect_and_login
+    try:
+        # Iconos expandidos con tema oscuro + aura de álbum activa nunca negros
+        island.set_theme("album_aura")
+        island.media.inject_preview(
+            MediaSnapshot(source="smtc", title="Night Track", artist="Artist", is_playing=True),
+            _generate_demo_artwork(),
+        )
+        island.expand("home")
+        QApplication.processEvents()
+        for btn in (island.btn_settings, island.btn_minimal, island.btn_orb, island.btn_pin, island.btn_collapse, island.btn_notifs):
+            img = btn.icon().pixmap(16, 16).toImage()
+            lums = []
+            for y in range(img.height()):
+                for x in range(img.width()):
+                    qc = img.pixelColor(x, y)
+                    if qc.alpha() > 80:
+                        lums.append((qc.red() + qc.green() + qc.blue()) / 3.0)
+            assert lums and (sum(lums) / len(lums)) > 140.0, f"Icono {btn.toolTip()} demasiado oscuro"
+
+        # Anti-clobber: notificación normal no reemplaza un toast OTP activo
+        island.set_otp_reader_enabled(True)
+        island.otp_reader.on_notification("YourPhone", "Enlace Móvil", "Seguridad", "Tu código es 551122")
+        QApplication.processEvents()
+        assert island._state == "toast" and island._toast_category == "otp"
+        island.notifications.push_notification("Sistema", "Actualización menor", "Sin código", category="system", trigger_toast=True)
+        QApplication.processEvents()
+        assert island._state == "toast" and island._toast_category == "otp"
+        assert "551122" in island._toast_title
+
+        # allow_any_app permite apps fuera de allowlist solo si el usuario lo activa
+        island.otp_reader.expire_and_wipe()
+        assert island.otp_reader.on_notification("CustomBank.App", "MiBanco", "Token", "Tu código es 998877") is None
+        island.set_otp_allow_any_app(True)
+        assert island.otp_reader.on_notification("CustomBank.App", "MiBanco", "Token", "Tu código es 998877") == "998877"
+        island.set_otp_allow_any_app(False)
+
+        # IMAP auto-activa listener de notificaciones y fast_poll
+        island.notifications.set_listener_enabled(False)
+        island.notifications.set_fast_poll(False)
+        island._otp_reader_enabled = False
+        island.otp_reader.imap_watcher._connect_and_login = lambda *_a, **_k: (_ for _ in ()).throw(OSError("offline"))
+        island.configure_otp_imap({
+            "enabled": True,
+            "provider": "gmail",
+            "host": "imap.gmail.com",
+            "port": 993,
+            "email": "u@example.com",
+            "password": "abcd efgh ijkl mnop",
+        })
+        assert island._otp_reader_enabled is True
+        assert island.notifications.listener_enabled is True
+        assert island.notifications._fast_poll is True
+        island.clear_otp_imap_account()
+    finally:
+        island.otp_reader.imap_watcher._connect_and_login = orig_connect
+        island.shutdown()
+        island.close()
+        QApplication.processEvents()
+        st.close()
+
+    # Verificar tema claro mantiene iconos oscuros legibles
+    assert get_theme("minimal_snow").is_dark is False
+    print("[PASS] v4.3.2 OTP Windows, parse_css_color, iconos expandidos luminosos y http max_bytes")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -3177,6 +3334,8 @@ def main() -> int:
         test_fase4_mascot_idle_and_readme(tmp_dir)
         gc.collect()
         test_v431_visual_system_and_hud(tmp_dir)
+        gc.collect()
+        test_v432_otp_colors_and_http(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

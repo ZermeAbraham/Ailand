@@ -30,8 +30,21 @@ from app.services.media_service import MediaSnapshot
 from app.services.pomodoro_service import PomodoroService
 from app.services.shelf_ocr_service import ShelfItem, ShelfOcrService
 from app.storage import StorageManager
-from app.themes import SEMANTIC_PROGRESS, THEMES, ThemeSpec, accent_foreground_color, build_stylesheet
-from app.ui.design_widgets import ElidedLabel, MinimalCheckBox, make_hairline_sep
+from app.themes import (
+    SEMANTIC_PROGRESS,
+    THEMES,
+    ThemeSpec,
+    accent_foreground_color,
+    blend_high_contrast_icon_color,
+    build_stylesheet,
+    parse_css_color,
+)
+from app.ui.design_widgets import (
+    AuraCoverWidget as _AuraCoverWidget,
+    ElidedLabel,
+    MinimalCheckBox,
+    make_hairline_sep,
+)
 from app.ui.mascot import MascotWidget
 from app.ui.motion import SlidingNavCapsule, fade_widget, spring_drop_pop
 from app.ui.shelf_tab import _DraggableShelfCard, _fmt_size
@@ -70,90 +83,6 @@ def _round_tile_pixmap(px: QPixmap, size: int, radius: int = 10) -> QPixmap:
     p.drawPixmap((size - scaled.width()) // 2, (size - scaled.height()) // 2, scaled)
     p.end()
     return out
-
-
-class _AuraCoverWidget(QWidget):
-    """Portada redondeada con halo radial difuminado reactivo al color del álbum (puro QPainter, 0% CPU en reposo)."""
-
-    def __init__(self, cover_size: int = 80, glow_pad: int = 12, radius: int = 12, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self._cover_size = int(cover_size)
-        self._glow_pad = int(glow_pad)
-        self._radius = int(radius)
-        total = self._cover_size + self._glow_pad * 2
-        self.setFixedSize(total, total)
-        self._pixmap: Optional[QPixmap] = None
-        self._primary = QColor("#C084FC")
-        self._secondary = QColor("#38BDF8")
-        self._is_dark = True
-
-    def setPixmap(self, px: Optional[QPixmap]) -> None:
-        self._pixmap = px if (px is not None and not px.isNull()) else None
-        self.update()
-
-    def set_aura_colors(self, primary: QColor, secondary: Optional[QColor] = None, is_dark: Optional[bool] = None) -> None:
-        if primary.isValid():
-            self._primary = QColor(primary)
-        if secondary is not None and secondary.isValid():
-            self._secondary = QColor(secondary)
-        else:
-            self._secondary = QColor(self._primary).darker(125)
-        if is_dark is not None:
-            self._is_dark = bool(is_dark)
-        self.update()
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
-        pad = float(self._glow_pad)
-        sz = float(self._cover_size)
-        cover_rect = QRectF(pad, pad, sz, sz)
-        center = cover_rect.center()
-
-        # Halo radial suave detrás de la carátula con el color del álbum
-        c1 = self._primary
-        c2 = self._secondary
-        outer_alpha = 114 if self._is_dark else 48
-        mid_alpha = 48 if self._is_dark else 20
-        glow1 = QRadialGradient(center, sz * 0.5 + pad * 0.96)
-        glow1.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), outer_alpha))
-        glow1.setColorAt(0.58, QColor(c1.red(), c1.green(), c1.blue(), mid_alpha))
-        glow1.setColorAt(1.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.fillRect(self.rect(), glow1)
-
-        sec_center = QPointF(center.x() + sz * 0.14, center.y() + sz * 0.16)
-        glow2 = QRadialGradient(sec_center, sz * 0.48 + pad * 0.75)
-        glow2.setColorAt(0.0, QColor(c2.red(), c2.green(), c2.blue(), 44 if self._is_dark else 20))
-        glow2.setColorAt(1.0, QColor(c2.red(), c2.green(), c2.blue(), 0))
-        p.fillRect(self.rect(), glow2)
-
-        # Portada redondeada
-        clip = QPainterPath()
-        clip.addRoundedRect(cover_rect, float(self._radius), float(self._radius))
-        p.save()
-        p.setClipPath(clip)
-        if self._pixmap is not None and not self._pixmap.isNull():
-            px_w = self._pixmap.width() / max(1.0, self._pixmap.devicePixelRatio())
-            px_h = self._pixmap.height() / max(1.0, self._pixmap.devicePixelRatio())
-            dx = cover_rect.left() + (sz - px_w) * 0.5
-            dy = cover_rect.top() + (sz - px_h) * 0.5
-            p.drawPixmap(QPointF(dx, dy), self._pixmap)
-        else:
-            bg = QColor(255, 255, 255, 16) if self._is_dark else QColor(20, 24, 33, 18)
-            p.fillRect(cover_rect, bg)
-            ico = draw_icon_pixmap("music", size=28, color=c1.name())
-            p.drawPixmap(int(center.x() - 14), int(center.y() - 14), ico)
-        p.restore()
-
-        # Borde hairline sutil sobre la carátula
-        rim = QColor(255, 255, 255, 22) if self._is_dark else QColor(20, 24, 33, 24)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(rim, 1.0))
-        p.drawRoundedRect(cover_rect.adjusted(0.5, 0.5, -0.5, -0.5), float(self._radius), float(self._radius))
-        p.end()
 
 
 class _MinimalDropOverlay(QWidget):
@@ -1469,10 +1398,18 @@ class MinimalHubWidget(QWidget):
             build_stylesheet(theme, font_scale) + "\n" + self.minimal_qss_overrides(theme, font_scale)
         )
         on_acc = accent_foreground_color(theme)
-        top_ico_col = "#D4D8E0" if theme.is_dark else "#4B5563"
+        if theme.is_dark:
+            top_ico_col = (
+                blend_high_contrast_icon_color("#E4E8F0", theme.accent, mix=0.35, min_luma=0.78)
+                if theme.is_album_aura
+                else "#E4E8F0"
+            )
+            bell_col = "#F0F4FA"
+        else:
+            top_ico_col = "#363E4E"
+            bell_col = "#1F2937"
         play_ico_col = "#0A0A0D" if theme.is_dark else "#FFFFFF"
         media_ico_col = "#F5F5F7" if theme.is_dark else "#141821"
-        bell_col = "#E8ECF2" if theme.is_dark else "#1F2937"
 
         self.drop_overlay.set_accent(theme.accent)
         self.btn_gem.setIcon(get_icon("gemini", 14, top_ico_col))
@@ -1492,7 +1429,7 @@ class MinimalHubWidget(QWidget):
             self.t_btn_add.setIcon(get_icon("plus", 14, play_ico_col))
 
         if not theme.is_album_aura:
-            acc_col = QColor(theme.accent)
+            acc_col = parse_css_color(theme.accent, "#C084FC")
             self.h_cover.set_aura_colors(acc_col, acc_col.darker(135), is_dark=theme.is_dark)
             self.m_cover.set_aura_colors(acc_col, acc_col.darker(135), is_dark=theme.is_dark)
         else:

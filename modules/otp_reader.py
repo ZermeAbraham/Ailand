@@ -40,11 +40,18 @@ _VK_CONTROL = 0x11
 _VK_V = 0x56
 
 _ALLOWED_AUMID_OR_APP = (
+    "imap_email",
     "chrome",
+    "chromium",
     "msedge",
     "edge",
     "brave",
     "firefox",
+    "floorp",
+    "waterfox",
+    "librewolf",
+    "thorium",
+    "yandex",
     "outlook",
     "olk",
     "outlookforwindows",
@@ -52,15 +59,45 @@ _ALLOWED_AUMID_OR_APP = (
     "microsoft.windowscommunicationsapps",
     "yourphone",
     "phoneexperiencehost",
+    "phone",
+    "link to windows",
     "enlace móvil",
     "enlace movil",
+    "vínculo con windows",
+    "vinculo con windows",
     "phone link",
+    "unison",
+    "kdeconnect",
+    "kde connect",
+    "samsungflow",
+    "samsung flow",
+    "pushbullet",
     "correo",
     "mail",
     "gmail",
+    "yahoo",
+    "zoho",
+    "fastmail",
+    "tutanota",
+    "bluemail",
+    "blue mail",
+    "canary",
+    "postbox",
+    "airmail",
+    "spike",
+    "twobird",
+    "icloud",
     "google",
     "whatsapp",
     "telegram",
+    "signal",
+    "beeper",
+    "messenger",
+    "viber",
+    "slack",
+    "teams",
+    "msteams",
+    "discord",
     "proton",
     "spark",
     "wino",
@@ -74,6 +111,15 @@ _ALLOWED_AUMID_OR_APP = (
     "zen",
     "mensajes",
     "messages",
+    "sms",
+    "authenticator",
+    "authy",
+    "1password",
+    "bitwarden",
+    "ente",
+    "2fas",
+    "duo",
+    "okta",
 )
 
 IMAP_UNAVAILABLE_PROVIDERS: dict[str, str] = {
@@ -141,23 +187,53 @@ _LOGIN_TITLE_HINTS = (
     "amazon",
 )
 
+_INVISIBLE_WS_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_SPECIAL_WS_RE = re.compile(r"[\u00a0\u2009\u202f\u2007]")
+_GOOGLE_G_CODE_RE = re.compile(r"(?<![A-Za-z0-9])G-(\d{6})(?!\d)")
+
 _OTP_ANCHORS_RE = re.compile(
-    r"(c[oó]digo|verificaci[oó]n|verification|confirmaci[oó]n|confirmar|"
-    r"security\s*code|one[-\s]?time|otp|2fa|acceso|clave|passcode|token|"
-    r"temporal|autenticaci[oó]n|ingresar|inicio\s+de\s+sesi[oó]n|pin\b)",
+    r"(c[oó]digo(?!\s+(?:postal|de\s+descuento|promocional|de\s+error|de\s+barras|qr|fuente))"
+    r"|(?<!zip\s)(?<!postal\s)(?<!promo\s)(?<!discount\s)(?<!coupon\s)(?<!error\s)(?<!status\s)(?<!area\s)(?<!bar\s)(?<!qr\s)(?<!source\s)\bcode\b"
+    r"|verificaci[oó]n|verificar|verification|\bverify\b"
+    r"|confirmaci[oó]n|confirmar|confirmation|\bconfirm\b"
+    r"|security|seguridad|one[-\s]?time|single[-\s]?use|un\s+solo\s+uso"
+    r"|\botp\b|\b2fa\b|\bmfa\b|two[-\s]?factor|doble\s+factor|dos\s+pasos"
+    r"|acceso|clave|passcode|\btoken\b|temporal|desbloqueo|recuperaci[oó]n|recovery"
+    r"|autenticaci[oó]n|autenticar|authentication|authenticate"
+    r"|ingresar|ingresa|introduce|inicio\s+de\s+sesi[oó]n|iniciar\s+sesi[oó]n"
+    r"|sign[-\s]?in|signin|log[-\s]?in|login|validar|validaci[oó]n"
+    r"|autorizar|autorizaci[oó]n|\bnip\b|\bpin\b|\bG-\d{6}\b)",
     re.IGNORECASE,
 )
 _OTP_TOKEN_RE = re.compile(
     r"(?<![#\w])(\d{4}[-\s]\d{4}|\d{3}[-\s]\d{3,4}|\d{2}[-\s]\d{2}[-\s]\d{2}|[A-Z0-9]{3}[-\s][A-Z0-9]{3}|[A-Z0-9]{4,8})(?![\w])"
 )
-_CURRENCY_BEFORE_RE = re.compile(r"(?:[$€£¥]\s*|(?:MXN|USD|EUR|GBP|CAD)\s*)$", re.IGNORECASE)
-_CURRENCY_AFTER_RE = re.compile(r"^\s*(?:MXN|USD|EUR|GBP|CAD|pesos|d[oó]lares|euros)\b", re.IGNORECASE)
-_FALSE_POSITIVE_BEFORE_RE = re.compile(
-    r"(?:pedido|orden|order|factura|invoice|ticket|folio|gu[ií]a|tracking|"
-    r"ref(?:erencia)?|total|importe|monto|precio|tel[eé]fono|llama\s+al|call|color|background)\s*[#:\-Nn°º.\s]*$",
+_CURRENCY_BEFORE_RE = re.compile(r"(?:[$€£¥]\s*|(?:MXN|USD|EUR|GBP|CAD|ARS|COP|CLP|PEN|BRL)\s*)$", re.IGNORECASE)
+_CURRENCY_AFTER_RE = re.compile(
+    r"^\s*(?:MXN|USD|EUR|GBP|CAD|ARS|COP|CLP|PEN|BRL|pesos|d[oó]lares|euros)\b",
     re.IGNORECASE,
 )
-_EXPLICIT_PIN_COLON_RE = re.compile(r"(?:c[oó]digo|otp|pin|passcode)\s*:\s*$", re.IGNORECASE)
+_FALSE_POSITIVE_BEFORE_RE = re.compile(
+    r"(?:pedido|orden|order|factura|invoice|ticket|folio|gu[ií]a|tracking|"
+    r"ref(?:erencia)?|total|importe|monto|precio|tel[eé]fono|\btel\b|llama\s+al|call|"
+    r"color|background|terminada\s+en|terminaci[oó]n|ending\s+in|last\s+4|[uú]ltimos\s+4|"
+    r"tarjeta|card|cuenta|account|puerto|port|ext\.?|c\.?p\.?|zip)\s*[#:\-Nn°º.\s]*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_PIN_COLON_RE = re.compile(
+    r"(?:c[oó]digo|code|otp|pin|nip|passcode|clave|token)\s*(?::|es|is|[-—])\s*$",
+    re.IGNORECASE,
+)
+_LABEL_CUE_BEFORE_RE = re.compile(
+    r"(?:c[oó]digo|code|otp|pin|nip|passcode|clave|token|2fa|mfa)(?:[^\n\dA-Z]{0,24})(?::|es|is|[-—])\s*$",
+    re.IGNORECASE,
+)
+_LABEL_CUE_AFTER_RE = re.compile(
+    r"^\s*(?:es\s+(?:tu|su|el)\s+(?:c[oó]digo|clave|otp|pin|nip|token)|is\s+(?:your|the)\s+(?:[a-z0-9\-]+\s+){0,2}(?:code|otp|pin|passcode|token))",
+    re.IGNORECASE,
+)
+_CALENDAR_YEARS = {str(y) for y in range(2020, 2036)}
+_MAX_OTP_ANCHOR_DIST = 140
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -248,16 +324,36 @@ def is_allowed_otp_source(aumid: str, app_name: str = "") -> bool:
     return any(tok in combined for tok in _ALLOWED_AUMID_OR_APP)
 
 
+def _normalize_otp_text(title: str, body: str) -> str:
+    raw = f"{title or ''} {body or ''}"
+    raw = _INVISIBLE_WS_RE.sub("", raw)
+    raw = _SPECIAL_WS_RE.sub(" ", raw)
+    return raw.strip()
+
+
 def diagnose_otp_extraction(title: str, body: str) -> tuple[Optional[str], str]:
-    """Extrae código OTP y devuelve motivo legible sin exponer contenido ni códigos."""
-    text = f"{title or ''} {body or ''}".strip()
+    """Extrae código OTP por puntuación contextual y devuelve motivo legible sin exponer secretos."""
+    text = _normalize_otp_text(title, body)
     if not text:
         return None, "Notificación vacía"
     anchors = [m for m in _OTP_ANCHORS_RE.finditer(text)]
     if not anchors:
         return None, "Sin palabra ancla OTP (código, verificación, 2FA, PIN...)"
 
+    candidates: list[tuple[int, int, str]] = []  # (score, -start, token)
     saw_candidate = False
+
+    # Formato explícito Google SMS/correo: G-123456
+    for gm in _GOOGLE_G_CODE_RE.finditer(text):
+        saw_candidate = True
+        g_tok = gm.group(1)
+        g_start, g_end = gm.span()
+        before_g = text[max(0, g_start - 8) : g_start]
+        after_g = text[g_end : min(len(text), g_end + 8)]
+        if "://" in before_g or after_g.startswith("/"):
+            continue
+        candidates.append((120, -g_start, g_tok))
+
     for m in _OTP_TOKEN_RE.finditer(text):
         raw_tok = m.group(1)
         tok = raw_tok.replace("-", "").replace(" ", "")
@@ -267,24 +363,58 @@ def diagnose_otp_extraction(title: str, body: str) -> tuple[Optional[str], str]:
         saw_candidate = True
         start, end = m.span()
         before = text[max(0, start - 6) : start]
-        before_wide = text[max(0, start - 32) : start]
-        after = text[end : min(len(text), end + 12)]
-        if _CURRENCY_BEFORE_RE.search(before_wide) or _CURRENCY_AFTER_RE.search(after):
+        before_wide = text[max(0, start - 38) : start]
+        after = text[end : min(len(text), end + 38)]
+        after_short = after[:12]
+
+        # Rechazar montos, decimales, URLs y horas (14:30)
+        if _CURRENCY_BEFORE_RE.search(before_wide) or _CURRENCY_AFTER_RE.search(after_short):
             continue
-        if before.endswith(",") or after.startswith(","):
+        if before.endswith(",") or after_short.startswith(","):
             continue
-        if after.startswith(".") and len(after) > 1 and after[1].isdigit():
+        if after_short.startswith(".") and len(after_short) > 1 and after_short[1].isdigit():
+            continue
+        if before.endswith("/") or before.endswith("=") or "://" in before_wide[-16:]:
+            continue
+        if before.endswith("/") and after_short.startswith("/"):
+            continue
+        # Evitar horas tipo 14:30 o fechas tipo 12/04/2026
+        if before and before[-1] == "/" and after_short and after_short[0] == "/":
+            continue
+        if before and before[-1].isdigit() and after_short and after_short[0] == ":":
             continue
         if _FALSE_POSITIVE_BEFORE_RE.search(before_wide):
             continue
-        # Exigir cercanía real (<= 75 chars) con la palabra ancla OTP
-        near_anchor = any(min(abs(start - a.end()), abs(a.start() - end)) <= 75 for a in anchors)
-        if not near_anchor:
+
+        # Cercanía con palabra ancla OTP (hasta 140 chars para notificaciones largas)
+        min_dist = min(min(abs(start - a.end()), abs(a.start() - end)) for a in anchors)
+        if min_dist > _MAX_OTP_ANCHOR_DIST:
             continue
-        # Descartar años calendarios comunes salvo si están pegados a "código/otp/pin:"
-        if tok in {"2020", "2021", "2022", "2023", "2024", "2025", "2026", "2027", "2028", "2029", "2030"} and not _EXPLICIT_PIN_COLON_RE.search(before_wide):
+        # Descartar años calendarios comunes salvo si llevan etiqueta explícita antes
+        if tok in _CALENDAR_YEARS and not _EXPLICIT_PIN_COLON_RE.search(before_wide):
             continue
-        return tok, "Código extraído"
+
+        is_pure_digits = tok.isdigit()
+        has_sep = "-" in raw_tok or " " in raw_tok
+        if is_pure_digits and len(tok) == 6:
+            score = 40
+        elif is_pure_digits and has_sep:
+            score = 34
+        elif is_pure_digits:
+            score = 26
+        else:
+            score = 18
+
+        if _LABEL_CUE_BEFORE_RE.search(before_wide):
+            score += 45
+        if _LABEL_CUE_AFTER_RE.search(after):
+            score += 45
+        score += int(30 * max(0.0, 1.0 - (min_dist / float(_MAX_OTP_ANCHOR_DIST))))
+        candidates.append((score, -start, tok))
+
+    if candidates:
+        candidates.sort(reverse=True)
+        return candidates[0][2], "Código extraído"
     if saw_candidate:
         return None, "Descartado como falso positivo (monto, año, pedido o lejos del ancla)"
     return None, "No se encontró secuencia válida de 4-8 dígitos"
@@ -302,8 +432,8 @@ def is_clipboard_excluded_from_monitor() -> bool:
         fmt = _user32.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
         if fmt and _user32.IsClipboardFormatAvailable(fmt):
             return True
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("No se pudo verificar ExcludeClipboardContentFromMonitorProcessing: %s", exc)
     return False
 
 
@@ -483,11 +613,13 @@ class OtpReader(QObject):
         self._paste_in_progress = False
         self._recent_salt = os.urandom(16)
         self._recent_codes: dict[str, float] = {}
+        self._allow_any_app = False
         self._notification_permission = "Desactivado"
         self._last_diagnostic: dict = {
             "permission": self._notification_permission,
             "channel": "",
             "source_app": "—",
+            "aumid": "",
             "allowed_source": None,
             "outcome": "Sin eventos aún",
             "timestamp": "",
@@ -504,6 +636,13 @@ class OtpReader(QObject):
     @property
     def has_active_otp(self) -> bool:
         return bool(self._active_code)
+
+    @property
+    def allow_any_app(self) -> bool:
+        return self._allow_any_app
+
+    def set_allow_any_app(self, enabled: bool) -> None:
+        self._allow_any_app = bool(enabled)
 
     @property
     def is_suspended(self) -> bool:
@@ -536,11 +675,13 @@ class OtpReader(QObject):
         source_app: str,
         allowed_source: Optional[bool],
         outcome: str,
+        aumid: str = "",
     ) -> None:
         self._last_diagnostic = {
             "permission": self._notification_permission,
             "channel": channel,
             "source_app": (source_app or "Desconocida")[:64],
+            "aumid": (aumid or "")[:64],
             "allowed_source": allowed_source,
             "outcome": outcome,
             "timestamp": datetime.now().strftime("%H:%M:%S"),
@@ -570,29 +711,29 @@ class OtpReader(QObject):
         channel = "imap" if aumid == "imap_email" else "notification"
         src_label = (app_name or aumid or "Desconocida").strip()
         if self._suspended:
-            self._record_diagnostic(channel, src_label, None, "Suspendido por Modo Juego")
+            self._record_diagnostic(channel, src_label, None, "Suspendido por Modo Juego", aumid=aumid)
             return None
-        allowed = is_allowed_otp_source(aumid, app_name)
+        allowed = True if self._allow_any_app else is_allowed_otp_source(aumid, app_name)
         if not allowed:
-            self._record_diagnostic(channel, src_label, False, "App fuera de la lista permitida")
+            self._record_diagnostic(channel, src_label, False, "App fuera de la lista permitida", aumid=aumid)
             return None
         code, reason = diagnose_otp_extraction(title, body)
         if not code:
-            self._record_diagnostic(channel, src_label, True, reason)
+            self._record_diagnostic(channel, src_label, True, reason, aumid=aumid)
             return None
 
         now_m = time.monotonic()
         self._prune_recent_codes(now_m)
         dedup_key = self._code_dedup_key(code)
         if dedup_key in self._recent_codes:
-            self._record_diagnostic(channel, src_label, True, "Duplicado reciente (ya avisado)")
+            self._record_diagnostic(channel, src_label, True, "Duplicado reciente (ya avisado)", aumid=aumid)
             return None
 
         target_hwnd = 0
         if require_login_foreground:
             allowed_fg, fg_hwnd = is_browser_or_login_foreground()
             if not allowed_fg:
-                self._record_diagnostic(channel, src_label, True, "Ventana de destino no activa")
+                self._record_diagnostic(channel, src_label, True, "Ventana de destino no activa", aumid=aumid)
                 return None
             target_hwnd = fg_hwnd
 
@@ -601,7 +742,7 @@ class OtpReader(QObject):
         self._active_source = app_name or aumid or "OTP"
         self._target_hwnd = target_hwnd
         self._ttl_timer.start(OTP_TTL_MS)
-        self._record_diagnostic(channel, src_label, True, "Código extraído")
+        self._record_diagnostic(channel, src_label, True, "Código extraído", aumid=aumid)
         self.otp_detected.emit(code, self._active_source, target_hwnd)
         return code
 
@@ -629,8 +770,8 @@ class OtpReader(QObject):
         if eff_hwnd and eff_hwnd != fg_now:
             try:
                 _user32.SetForegroundWindow(wintypes.HWND(eff_hwnd))
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("SetForegroundWindow falló al pegar OTP: %s", exc)
 
         QTimer.singleShot(60, send_ctrl_v_win32)
         QTimer.singleShot(450, self.expire_and_wipe)
@@ -643,8 +784,8 @@ class OtpReader(QObject):
         if self._clipboard_dirty:
             try:
                 restore_clipboard_text_win32(self._backup_clipboard)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("No se pudo restaurar el portapapeles tras OTP: %s", exc)
             self._clipboard_dirty = False
         self._backup_clipboard = None
 

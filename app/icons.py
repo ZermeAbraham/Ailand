@@ -8,6 +8,8 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
+from app.themes import parse_css_color
+
 
 @functools.lru_cache(maxsize=160)
 def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixmap:
@@ -19,7 +21,7 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
 
     p = QPainter(px)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    col = QColor(color)
+    col = parse_css_color(color, "#FFFFFF")
     pen = QPen(col, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
@@ -486,7 +488,7 @@ def draw_battery_pixmap(percent: int | None, color: str = "#F5F5F7", width: int 
     px.fill(Qt.GlobalColor.transparent)
     p = QPainter(px)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    col = QColor(color)
+    col = parse_css_color(color, "#F5F5F7")
     outline = QColor(col.red(), col.green(), col.blue(), 175)
     body = QRectF(0.8, 0.8, width - 4.0, height - 1.6)
     p.setPen(QPen(outline, 1.0))

@@ -27,17 +27,26 @@ def _build_url(url: str, params: Optional[dict[str, Any]] = None) -> str:
     return f"{url}{sep}{query}"
 
 
+def _read_bounded(resp: Any, max_bytes: int) -> bytes:
+    limit = max(1, int(max_bytes))
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise HttpClientError(0, f"Respuesta HTTP excede límite de {limit} bytes")
+    return data
+
+
 def http_get_bytes(
     url: str,
     params: Optional[dict[str, Any]] = None,
     headers: Optional[dict[str, str]] = None,
     timeout: float = 10.0,
+    max_bytes: int = 15 * 1024 * 1024,
 ) -> tuple[int, bytes]:
     full_url = _build_url(url, params)
     req = urllib.request.Request(full_url, headers=headers or {}, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read()
+            return int(resp.status), _read_bounded(resp, max_bytes)
     except urllib.error.HTTPError as exc:
         body = ""
         try:
@@ -56,8 +65,9 @@ def http_get_json(
     params: Optional[dict[str, Any]] = None,
     headers: Optional[dict[str, str]] = None,
     timeout: float = 8.0,
+    max_bytes: int = 5 * 1024 * 1024,
 ) -> tuple[int, Any]:
-    status, raw = http_get_bytes(url, params=params, headers=headers, timeout=timeout)
+    status, raw = http_get_bytes(url, params=params, headers=headers, timeout=timeout, max_bytes=max_bytes)
     return status, json.loads(raw.decode("utf-8", errors="replace"))
 
 
@@ -66,6 +76,7 @@ def http_post_json(
     payload: dict[str, Any],
     headers: Optional[dict[str, str]] = None,
     timeout: float = 45.0,
+    max_bytes: int = 5 * 1024 * 1024,
 ) -> tuple[int, Any]:
     data = json.dumps(payload).encode("utf-8")
     merged_headers = {"Content-Type": "application/json"}
@@ -74,7 +85,7 @@ def http_post_json(
     req = urllib.request.Request(url, data=data, headers=merged_headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+            raw = _read_bounded(resp, max_bytes)
             return int(resp.status), json.loads(raw.decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         body = ""

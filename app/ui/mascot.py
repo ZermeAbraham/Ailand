@@ -19,7 +19,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from app.themes import ThemeSpec
+from app.themes import ThemeSpec, parse_css_color
 
 IDLE_SLEEP_SEC = 180.0
 
@@ -260,10 +260,10 @@ def paint_full_mascot(
 ) -> None:
     """Renderiza el compañero animado completo de Ailand (ojos expresivos sin boca, zZ al dormir)."""
     sleeping = mood == "sleep"
-    accent = QColor(accent_color) if accent_color is not None else QColor(theme.accent)
+    accent = QColor(accent_color) if accent_color is not None else parse_css_color(theme.accent, "#C084FC")
     accent_soft = accent.lighter(135)
-    body_top = QColor(theme.surface_hover).lighter(118 if theme.is_dark else 103)
-    body_bot = QColor(theme.surface_alt)
+    body_top = parse_css_color(theme.surface_hover, "#27272F").lighter(118 if theme.is_dark else 103)
+    body_bot = parse_css_color(theme.surface_alt, "#18181D")
     outline_col = QColor(accent)
     outline_col.setAlpha(110 if sleeping else 170)
 

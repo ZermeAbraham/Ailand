@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import hashlib
 import logging
 import threading
 import uuid
@@ -70,6 +71,7 @@ class NotificationService(QObject):
         self._low_battery_alerted = False
         self._stop_flag = False
         self._game_suspended = False
+        self._fast_poll = False
         self._listener_loop: Optional[asyncio.AbstractEventLoop] = None
         self._listener_wake: Optional[asyncio.Event] = None
         self._listener_thread: Optional[threading.Thread] = None
@@ -125,6 +127,22 @@ class NotificationService(QObject):
         self._stop_flag = True
         self._power_timer.stop()
         self._wake_listener()
+
+    def set_fast_poll(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled != self._fast_poll:
+            self._fast_poll = enabled
+            self._wake_listener()
+
+    def recheck_listener(self) -> None:
+        if not self.listener_enabled:
+            self.set_listener_enabled(True)
+            return
+        self._stop_flag = True
+        self._wake_listener()
+        self._on_access_status_ui("Verificando...")
+        self._on_listener_status_ui("Reverificando permiso de notificaciones...", False)
+        self._start_listener_thread()
 
     def set_game_suspended(self, suspended: bool) -> None:
         self._game_suspended = bool(suspended)
@@ -346,9 +364,9 @@ class NotificationService(QObject):
         wake_ev = self._listener_wake or asyncio.Event()
         self._listener_wake = wake_ev
         pending_ids: asyncio.Queue[int] = asyncio.Queue()
-        seen_ids: set[int] = set()
+        seen_sigs: dict[int, str] = {}
 
-        def _extract_and_emit(n) -> None:
+        def _extract_notification_fields(n) -> tuple[str, str, str, str, str, str]:
             app_name = "Windows"
             aumid = ""
             try:
@@ -356,37 +374,67 @@ class NotificationService(QObject):
                     aumid = str(getattr(n.app_info, "app_user_model_id", "") or "")
                     if n.app_info.display_info:
                         app_name = n.app_info.display_info.display_name or "Windows"
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("No se pudo leer app_info de notificación WinRT: %s", exc)
 
-            title = "Nueva notificación"
-            body = ""
+            texts: list[str] = []
             try:
-                binding = n.notification.visual.get_binding(
-                    KnownNotificationBindings.toast_generic
-                )
-                if binding:
-                    elems = list(binding.get_text_elements())
-                    texts = [e.text.strip() for e in elems if e.text and e.text.strip()]
-                    if texts:
-                        title = texts[0]
-                    if len(texts) > 1:
-                        body = " — ".join(texts[1:3])
-            except Exception:
-                pass
+                visual = getattr(getattr(n, "notification", None), "visual", None)
+                if visual is not None:
+                    bindings = []
+                    try:
+                        generic = visual.get_binding(KnownNotificationBindings.toast_generic)
+                        if generic is not None:
+                            bindings.append(generic)
+                    except Exception as exc:
+                        log.debug("Fallback bindings WinRT tras error toast_generic: %s", exc)
+                    try:
+                        for b in list(getattr(visual, "bindings", ()) or ()):
+                            if b is not None and b not in bindings:
+                                bindings.append(b)
+                    except Exception as exc:
+                        log.debug("No se pudieron iterar bindings WinRT: %s", exc)
 
+                    for binding in bindings:
+                        try:
+                            elems = list(binding.get_text_elements())
+                        except Exception as exc:
+                            log.debug("Error leyendo elementos de texto WinRT: %s", exc)
+                            continue
+                        for e in elems:
+                            raw_t = getattr(e, "text", None)
+                            clean_t = raw_t.strip() if isinstance(raw_t, str) else ""
+                            if clean_t and (not texts or texts[-1] != clean_t):
+                                texts.append(clean_t)
+                        if texts:
+                            break
+            except Exception as exc:
+                log.debug("Error extrayendo texto visual WinRT: %s", exc)
+
+            title = texts[0] if texts else "Nueva notificación"
+            ui_body = " — ".join(texts[1:3]) if len(texts) > 1 else ""
+            full_body = "\n".join(texts[1:]) if len(texts) > 1 else ""
+            created_raw = str(getattr(n, "creation_time", "") or "")
+            sig_src = f"{aumid}\0{app_name}\0{title}\0{full_body}\0{created_raw}".encode("utf-8", errors="ignore")
+            sig = hashlib.blake2b(sig_src, digest_size=8).hexdigest()
+            return aumid, app_name, title, ui_body, full_body, sig
+
+        def _emit_extracted(aumid: str, app_name: str, title: str, ui_body: str, full_body: str) -> None:
             if app_name.lower() != "ailand":
-                self._raw_system_toast.emit(app_name, title, body)
+                # Emitir OTP PRIMERO para que tenga prioridad sobre el toast normal
                 if not self._game_suspended:
-                    self.raw_toast_with_aumid.emit(aumid, app_name, title, body)
+                    self.raw_toast_with_aumid.emit(aumid, app_name, title, full_body)
+                self._raw_system_toast.emit(app_name, title, ui_body)
 
-        # Sembrar notificaciones previas una sola vez
+        # Sembrar notificaciones previas una sola vez (sin re-emitirlas)
         try:
             initial = await listener.get_notifications_async(NotificationKinds.TOAST)
             for n in initial:
-                seen_ids.add(int(n.id))
-        except Exception:
-            pass
+                nid = int(n.id)
+                _aumid, _app, _t, _ub, _fb, sig = _extract_notification_fields(n)
+                seen_sigs[nid] = sig
+        except Exception as exc:
+            log.debug("No se pudieron sembrar notificaciones iniciales: %s", exc)
 
         # Intentar modo nativo por eventos (MSIX / Windows con identidad)
         notif_token = None
@@ -397,57 +445,62 @@ class NotificationService(QObject):
                         nid = int(args.user_notification_id)
                         loop.call_soon_threadsafe(pending_ids.put_nowait, nid)
                         loop.call_soon_threadsafe(wake_ev.set)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Error callback add_notification_changed: %s", exc)
 
             notif_token = listener.add_notification_changed(_on_notif_changed)
-        except Exception:
+        except Exception as exc:
+            log.debug("Modo eventos WinRT no disponible, usando sondeo adaptable: %s", exc)
             notif_token = None
 
         try:
             if notif_token is not None:
-                # 100% orientado a eventos (0 polling)
+                # Orientado a eventos (detecta nuevas y reemplazos in-place por firma de contenido)
                 while not self._stop_flag and self.listener_enabled:
                     wake_ev.clear()
                     while not pending_ids.empty():
                         nid = pending_ids.get_nowait()
-                        if nid in seen_ids:
-                            continue
-                        seen_ids.add(nid)
-                        if len(seen_ids) > 400:
-                            seen_ids = set(list(seen_ids)[-200:])
                         try:
                             n = listener.get_notification(nid)
-                            if n is not None:
-                                _extract_and_emit(n)
-                        except Exception:
-                            pass
-                    if self._stop_flag:
+                            if n is None:
+                                continue
+                            aumid, app_name, title, ui_body, full_body, sig = _extract_notification_fields(n)
+                            if seen_sigs.get(nid) == sig:
+                                continue
+                            seen_sigs[nid] = sig
+                            if len(seen_sigs) > 400:
+                                for old_k in list(seen_sigs.keys())[:-200]:
+                                    seen_sigs.pop(old_k, None)
+                            _emit_extracted(aumid, app_name, title, ui_body, full_body)
+                        except Exception as exc:
+                            log.debug("Error procesando notificación WinRT id=%s: %s", nid, exc)
+                    if self._stop_flag or not self.listener_enabled:
                         break
                     await wake_ev.wait()
             else:
                 # Fallback para proceso Win32 sin identidad MSIX: sondeo ligero adaptable
-                while not self._stop_flag:
+                while not self._stop_flag and self.listener_enabled:
                     wake_ev.clear()
                     if not self._game_suspended:
                         try:
                             notifs = await listener.get_notifications_async(NotificationKinds.TOAST)
-                            current_ids: set[int] = set()
+                            current_sigs: dict[int, str] = {}
                             for n in notifs:
                                 nid = int(n.id)
-                                current_ids.add(nid)
-                                if nid in seen_ids:
+                                aumid, app_name, title, ui_body, full_body, sig = _extract_notification_fields(n)
+                                current_sigs[nid] = sig
+                                if seen_sigs.get(nid) == sig:
                                     continue
-                                seen_ids.add(nid)
-                                _extract_and_emit(n)
-                            if len(seen_ids) > 400:
-                                seen_ids = current_ids
+                                seen_sigs[nid] = sig
+                                _emit_extracted(aumid, app_name, title, ui_body, full_body)
+                            if len(seen_sigs) > 400:
+                                seen_sigs = current_sigs
                             del notifs
                         except Exception as exc:
                             log.debug("Iteración UserNotificationListener: %s", exc)
-                    if self._stop_flag:
+                    if self._stop_flag or not self.listener_enabled:
                         break
-                    interval = 8.0 if self._game_suspended else 2.5
+                    interval = 8.0 if self._game_suspended else (0.75 if self._fast_poll else 2.0)
                     try:
                         await asyncio.wait_for(wake_ev.wait(), timeout=interval)
                     except asyncio.TimeoutError:

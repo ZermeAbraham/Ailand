@@ -19,7 +19,7 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 
-from app.themes import ThemeSpec
+from app.themes import ThemeSpec, parse_css_color
 
 # ── Parámetros afinables del fondo difuminado reactivo a la música ──────────
 AURA_BASS_WEIGHT = 1.00          # Peso de graves (~20–200 Hz) en latido y expansión
@@ -852,10 +852,10 @@ class LiquidGlassRenderer:
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
                 else:
-                    bg_color = QColor(theme.pill_bg if is_compact else theme.window_bg)
+                    bg_color = parse_css_color(theme.pill_bg if is_compact else theme.window_bg, "#121216")
                     painter.fillPath(clip_path, bg_color)
 
-                    border_col = QColor(theme.pill_border if is_compact else theme.border_color)
+                    border_col = parse_css_color(theme.pill_border if is_compact else theme.border_color, "#FFFFFF")
                     border_col.setAlpha(int(border_col.alpha() * (1.0 - oled_mix)))
                     painter.setPen(QPen(border_col, 1.15))
                     painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
