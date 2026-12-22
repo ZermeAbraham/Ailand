@@ -33,6 +33,7 @@ hidden_imports = sorted(
             "app.ui.controllers.contextual_actions_controller",
             "app.ui.controllers.otp_controller",
             "app.ui.controllers.media_aura_controller",
+            "app.ui.controllers.morph_renderer",
             "app.version",
             "app.crypto",
             "app.services.archive_utils",

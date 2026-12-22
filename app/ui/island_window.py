@@ -5,9 +5,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import logging
-import math
 import os
-import random
 import threading
 import time
 from ctypes import wintypes
@@ -31,12 +29,8 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QCursor,
-    QFont,
-    QFontMetricsF,
     QGuiApplication,
     QPainter,
-    QPainterPath,
-    QPixmap,
     QPixmapCache,
 )
 from PySide6.QtWidgets import (
@@ -44,7 +38,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QFrame,
-    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -62,46 +55,12 @@ from PySide6.QtWidgets import (
 from app.config import (
     ANIM_CLICK_PULSE_MS,
     ANIM_CLIP_PULSE_MS,
-    ANIM_COLLAPSE_MS,
     ANIM_DROP_BURST_MS,
     ANIM_EXPAND_MS,
-    ANIM_MICRO_ENTER_MS,
-    ANIM_MICRO_EXIT_MS,
     ANIM_MODE_SWITCH_MS,
-    ANIM_ORB_ENTER_MS,
-    ANIM_ORB_EXIT_MS,
-    ANIM_PILL_GLIDE_MS,
     ANIM_TAB_FADE_MS,
-    COMPACT_IDLE_H,
-    COMPACT_IDLE_W,
-    COMPACT_PILL_H,
-    COMPACT_PILL_LYRIC_H,
-    COMPACT_PILL_MAX_W,
-    COMPACT_PILL_MINI_W,
-    COMPACT_PILL_MIN_W,
-    EXPANDED_HUB_H,
-    EXPANDED_HUB_W,
-    EXPANDED_HWND_H,
-    EXPANDED_HWND_W,
-    FLOAT_TOP_MARGIN,
-    FULLSCREEN_MICRO_H,
-    FULLSCREEN_MICRO_W,
-    GAME_BAR_H,
-    GAME_BAR_W,
     HOVER_OPEN_DELAY_MS,
-    MINIMAL_HUB_H,
-    MINIMAL_HUB_W,
-    MINIMAL_HWND_H,
-    MINIMAL_HWND_W,
-    NOTCH_TOP_MARGIN,
-    ORB_DIAMETER,
-    QUICK_ASK_W,
     RECENT_CLIP_HOME_TTL_SEC,
-    TOAST_PILL_H,
-    TOAST_PILL_W,
-    VRAM_ALERT_H,
-    VRAM_ALERT_W,
-    WINDOW_SHADOW_MARGIN,
 )
 from app.glass import LiquidGlassRenderer
 from app.icons import get_icon
@@ -138,29 +97,17 @@ from app.themes import (
     make_oled_gaming_theme,
     normalize_theme_id,
 )
-from app.ui.compact_pill import (
-    ToastAction,
-    paint_compact_pill_content,
-    paint_fullscreen_micro,
-    paint_orb_content,
-    resolve_compact_lyric_text,
-)
+from app.ui.compact_pill import ToastAction
 from app.ui.home_tab import HomeTab
 from app.ui.controllers import DelegateAttr
 from app.ui.controllers.contextual_actions_controller import ContextualActionsController
 from app.ui.controllers.gaming_controller import GamingController
 from app.ui.controllers.media_aura_controller import MediaAuraController
+from app.ui.controllers.morph_renderer import MorphRenderer
 from app.ui.controllers.otp_controller import OtpController
 from app.ui.hotkey_filter import GlobalHotkeyFilter as GlobalHotkeyFilter
 from app.ui.mascot import IDLE_SLEEP_SEC, get_idle_seconds
-from app.ui.motion import (
-    SlidingNavCapsule,
-    lerp_rect_clamped,
-    spring_expand,
-    spring_game_open,
-    spring_micro,
-    spring_orb_bounce,
-)
+from app.ui.motion import SlidingNavCapsule, lerp_rect_clamped
 from app.ui.music_tab import MusicTab
 from app.ui.pomodoro_tab import PomodoroTab
 from app.ui.quick_ask_widget import QuickAskWidget
@@ -301,6 +248,29 @@ class IslandWindow(QWidget):
     _last_media_source = DelegateAttr("media_aura", "last_media_source")
     _compact_pulse_timer = DelegateAttr("media_aura", "compact_pulse_timer")
 
+    # Atributos, animaciones y timer delegados 1:1 a MorphRenderer (compatibilidad Facade)
+    _current_rect = DelegateAttr("renderer", "current_rect")
+    _last_painted_rect = DelegateAttr("renderer", "last_painted_rect")
+    _start_rect = DelegateAttr("renderer", "start_rect")
+    _target_rect = DelegateAttr("renderer", "target_rect")
+    _collapse_snapshot = DelegateAttr("renderer", "collapse_snapshot")
+    _collapse_snapshot_rect = DelegateAttr("renderer", "collapse_snapshot_rect")
+    _expand_snapshot = DelegateAttr("renderer", "expand_snapshot")
+    _expand_snapshot_rect = DelegateAttr("renderer", "expand_snapshot_rect")
+    _morph_kind = DelegateAttr("renderer", "morph_kind")
+    _morph_progress = DelegateAttr("renderer", "morph_progress")
+    _raw_morph_progress = DelegateAttr("renderer", "raw_morph_progress")
+    _overlap_fade_started = DelegateAttr("renderer", "overlap_fade_started")
+    _compact_resizing = DelegateAttr("renderer", "compact_resizing")
+    _active_tab_fade_anim = DelegateAttr("renderer", "active_tab_fade_anim")
+    _active_fade_target = DelegateAttr("renderer", "active_fade_target")
+    _last_collapse_mono = DelegateAttr("renderer", "last_collapse_mono")
+    _pre_fs_state = DelegateAttr("renderer", "pre_fs_state")
+    _snow_effect = DelegateAttr("renderer", "snow_effect")
+    _snow_flakes = DelegateAttr("renderer", "snow_flakes")
+    _morph_anim = DelegateAttr("renderer", "morph_anim")
+    _snow_timer = DelegateAttr("renderer", "snow_timer")
+
     def __init__(self, storage: StorageManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.storage = storage
@@ -309,6 +279,7 @@ class IslandWindow(QWidget):
         self.contextual = ContextualActionsController(self)
         self.otp = OtpController(self)
         self.media_aura = MediaAuraController(self)
+        self.renderer = MorphRenderer(self)
         QPixmapCache.setCacheLimit(4096)
         self.setWindowTitle("Ailand")
         self.setWindowFlags(
@@ -335,7 +306,6 @@ class IslandWindow(QWidget):
         self._hover_to_open = bool(storage.get_setting("hover_to_open", True))
         self._auto_close_on_leave = bool(storage.get_setting("auto_close_on_leave", True))
         self._glass_opacity = int(storage.get_setting("glass_opacity", 64))
-        self._snow_effect = bool(storage.get_setting("snow_effect", False))
         self._fullscreen_behavior = str(storage.get_setting("fullscreen_behavior", "micro"))
         self._x_offset = int(storage.get_setting("x_offset", 0))
         self._modules: dict[str, bool] = {
@@ -357,33 +327,16 @@ class IslandWindow(QWidget):
         self._drag_hover_visual = False
         self._ocr_capture_pending = False
         self._hotkey_guard = False
-        self._compact_resizing = False
         self._current_tab_id = "home"
         self._clipboard_dirty = False
         self._last_listener_status: tuple[str, bool] = ("Escuchando notificaciones...", True)
         self._pending_todos_count = 0
-        self._pre_fs_state: Optional[str] = None
         self._last_wheel_mono = 0.0
 
-        # Estado visual del morph y fade solapado
+        # Estado visual compartido
         self._state = "compact"  # "compact" | "toast" | "expanded" | "quick_ask" | "orb" | "fullscreen_micro" | "game_bar" | "vram_alert"
-        self._current_rect = QRectF()
-        self._last_painted_rect = QRectF()
-        self._start_rect = QRectF()
-        self._target_rect = QRectF()
-        self._collapse_snapshot: Optional[QPixmap] = None
-        self._collapse_snapshot_rect = QRectF()
-        self._expand_snapshot: Optional[QPixmap] = None
-        self._expand_snapshot_rect = QRectF()
-        self._morph_kind: str = ""
-        self._morph_progress: float = 1.0
-        self._raw_morph_progress: float = 1.0
-        self._overlap_fade_started: bool = False
         self._glass = LiquidGlassRenderer()
-        self._last_collapse_mono = 0.0
         self._outside_ticks = 0
-        self._active_tab_fade_anim: Optional[QVariantAnimation] = None
-        self._active_fade_target: Optional[QWidget] = None
 
         # Estado de reposo para atenuación OLED Care (sin animación de ojos/mascota)
         self._oled_idle_sleep: bool = False
@@ -444,12 +397,6 @@ class IslandWindow(QWidget):
         self._drag_start_x = 0
         self._drag_start_offset = 0
 
-        # Efecto Nieve (cero memoria y cero CPU cuando está desactivado)
-        self._snow_flakes: list[list[float]] = []
-        self._snow_timer = QTimer(self)
-        self._snow_timer.setInterval(33)
-        self._snow_timer.timeout.connect(self._tick_snow)
-
         # Servicios
         self.media = MediaService(self)
         self.lyrics = LyricsService(storage, self)
@@ -503,13 +450,6 @@ class IslandWindow(QWidget):
         self._pill_clip_host.setAutoFillBackground(False)
         self._pill_clip_host.setStyleSheet("QWidget#PillClipHost { background: transparent; border: none; }")
         self._pill_clip_host.hide()
-
-        # Animación principal de morph sobre widget interno (OutCubic ~200 ms)
-        self._morph_anim = QPropertyAnimation(self, b"morphProgress", self)
-        self._morph_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._morph_anim.setStartValue(0.0)
-        self._morph_anim.setEndValue(1.0)
-        self._morph_anim.finished.connect(self._on_morph_finished)
 
         # Timers
         self._hover_timer = QTimer(self)
@@ -1933,120 +1873,22 @@ class IslandWindow(QWidget):
         )
 
     def enter_orb_mode(self) -> None:
-        if self._state == "orb" and self._morph_anim.state() != QVariantAnimation.State.Running:
-            return
-        self._stop_active_fade()
-        self._morph_anim.stop()
-        self._compact_resizing = False
-        self._hover_timer.stop()
-        self._leave_watch_timer.stop()
-        self._telemetry_timer.stop()
-        self._toast_timer.stop()
-        self._toast_title = ""
-        self._toast_subtitle = ""
-
-        visible_w = next(
-            (
-                w
-                for w in (
-                    self._quick_ask_widget,
-                    self._game_bar_widget,
-                    self._vram_alert_widget,
-                    self._minimal_hub,
-                    self._hub_container,
-                )
-                if w is not None and w.isVisible()
-            ),
-            None,
-        )
-        self._capture_collapse_snapshot(visible_w)
-        self._hide_all_child_widgets()
-
-        hwnd_rect, target_pill = self._window_geometry_for_state("orb")
-        start_rect = QRectF(self._current_rect) if self._current_rect.width() > 0 else QRectF(target_pill)
-        self._state = "orb"
-        self._morph_kind = "to_orb"
-        self._raw_morph_progress = 0.0
-        self._overlap_fade_started = False
-        self._orb_spin_last_mono = time.monotonic()
-        self._update_snow_state()
-        self._update_pulse_rate()
-        self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
-        self._start_morph(ANIM_ORB_ENTER_MS, QEasingCurve.Type.Linear)
-        self.update()
+        self.renderer.enter_orb_mode()
 
     def exit_orb_mode(self) -> None:
-        if self._state != "orb":
-            return
-        self._collapse_snapshot = None
-        self._collapse_snapshot_rect = QRectF()
-        hwnd_rect, target_pill = self._window_geometry_for_state("compact")
-        start_rect = QRectF(self._current_rect) if self._current_rect.width() > 0 else QRectF(target_pill)
-        self._morph_anim.stop()
-        self._state = "compact"
-        self._morph_kind = "from_orb"
-        self._raw_morph_progress = 0.0
-        self._overlap_fade_started = False
-        self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
-        self._animate_oled_mix()
-        self._update_pulse_rate()
-        self._start_morph(ANIM_ORB_EXIT_MS, QEasingCurve.Type.OutCubic)
-        self.update()
+        self.renderer.exit_orb_mode()
 
     def toggle_orb_mode(self) -> None:
-        if self._state == "orb":
-            self.exit_orb_mode()
-        else:
-            self.enter_orb_mode()
+        self.renderer.toggle_orb_mode()
 
     def set_snow_effect(self, enabled: bool) -> None:
-        self._snow_effect = bool(enabled)
-        self.storage.set_setting("snow_effect", self._snow_effect)
-        self._update_snow_state()
-        self.update()
+        self.renderer.set_snow_effect(enabled)
 
     def _update_snow_state(self) -> None:
-        active = bool(self._snow_effect and self._state == "expanded" and not self._paused_for_game)
-        if active:
-            if not self._snow_flakes:
-                w = max(180.0, float(self._current_rect.width() or EXPANDED_HUB_W))
-                h = max(100.0, float(self._current_rect.height() or EXPANDED_HUB_H))
-                self._snow_flakes = [
-                    [
-                        random.uniform(16.0, w - 16.0),
-                        random.uniform(12.0, h - 12.0),
-                        random.uniform(1.4, 3.0),
-                        random.uniform(0.55, 1.35),
-                        random.uniform(-0.35, 0.35),
-                        random.uniform(75.0, 175.0),
-                    ]
-                    for _ in range(26)
-                ]
-            if not self._snow_timer.isActive():
-                self._snow_timer.start()
-        else:
-            if self._snow_timer.isActive():
-                self._snow_timer.stop()
-            if self._snow_flakes:
-                self._snow_flakes.clear()
+        self.renderer.update_snow_state()
 
     def _tick_snow(self) -> None:
-        if not self._snow_effect or self._state != "expanded" or self._paused_for_game:
-            self._update_snow_state()
-            return
-        w = max(180.0, float(self._current_rect.width()))
-        h = max(100.0, float(self._current_rect.height()))
-        for f in self._snow_flakes:
-            f[0] += f[4]
-            f[1] += f[3]
-            if f[1] > h + 6.0:
-                f[1] = 6.0
-                f[0] = random.uniform(16.0, w - 16.0)
-            if f[0] < 12.0:
-                f[0] = w - 14.0
-            elif f[0] > w - 12.0:
-                f[0] = 14.0
-        self.update()
+        self.renderer.tick_snow()
 
     def set_audio_reactive_waves(self, enabled: bool) -> None:
         self.media_aura.set_audio_reactive_waves(enabled)
@@ -2246,74 +2088,7 @@ class IslandWindow(QWidget):
         )
 
     def _on_fullscreen_changed(self, is_fs: bool) -> None:
-        if (
-            self._paused_for_game
-            or self._gaming_mode_active
-            or self._state in ("game_bar", "vram_alert")
-            or self._fullscreen_behavior == "off"
-        ):
-            return
-        if is_fs:
-            if self._pre_fs_state is None:
-                self._pre_fs_state = self._state if self._state in ("compact", "orb") else "compact"
-            if self._fullscreen_behavior == "hide":
-                self.hide()
-            elif self._fullscreen_behavior == "micro":
-                visible_w = next(
-                    (
-                        w
-                        for w in (
-                            self._quick_ask_widget,
-                            self._game_bar_widget,
-                            self._vram_alert_widget,
-                            self._minimal_hub,
-                            self._hub_container,
-                        )
-                        if w is not None and w.isVisible()
-                    ),
-                    None,
-                )
-                self._capture_collapse_snapshot(visible_w)
-                self._hide_all_child_widgets()
-                self._hover_timer.stop()
-                self._leave_watch_timer.stop()
-                self._telemetry_timer.stop()
-
-                hwnd_rect, target_pill = self._window_geometry_for_state("fullscreen_micro")
-                start_rect = QRectF(self._current_rect) if self._current_rect.width() > 0 else QRectF(target_pill)
-                self._morph_anim.stop()
-                self._compact_resizing = False
-                self._state = "fullscreen_micro"
-                self._morph_kind = "to_micro"
-                self._raw_morph_progress = 0.0
-                self._overlap_fade_started = False
-                self._update_snow_state()
-                self._update_pulse_rate()
-                self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
-                self._start_morph(ANIM_MICRO_ENTER_MS, QEasingCurve.Type.OutCubic)
-                self.update()
-        else:
-            restore = self._pre_fs_state or "compact"
-            self._pre_fs_state = None
-            if not self.isVisible():
-                self.show()
-            if self._state == "fullscreen_micro":
-                self._collapse_snapshot = None
-                self._collapse_snapshot_rect = QRectF()
-                hwnd_rect, target_pill = self._window_geometry_for_state(restore)
-                start_rect = QRectF(self._current_rect) if self._current_rect.width() > 0 else QRectF(target_pill)
-                self._morph_anim.stop()
-                self._compact_resizing = False
-                self._post_micro_state = restore
-                self._state = restore
-                self._morph_kind = "from_micro"
-                self._raw_morph_progress = 0.0
-                self._overlap_fade_started = False
-                self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
-                self._animate_oled_mix()
-                self._update_pulse_rate()
-                self._start_morph(ANIM_MICRO_EXIT_MS, QEasingCurve.Type.OutCubic)
-                self.update()
+        self.renderer.on_fullscreen_changed(is_fs)
 
     def _on_download_updated(self, dl: object) -> None:
         self.contextual.on_download_updated(dl)
@@ -2513,119 +2288,33 @@ class IslandWindow(QWidget):
             self._settings_window.apply_theme(eff, self._theme_id, self._font_scale)
         self.theme_changed.emit(eff)
 
-    # ── Geometría Dinámica, Morph 60fps y Hover/Leave ────────────────────────
+    # ── Geometría Dinámica, Morph 60fps y Snapshots (delegados a MorphRenderer) ─
     def _screen_geometry(self) -> QRect:
-        ref = self._visible_global_rect().center() if self._current_rect.width() > 0 else self.frameGeometry().center()
-        scr = QGuiApplication.screenAt(ref) or QGuiApplication.primaryScreen()
-        return scr.geometry() if scr else QRect(0, 0, 1920, 1080)
+        return self.renderer.screen_geometry()
 
     def _is_lyric_compact_active(self) -> bool:
-        return bool(self._show_lyrics and self.media.snapshot.source != "none")
+        return self.renderer.is_lyric_compact_active()
 
     def _compact_pill_width(self) -> int:
-        if self._drag_hover_visual:
-            return 300
-        snap = self.media.snapshot
-        if snap.source != "none":
-            if not self._show_lyrics:
-                if self._active_download is not None and self._active_download.active:
-                    return 320
-                return COMPACT_PILL_MINI_W
-            sample_txt = resolve_compact_lyric_text(snap, self._active_lyric_line)
-            f = QFont("Segoe UI", 13)
-            f.setPixelSize(max(10, int(round(13 * self._font_scale))))
-            f.setWeight(QFont.Weight.DemiBold)
-            fm = QFontMetricsF(f, self)
-            txt_w = math.ceil(max(fm.horizontalAdvance(sample_txt), fm.boundingRect(sample_txt).width())) + 8
-            extra = 24 if self.notifications.unread_count > 0 else 16
-            raw_w = 8 + 26 + 10 + txt_w + extra
-            bucket_w = ((raw_w + 3) // 4) * 4
-            return max(COMPACT_PILL_MIN_W, min(COMPACT_PILL_MAX_W, bucket_w))
-        if self._active_download is not None and self._active_download.active:
-            return 320
-        if self._modules["pomodoro"] and self.pomodoro.is_running:
-            return 210
-        has_weather = bool(
-            self._modules["weather"] and self.weather.current_weather and "temp" in self.weather.current_weather
-        )
-        ctx_active = bool(self._contextual_mode and self._current_context.kind != "idle" and self._current_context.label)
-        if ctx_active:
-            f_ctx = QFont("Segoe UI", 11)
-            f_ctx.setPixelSize(max(9, int(round(11 * self._font_scale))))
-            f_ctx.setWeight(QFont.Weight.DemiBold)
-            lbl_w = min(92, int(math.ceil(QFontMetricsF(f_ctx, self).horizontalAdvance(self._current_context.label))) + 30)
-            base_w = lbl_w + 68 + (52 if has_weather else 0) + (12 if self.notifications.unread_count > 0 else 0)
-            return max(COMPACT_IDLE_W, min(268, ((base_w + 3) // 4) * 4))
-        return COMPACT_IDLE_W if has_weather else 84
+        return self.renderer.compact_pill_width()
 
     def _stage_size(self) -> tuple[int, int]:
-        """Tamaño fijo del HWND escenario por modo UI; evita resize DWM al expandir/contraer."""
-        qa_stage_h = int(round(308 * max(1.0, self._font_scale))) + WINDOW_SHADOW_MARGIN * 2
-        gb_stage_h = GAME_BAR_H + WINDOW_SHADOW_MARGIN * 2
-        if self._ui_mode == "minimal":
-            sw = max(
-                COMPACT_PILL_MAX_W + WINDOW_SHADOW_MARGIN * 2,
-                MINIMAL_HWND_W,
-                QUICK_ASK_W + WINDOW_SHADOW_MARGIN * 2,
-                GAME_BAR_W + WINDOW_SHADOW_MARGIN * 2,
-                VRAM_ALERT_W + WINDOW_SHADOW_MARGIN * 2,
-            )
-            sh = max(MINIMAL_HWND_H, qa_stage_h, gb_stage_h)
-            return sw, sh
-        sw = max(
-            EXPANDED_HWND_W,
-            COMPACT_PILL_MAX_W + WINDOW_SHADOW_MARGIN * 2,
-            GAME_BAR_W + WINDOW_SHADOW_MARGIN * 2,
-            VRAM_ALERT_W + WINDOW_SHADOW_MARGIN * 2,
-        )
-        sh = max(EXPANDED_HWND_H, qa_stage_h, gb_stage_h)
-        return sw, sh
+        return self.renderer.stage_size()
 
     def visible_pill_rect(self) -> QRectF:
-        return QRectF(self._current_rect)
+        return self.renderer.visible_pill_rect()
 
     def _visible_global_rect(self) -> QRect:
-        r = self._current_rect
-        return QRect(
-            self.x() + int(round(r.x())),
-            self.y() + int(round(r.y())),
-            max(1, int(round(r.width()))),
-            max(1, int(round(r.height()))),
-        )
+        return self.renderer.visible_global_rect()
 
     def _prelayout_child_widget(self, widget: Optional[QWidget], target_pill: QRectF) -> None:
-        """Pre-dimensiona el widget hijo al tamaño final antes de iniciar la animación."""
-        if widget is None:
-            return
-        top_pad = 0 if self._is_notch_mode else 6
-        w = max(40, int(round(target_pill.width())))
-        h = max(36, int(round(target_pill.height())) - top_pad)
-        widget.setGeometry(0, top_pad, w, h)
+        self.renderer.prelayout_child_widget(widget, target_pill)
 
     def _position_child_widget(self, widget: Optional[QWidget], pill_rect: QRectF) -> None:
-        if widget is None:
-            return
-        top_pad = 0 if self._is_notch_mode else 6
-        host_rect = pill_rect.toAlignedRect()
-        self._pill_clip_host.setGeometry(host_rect)
-        w = max(40, int(round(pill_rect.width())))
-        h = max(36, int(round(pill_rect.height())) - top_pad)
-        widget.setGeometry(0, top_pad, w, h)
+        self.renderer.position_child_widget(widget, pill_rect)
 
     def _sync_clip_host_during_morph(self) -> None:
-        """Recorta y centra el hijo pre-dimensionado dentro de _pill_clip_host sin relayout."""
-        active = self._active_hub_widget()
-        host_rect = self._current_rect.toAlignedRect()
-        if active is not None and active.isVisible():
-            self._pill_clip_host.setGeometry(host_rect)
-            top_pad = 0 if self._is_notch_mode else 6
-            dx = (host_rect.width() - active.width()) // 2
-            active.move(dx, top_pad)
-            if not self._pill_clip_host.isVisible():
-                self._pill_clip_host.show()
-        else:
-            if self._pill_clip_host.isVisible():
-                self._pill_clip_host.hide()
+        self.renderer.sync_clip_host_during_morph()
 
     def _deferred_post_switch_cleanup(self) -> None:
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -2633,76 +2322,21 @@ class IslandWindow(QWidget):
         gc.collect()
 
     def _capture_expand_snapshot(self, hub: Optional[QWidget], target_pill: QRectF) -> None:
-        """Renderiza offscreen el hub destino sin mostrarlo en pantalla (elimina flash/lag de morph)."""
-        if hub is None:
-            self._expand_snapshot = None
-            self._expand_snapshot_rect = QRectF()
-            return
-        self._prelayout_child_widget(hub, target_pill)
-        lay = hub.layout()
-        if lay is not None:
-            lay.activate()
-        try:
-            px = hub.grab()
-        except Exception as exc:
-            log.debug("No se pudo capturar snapshot de expansión: %s", exc)
-            self._expand_snapshot = None
-            self._expand_snapshot_rect = QRectF()
-            return
-        if px.isNull():
-            self._expand_snapshot = None
-            self._expand_snapshot_rect = QRectF()
-            return
-        top_pad = 0 if self._is_notch_mode else 6
-        self._expand_snapshot = px
-        self._expand_snapshot_rect = QRectF(
-            target_pill.left(),
-            target_pill.top() + float(top_pad),
-            float(hub.width()),
-            float(hub.height()),
-        )
+        self.renderer.capture_expand_snapshot(hub, target_pill)
 
     def _capture_collapse_snapshot(self, visible_w: Optional[QWidget]) -> None:
-        if visible_w is not None and visible_w.width() > 10 and visible_w.height() > 10:
-            self._collapse_snapshot = visible_w.grab()
-            top_left = (
-                self._pill_clip_host.mapTo(self, visible_w.pos())
-                if visible_w.parentWidget() is self._pill_clip_host
-                else visible_w.pos()
-            )
-            self._collapse_snapshot_rect = QRectF(
-                float(top_left.x()),
-                float(top_left.y()),
-                float(visible_w.width()),
-                float(visible_w.height()),
-            )
-        else:
-            self._collapse_snapshot = None
-            self._collapse_snapshot_rect = QRectF()
+        self.renderer.capture_collapse_snapshot(visible_w)
 
     def _hide_all_child_widgets(self) -> None:
-        for w in (
-            self._hub_container,
-            self._minimal_hub,
-            self._quick_ask_widget,
-            self._game_bar_widget,
-            self._vram_alert_widget,
-        ):
-            if w is not None:
-                w.setVisible(False)
-                w.setGraphicsEffect(None)
-        self._pill_clip_host.hide()
+        self.renderer.hide_all_child_widgets()
 
     def _start_morph(self, duration_ms: int, easing: QEasingCurve.Type) -> None:
-        self._morph_anim.setDuration(max(1, int(duration_ms)))
-        self._morph_anim.setEasingCurve(easing)
-        self._morph_anim.setStartValue(0.0)
-        self._morph_anim.setEndValue(1.0)
-        self._morph_anim.start()
+        self.renderer.start_morph(duration_ms, easing)
 
     @Property(float)
     def morphProgress(self) -> float:
-        return self._morph_progress
+        r = getattr(self, "renderer", None)
+        return r.morph_progress if r is not None else 1.0
 
     @morphProgress.setter
     def morphProgress(self, value: float) -> None:
@@ -2718,57 +2352,7 @@ class IslandWindow(QWidget):
         self.update()
 
     def _window_geometry_for_state(self, state: str) -> tuple[QRect, QRectF]:
-        sgeom = self._screen_geometry()
-        top_y = sgeom.top() + (NOTCH_TOP_MARGIN if self._is_notch_mode else FLOAT_TOP_MARGIN)
-        hw, hh = self._stage_size()
-        top_pad = 0 if self._is_notch_mode else 6
-
-        if state == "expanded":
-            if self._ui_mode == "minimal":
-                pw, ph = MINIMAL_HUB_W, MINIMAL_HUB_H + top_pad
-            else:
-                pw, ph = EXPANDED_HUB_W, EXPANDED_HUB_H + top_pad
-        elif state == "quick_ask":
-            qa_h = self._quick_ask_widget.desired_pill_height() if self._quick_ask_widget else 62
-            pw, ph = QUICK_ASK_W, qa_h + top_pad
-        elif state == "game_bar":
-            pw, ph = GAME_BAR_W, GAME_BAR_H + top_pad
-        elif state == "vram_alert":
-            pw, ph = VRAM_ALERT_W, VRAM_ALERT_H + top_pad
-        elif state == "toast":
-            if len(self._toast_actions) >= 3:
-                pw, ph = 524, TOAST_PILL_H
-            elif len(self._toast_actions) >= 2:
-                pw, ph = 484, TOAST_PILL_H
-            elif len(self._toast_actions) == 1:
-                pw, ph = 464, TOAST_PILL_H
-            else:
-                pw, ph = TOAST_PILL_W, TOAST_PILL_H
-        elif state == "orb":
-            pw, ph = ORB_DIAMETER, ORB_DIAMETER
-        elif state == "fullscreen_micro":
-            pw, ph = FULLSCREEN_MICRO_W, FULLSCREEN_MICRO_H
-        else:
-            pw = self._compact_pill_width()
-            if self._is_lyric_compact_active():
-                ph = COMPACT_PILL_LYRIC_H
-            elif self._active_download is not None and self._active_download.active:
-                ph = COMPACT_PILL_H
-            elif self.media.snapshot.source == "none" and not self.pomodoro.is_running:
-                ph = COMPACT_IDLE_H
-            else:
-                ph = COMPACT_PILL_H
-
-        cx = sgeom.center().x() + self._x_offset
-        wx = max(sgeom.left() + 4, min(sgeom.right() - hw - 4, cx - hw // 2))
-        wy = top_y
-        hwnd_rect = QRect(wx, wy, hw, hh)
-        shift_x, shift_y = self._oled_pixel_shift if self._gaming_mode_active else (0, 0)
-        pill_x = max(2.0, min(float(hw - pw - 2), (hw - pw) / 2.0 + float(shift_x)))
-        base_y = 2.0 if state == "fullscreen_micro" else float(top_pad)
-        pill_y = max(0.0, min(float(hh - ph - 2), base_y + float(shift_y)))
-        pill_rect = QRectF(pill_x, pill_y, pw, ph)
-        return hwnd_rect, pill_rect
+        return self.renderer.window_geometry_for_state(state)
 
     def _atomic_set_geometry(
         self,
@@ -2777,172 +2361,22 @@ class IslandWindow(QWidget):
         start_rect: Optional[QRectF] = None,
         target_rect: Optional[QRectF] = None,
     ) -> None:
-        self._current_rect = QRectF(current_rect)
-        if start_rect is not None:
-            self._start_rect = QRectF(start_rect)
-        if target_rect is not None:
-            self._target_rect = QRectF(target_rect)
-
-        if self.geometry() == hwnd_rect:
-            self.update()
-            return
-
-        self.setGeometry(hwnd_rect)
-        if self.isVisible():
-            self.repaint()
+        self.renderer.atomic_set_geometry(hwnd_rect, current_rect, start_rect=start_rect, target_rect=target_rect)
 
     def _position_window_for_state(self, state: str, snap_rect: bool = True) -> None:
-        hwnd_rect, pill_rect = self._window_geometry_for_state(state)
-        if snap_rect:
-            self._atomic_set_geometry(hwnd_rect, pill_rect, pill_rect, pill_rect)
-        else:
-            self._atomic_set_geometry(hwnd_rect, self._current_rect)
+        self.renderer.position_window_for_state(state, snap_rect=snap_rect)
 
     def _refresh_compact_geometry(self) -> None:
-        if self._state != "compact" or self._current_rect.width() <= 0:
-            return
-        if self._morph_anim.state() == QPropertyAnimation.State.Running and not self._compact_resizing:
-            return
-        hwnd_rect, new_pill = self._window_geometry_for_state("compact")
-        cur_target_w = self._target_rect.width() if self._compact_resizing else self._current_rect.width()
-        if abs(new_pill.width() - cur_target_w) >= 2.0 or abs(new_pill.height() - self._current_rect.height()) > 1.5:
-            start_rect = QRectF(self._current_rect)
-            self._morph_anim.stop()
-            self._compact_resizing = True
-            self._morph_kind = "compact_resize"
-            self._raw_morph_progress = 0.0
-            self._overlap_fade_started = False
-            self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, new_pill)
-            self._start_morph(ANIM_PILL_GLIDE_MS, QEasingCurve.Type.OutCubic)
+        self.renderer.refresh_compact_geometry()
 
     def _stop_active_fade(self) -> None:
-        if self._active_tab_fade_anim is not None:
-            try:
-                self._active_tab_fade_anim.stop()
-                self._active_tab_fade_anim.deleteLater()
-            except RuntimeError:
-                pass
-            self._active_tab_fade_anim = None
-        if self._active_fade_target is not None:
-            try:
-                self._active_fade_target.setGraphicsEffect(None)
-            except RuntimeError:
-                pass
-            self._active_fade_target = None
+        self.renderer.stop_active_fade()
 
     def expand(self, tab_id: Optional[str] = None) -> None:
-        if self._paused_for_game:
-            return
-        if self._gamer_hub_mode and tab_id is None and self._state != "expanded":
-            self.open_game_bar()
-            return
-        self.vram_guard.set_live_hud(self._perf_overlay_enabled)
-        if self._ui_mode == "full":
-            created_full = self._hub_container is None
-            self._ensure_full_hub()
-            if created_full:
-                self._sync_full_hub_state()
-            self.switch_tab(tab_id or self._current_tab_id, animate=False)
-        elif self._ui_mode == "minimal":
-            self._ensure_minimal_hub()
-            if tab_id:
-                sub = tab_id if tab_id in self._minimal_hub.SUBTABS else "home"
-                self._minimal_hub.switch_subtab(sub)
-
-        if self._state == "expanded" and self._morph_anim.state() != QPropertyAnimation.State.Running:
-            return
-        self._reset_transient_overlay_state(clear_toast_text=True, reset_outside_ticks=True)
-        self.gamepad_monitor.set_navigation_mode(False)
-        if self._quick_ask_widget is not None:
-            self._quick_ask_widget.setVisible(False)
-        if self._game_bar_widget is not None:
-            self._game_bar_widget.setVisible(False)
-        if self._vram_alert_widget is not None:
-            self._vram_alert_widget.setVisible(False)
-
-        hwnd_rect, target_pill = self._window_geometry_for_state("expanded")
-        start_rect = QRectF(self._current_rect)
-        self._morph_anim.stop()
-        self._state = "expanded"
-        self._morph_kind = "expand"
-        self._raw_morph_progress = 0.0
-        self._overlap_fade_started = False
-
-        hub = self._ensure_minimal_hub() if self._ui_mode == "minimal" else self._ensure_full_hub()
-        hub.setVisible(False)
-        self._pill_clip_host.hide()
-        if self._ui_mode == "minimal":
-            self._sync_minimal_hub_state()
-        self._capture_expand_snapshot(hub, target_pill)
-
-        self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
-        self._animate_aura_mix()
-        self._animate_oled_mix()
-        self._update_snow_state()
-        self._update_pulse_rate()
-
-        self._start_morph(ANIM_EXPAND_MS, QEasingCurve.Type.OutCubic)
-        self.activateWindow()
-        self._sample_telemetry()
-        self._telemetry_timer.start()
+        self.renderer.expand(tab_id)
 
     def collapse(self) -> None:
-        if self._state in ("compact", "orb", "fullscreen_micro") and self._morph_anim.state() != QPropertyAnimation.State.Running:
-            return
-        self._last_collapse_mono = time.monotonic()
-        self._hotkey_guard = False
-        self._compact_resizing = False
-        self._stop_active_fade()
-        self._hover_timer.stop()
-        self._leave_watch_timer.stop()
-        self._telemetry_timer.stop()
-        self._vram_alert_timer.stop()
-        self.vram_guard.set_live_hud(self._perf_overlay_enabled)
-        self.gamepad_monitor.set_navigation_mode(False)
-
-        visible_w = next(
-            (
-                w
-                for w in (
-                    self._quick_ask_widget,
-                    self._game_bar_widget,
-                    self._vram_alert_widget,
-                    self._minimal_hub,
-                    self._hub_container,
-                )
-                if w is not None and w.isVisible()
-            ),
-            None,
-        )
-        self._capture_collapse_snapshot(visible_w)
-        self._hide_all_child_widgets()
-        self._toast_timer.stop()
-        self._toast_title = ""
-        self._toast_subtitle = ""
-        self._toast_category = "info"
-        self._toast_badge = ""
-        self._outside_ticks = 0
-
-        hwnd_rect, target_pill = self._window_geometry_for_state("compact")
-        start_rect = QRectF(self._current_rect)
-        self._morph_anim.stop()
-        self._morph_kind = "collapse"
-        self._raw_morph_progress = 0.0
-        self._overlap_fade_started = False
-        self._state = "compact"
-        self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
-        self._sync_gamer_isolation()
-        self._animate_aura_mix()
-        if self._is_oled_music_compact():
-            # Evita destello del color del álbum durante el colapso a píldora musical OLED
-            self._oled_mix_anim.stop()
-            self._oled_mix = 1.0
-        else:
-            self._animate_oled_mix()
-        self._update_snow_state()
-        self._update_pulse_rate()
-        self._sync_gaming_opacity()
-        self._start_morph(ANIM_COLLAPSE_MS, QEasingCurve.Type.OutCubic)
+        self.renderer.collapse()
 
     def show_toast(
         self,
@@ -2966,143 +2400,16 @@ class IslandWindow(QWidget):
         self.contextual.end_toast()
 
     def _maybe_start_overlap_fade(self) -> None:
-        if self._overlap_fade_started:
-            return
-        if self._state not in ("expanded", "quick_ask", "game_bar", "vram_alert"):
-            return
-        if self._morph_kind not in ("expand", "quick_ask", "game_bar", "vram_alert", "mode_switch"):
-            return
-        dur = max(1, self._morph_anim.duration())
-        raw_t = min(1.0, float(self._morph_anim.currentTime()) / float(dur)) if self._morph_anim.state() == QPropertyAnimation.State.Running else self._raw_morph_progress
-        if raw_t < 0.28 and self._raw_morph_progress < 0.28:
-            return
-        # El cross-fade corre en _paint_surface sobre _expand_snapshot (sin QGraphicsOpacityEffect ni flash)
-        self._overlap_fade_started = True
+        self.renderer.maybe_start_overlap_fade()
 
     def _on_morph_tick(self, value: float) -> None:
-        t = max(0.0, min(1.0, float(value)))
-        self._morph_progress = t
-        self._raw_morph_progress = t
-        kind = self._morph_kind
-        if kind == "to_orb":
-            k = spring_orb_bounce(t)
-        elif kind == "game_bar":
-            k = spring_game_open(t)
-        elif kind == "expand":
-            if self._morph_anim.state() == QPropertyAnimation.State.Running:
-                dur = max(1, self._morph_anim.duration())
-                raw_t = min(1.0, float(self._morph_anim.currentTime()) / float(dur))
-                k = spring_expand(raw_t)
-            else:
-                k = t
-        elif kind in ("to_micro", "from_micro"):
-            k = spring_micro(t)
-        else:
-            # _morph_anim ya aplica QEasingCurve.OutCubic (~200 ms); si es invocación directa, mantenemos linealidad segura
-            k = t
-
-        bounds = QRectF(0.0, 0.0, float(max(1, self.width())), float(max(1, self.height())))
-        self._current_rect = lerp_rect_clamped(self._start_rect, self._target_rect, k, bounds)
-        self._maybe_start_overlap_fade()
-        self.update()
+        self.renderer.on_morph_tick(value)
 
     def _on_morph_finished(self) -> None:
-        was_compact_resize = self._compact_resizing
-        finished_kind = self._morph_kind
-        self._compact_resizing = False
-        self._collapse_snapshot = None
-        self._collapse_snapshot_rect = QRectF()
-        self._expand_snapshot = None
-        self._expand_snapshot_rect = QRectF()
-        self._morph_kind = ""
-        self._morph_progress = 1.0
-        self._raw_morph_progress = 1.0
-        self._current_rect = QRectF(self._target_rect)
-
-        if self._state == "expanded":
-            hub = self._ensure_minimal_hub() if self._ui_mode == "minimal" else self._ensure_full_hub()
-            self._position_child_widget(hub, self._current_rect)
-            hub.setGraphicsEffect(None)
-            hub.setVisible(True)
-            self._pill_clip_host.show()
-            if self._ui_mode == "minimal" and hasattr(hub, "nav_capsule"):
-                QTimer.singleShot(0, hub.nav_capsule, hub.nav_capsule.sync_to_active)
-            elif self._ui_mode == "full" and getattr(self, "nav_capsule", None) is not None:
-                QTimer.singleShot(0, self.nav_capsule, self.nav_capsule.sync_to_active)
-            self._outside_ticks = 0
-            self._leave_watch_timer.start()
-        elif self._state == "quick_ask":
-            qa = self._ensure_quick_ask_widget()
-            self._position_child_widget(qa, self._current_rect)
-            qa.setGraphicsEffect(None)
-            qa.setVisible(True)
-            self._pill_clip_host.show()
-            self._outside_ticks = 0
-            self._leave_watch_timer.start()
-        elif self._state == "game_bar":
-            gb = self._ensure_game_bar_widget()
-            self._position_child_widget(gb, self._current_rect)
-            gb.setGraphicsEffect(None)
-            gb.setVisible(True)
-            self._pill_clip_host.show()
-            gb.setFocus()
-        elif self._state == "vram_alert":
-            va = self._ensure_vram_alert_widget()
-            self._position_child_widget(va, self._current_rect)
-            va.setGraphicsEffect(None)
-            va.setVisible(True)
-            self._pill_clip_host.show()
-        elif self._state == "orb":
-            self._pill_clip_host.hide()
-            if finished_kind == "to_orb":
-                self._trigger_orb_pulse()
-            QTimer.singleShot(600, self, self._trim_if_compact)
-        elif self._state == "compact":
-            self._pill_clip_host.hide()
-            if self._paused_for_game and self._game_bar_over_paused_game:
-                self._game_bar_over_paused_game = False
-                self.hide()
-                return
-            if not was_compact_resize and finished_kind == "collapse":
-                self._last_collapse_mono = time.monotonic()
-            self._animate_oled_mix()
-            _cur_hwnd, cur_pill = self._window_geometry_for_state("compact")
-            if abs(cur_pill.width() - self._current_rect.width()) >= 2.0 or abs(cur_pill.height() - self._current_rect.height()) > 1.5:
-                QTimer.singleShot(0, self, self._refresh_compact_geometry)
-            QTimer.singleShot(1500, self, self._trim_if_compact)
-        self._overlap_fade_started = False
-        self._update_pulse_rate()
-        self.update()
+        self.renderer.on_morph_finished()
 
     def _fade_in_widget(self, target: QWidget, duration_ms: int = ANIM_TAB_FADE_MS) -> None:
-        self._stop_active_fade()
-        effect = QGraphicsOpacityEffect(target)
-        effect.setOpacity(0.0)
-        target.setGraphicsEffect(effect)
-        target.setVisible(True)
-        self._active_fade_target = target
-
-        anim = QVariantAnimation(self)
-        anim.setDuration(duration_ms)
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-        def _on_val(v: float) -> None:
-            if self._active_tab_fade_anim is anim and target.graphicsEffect() is effect:
-                effect.setOpacity(float(v))
-
-        def _cleanup() -> None:
-            if self._active_tab_fade_anim is anim:
-                self._active_tab_fade_anim = None
-                self._active_fade_target = None
-                target.setGraphicsEffect(None)
-            anim.deleteLater()
-
-        anim.valueChanged.connect(_on_val)
-        anim.finished.connect(_cleanup)
-        self._active_tab_fade_anim = anim
-        anim.start()
+        self.renderer.fade_in_widget(target, duration_ms=duration_ms)
 
     def switch_tab(self, tab_id: str, animate: bool = True) -> None:
         if tab_id in self._modules and not self._modules[tab_id]:
@@ -3720,25 +3027,7 @@ class IslandWindow(QWidget):
         super().hideEvent(event)
 
     def paintEvent(self, event) -> None:
-        p = QPainter(self)
-        try:
-            anim_running = self._morph_anim.state() == QPropertyAnimation.State.Running or bool(self._morph_kind)
-            # Limpiar explícitamente el backing store alfa para impedir ghosting/estelas en morph
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            if (
-                not anim_running
-                and self._current_rect == self._last_painted_rect
-                and event is not None
-                and not event.rect().isEmpty()
-            ):
-                p.fillRect(event.rect(), Qt.GlobalColor.transparent)
-            else:
-                p.fillRect(0, 0, self.width(), self.height(), Qt.GlobalColor.transparent)
-                self._last_painted_rect = QRectF(self._current_rect)
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-            self._paint_surface(p, self.width(), self.height())
-        finally:
-            p.end()
+        self.renderer.paint_event(event)
 
     def _paint_compact_contents(
         self,
@@ -3753,87 +3042,16 @@ class IslandWindow(QWidget):
         toast_t: str = "",
         toast_s: str = "",
     ) -> None:
-        if opacity <= 0.01:
-            return
-        p.save()
-        clip = QPainterPath()
-        clip.addRoundedRect(draw_rect, r_val, r_val)
-        p.setClipPath(clip)
-        p.setOpacity(max(0.0, min(1.0, opacity)))
-        toast_prog = 0.0
-        if toast_t and self._toast_duration_ms > 0:
-            elapsed_ms = (time.monotonic() - self._toast_started_mono) * 1000.0
-            toast_prog = max(0.0, min(1.0, 1.0 - elapsed_ms / float(self._toast_duration_ms)))
-        paint_compact_pill_content(
-            painter=p,
-            pill_rect=draw_rect,
-            theme=pill_theme,
-            media=self.media.snapshot,
-            artwork=self.media.artwork,
-            active_lyric=self._active_lyric_line,
-            weather=self.weather.current_weather if self._modules["weather"] else {},
-            pomo_running=bool(self._modules["pomodoro"] and self.pomodoro.is_running),
-            pomo_text=self.pomodoro.formatted_time(),
-            pomo_progress=pomo_prog,
-            next_event_title="",
-            anim_phase=self._anim_phase,
-            toast_title=toast_t,
-            toast_subtitle=toast_s,
-            unread_notifs=self.notifications.unread_count,
-            show_lyrics=self._show_lyrics,
-            wave_colors=wave_cols,
-            wave_level=self._wave_level,
-            audio_peak=self._audio_peak,
-            radius=r_val,
-            font_scale=self._font_scale,
-            drag_hover=self._drag_hover_visual,
-            lyric_alpha=self._lyric_fade,
-            shelf_count=shelf_cnt,
-            clip_pulse=self._clip_pulse,
-            drag_pos_x=self._drag_local_pos.x(),
-            gaming_mode=self._gaming_mode_active,
-            toast_category=self._toast_category if toast_t else "info",
-            toast_badge=self._toast_badge if toast_t else "",
-            toast_progress=toast_prog,
-            download_info=self._active_download,
-            audio_bands=self._audio_bands,
-            beat_energy=self._audio_beat,
-            audio_intensity=self._music_aura_intensity / 100.0,
-            toast_actions=self._toast_actions if toast_t else None,
-            toast_hovered_idx=self._toast_hovered_idx if toast_t else -1,
-            context_label=self._current_context.label if self._contextual_mode else "",
-            context_icon=self._current_context.icon_name if self._contextual_mode else "",
-            context_accent=self._current_context.accent_hex if self._contextual_mode else "",
-            pending_todos=self._pending_todos_count,
+        self.renderer.paint_compact_contents(
+            p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt, opacity, r_val,
+            toast_t=toast_t, toast_s=toast_s,
         )
-        p.restore()
 
     def _paint_collapse_snapshot_layer(self, p: QPainter, draw_rect: QRectF, opacity: float, r_val: float) -> None:
-        if self._collapse_snapshot is None or self._collapse_snapshot.isNull() or opacity <= 0.01:
-            return
-        p.save()
-        clip = QPainterPath()
-        clip.addRoundedRect(draw_rect, r_val, r_val)
-        p.setClipPath(clip)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        p.setOpacity(max(0.0, min(1.0, opacity)))
-        p.drawPixmap(self._collapse_snapshot_rect.topLeft(), self._collapse_snapshot)
-        p.restore()
+        self.renderer.paint_collapse_snapshot_layer(p, draw_rect, opacity, r_val)
 
     def _paint_expand_snapshot_layer(self, p: QPainter, draw_rect: QRectF, opacity: float, r_val: float) -> None:
-        if self._expand_snapshot is None or self._expand_snapshot.isNull() or opacity <= 0.01:
-            return
-        p.save()
-        clip = QPainterPath()
-        clip.addRoundedRect(draw_rect, r_val, r_val)
-        p.setClipPath(clip)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        p.setOpacity(max(0.0, min(1.0, opacity)))
-        top_pad = 0.0 if self._is_notch_mode else 6.0
-        dx = draw_rect.center().x() - self._expand_snapshot_rect.width() * 0.5
-        dy = draw_rect.top() + top_pad
-        p.drawPixmap(QPointF(dx, dy), self._expand_snapshot)
-        p.restore()
+        self.renderer.paint_expand_snapshot_layer(p, draw_rect, opacity, r_val)
 
     def _paint_special_morph_transition(
         self,
@@ -3848,352 +3066,12 @@ class IslandWindow(QWidget):
         r_hub: float,
         r_orb: float,
     ) -> bool:
-        """Pinta transiciones orb/micro y devuelve True si completó el frame."""
-        if self._morph_kind == "to_orb":
-            r_start = r_hub if self._collapse_snapshot is not None else r_pill
-            radius = r_start + (r_orb - r_start) * t_prog
-            if t_prog < 0.72:
-                p.save()
-                p.setOpacity(max(0.0, 1.0 - t_prog / 0.72))
-                self._glass.paint_island_shell(
-                    painter=p,
-                    rect=draw_rect,
-                    radius=radius,
-                    theme=pill_theme,
-                    is_compact=True,
-                    glass_opacity=self._glass_opacity / 100.0,
-                    aura_strength=1.0,
-                    oled_mix=self._oled_mix,
-                    gaming_oled=self._gaming_mode_active,
-                )
-                p.restore()
-            if t_prog < 0.45:
-                fade_out = 1.0 - t_prog / 0.45
-                if self._collapse_snapshot is not None:
-                    self._paint_collapse_snapshot_layer(p, draw_rect, fade_out, radius)
-                else:
-                    self._paint_compact_contents(p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt, fade_out, radius)
-            if t_prog >= 0.35:
-                p.save()
-                p.setOpacity(min(1.0, (t_prog - 0.35) / 0.65))
-                paint_orb_content(
-                    painter=p,
-                    orb_rect=draw_rect,
-                    theme=pill_theme,
-                    media=self.media.snapshot,
-                    artwork=self.media.artwork,
-                    unread_notifs=self.notifications.unread_count,
-                    aura_colors=self._glass.aura_colors(),
-                    drag_hover=self._drag_hover_visual,
-                    hover_glow=self._glass._hover_glow,
-                    anim_phase=self._anim_phase,
-                    pulse_ring=0.0,
-                    spin_angle=self._orb_spin_angle,
-                )
-                p.restore()
-            return True
-
-        if self._morph_kind == "from_orb":
-            radius = r_orb + (r_pill - r_orb) * t_prog
-            if t_prog > 0.25:
-                p.save()
-                p.setOpacity(min(1.0, (t_prog - 0.25) / 0.75))
-                self._glass.paint_island_shell(
-                    painter=p,
-                    rect=draw_rect,
-                    radius=radius,
-                    theme=pill_theme,
-                    is_compact=True,
-                    glass_opacity=self._glass_opacity / 100.0,
-                    aura_strength=1.0,
-                    oled_mix=self._oled_mix,
-                    gaming_oled=self._gaming_mode_active,
-                )
-                p.restore()
-            if t_prog < 0.45:
-                p.save()
-                p.setOpacity(max(0.0, 1.0 - t_prog / 0.45))
-                paint_orb_content(
-                    painter=p,
-                    orb_rect=draw_rect,
-                    theme=pill_theme,
-                    media=self.media.snapshot,
-                    artwork=self.media.artwork,
-                    unread_notifs=self.notifications.unread_count,
-                    aura_colors=self._glass.aura_colors(),
-                    drag_hover=self._drag_hover_visual,
-                    hover_glow=self._glass._hover_glow,
-                    anim_phase=self._anim_phase,
-                    pulse_ring=0.0,
-                    spin_angle=self._orb_spin_angle,
-                )
-                p.restore()
-            if t_prog >= 0.40:
-                self._paint_compact_contents(
-                    p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt,
-                    min(1.0, (t_prog - 0.40) / 0.60), radius,
-                )
-            return True
-
-        if self._morph_kind == "to_micro":
-            radius = min(draw_rect.height() / 2.0, r_pill)
-            if t_prog < 0.75:
-                p.save()
-                p.setOpacity(max(0.0, 1.0 - t_prog / 0.75))
-                self._glass.paint_island_shell(
-                    painter=p,
-                    rect=draw_rect,
-                    radius=radius,
-                    theme=pill_theme,
-                    is_compact=True,
-                    glass_opacity=self._glass_opacity / 100.0,
-                    aura_strength=1.0,
-                    oled_mix=self._oled_mix,
-                    gaming_oled=self._gaming_mode_active,
-                )
-                p.restore()
-            if t_prog < 0.40:
-                fade_out = 1.0 - t_prog / 0.40
-                if self._collapse_snapshot is not None:
-                    self._paint_collapse_snapshot_layer(p, draw_rect, fade_out, radius)
-                else:
-                    self._paint_compact_contents(p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt, fade_out, radius)
-            if t_prog >= 0.35:
-                paint_fullscreen_micro(p, draw_rect, self._theme, opacity=min(1.0, (t_prog - 0.35) / 0.65))
-            return True
-
-        if self._morph_kind == "from_micro":
-            radius = min(draw_rect.height() / 2.0, 22.0)
-            if self._state == "orb":
-                if t_prog < 0.35:
-                    paint_fullscreen_micro(p, draw_rect, self._theme, opacity=1.0 - t_prog / 0.35)
-                if t_prog >= 0.30:
-                    p.save()
-                    p.setOpacity(min(1.0, (t_prog - 0.30) / 0.70))
-                    paint_orb_content(
-                        painter=p,
-                        orb_rect=draw_rect,
-                        theme=pill_theme,
-                        media=self.media.snapshot,
-                        artwork=self.media.artwork,
-                        unread_notifs=self.notifications.unread_count,
-                        aura_colors=self._glass.aura_colors(),
-                        spin_angle=self._orb_spin_angle,
-                    )
-                    p.restore()
-                return True
-            if t_prog > 0.20:
-                p.save()
-                p.setOpacity(min(1.0, (t_prog - 0.20) / 0.80))
-                self._glass.paint_island_shell(
-                    painter=p,
-                    rect=draw_rect,
-                    radius=radius,
-                    theme=pill_theme,
-                    is_compact=True,
-                    glass_opacity=self._glass_opacity / 100.0,
-                    aura_strength=1.0,
-                    oled_mix=self._oled_mix,
-                    gaming_oled=self._gaming_mode_active,
-                )
-                p.restore()
-            if t_prog < 0.35:
-                paint_fullscreen_micro(p, draw_rect, self._theme, opacity=1.0 - t_prog / 0.35)
-            if t_prog >= 0.35:
-                self._paint_compact_contents(
-                    p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt,
-                    min(1.0, (t_prog - 0.35) / 0.65), radius,
-                )
-            return True
-
-        return False
+        return self.renderer.paint_special_morph_transition(
+            p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt, t_prog, r_pill, r_hub, r_orb
+        )
 
     def _paint_surface(self, p: QPainter, surf_w: int, surf_h: int) -> None:
-        anim_running = self._morph_anim.state() == QPropertyAnimation.State.Running
-        is_animating = anim_running or bool(self._morph_kind)
-        t_prog = self._raw_morph_progress if anim_running else (0.0 if self._morph_kind else 1.0)
-        eff_theme = self._effective_theme()
-        media_theme = self._media_theme()
-        pill_theme = self._pill_theme()
-
-        if self._state == "orb" and not is_animating:
-            paint_orb_content(
-                painter=p,
-                orb_rect=self._current_rect,
-                theme=pill_theme,
-                media=self.media.snapshot,
-                artwork=self.media.artwork,
-                unread_notifs=self.notifications.unread_count,
-                aura_colors=self._glass.aura_colors(),
-                drag_hover=self._drag_hover_visual,
-                hover_glow=self._glass._hover_glow,
-                anim_phase=self._anim_phase,
-                pulse_ring=self._orb_pulse,
-                spin_angle=self._orb_spin_angle,
-            )
-            return
-
-        if self._state == "fullscreen_micro" and not is_animating:
-            paint_fullscreen_micro(p, self._current_rect, self._theme)
-            return
-
-        draw_rect = self._current_rect
-        if self._click_pulse > 0.005:
-            dx = 2.5 * self._click_pulse
-            dy = 1.6 * self._click_pulse
-            draw_rect = draw_rect.adjusted(dx, dy, -dx, -dy)
-        pomo_prog = (
-            (self.pomodoro.remaining_sec / self.pomodoro.total_sec)
-            if self.pomodoro.total_sec > 0
-            else 0.0
-        )
-        wave_cols = (
-            (QColor(eff_theme.accent), QColor(eff_theme.accent).darker(135))
-            if self._gaming_mode_active
-            else self._glass.aura_colors()
-        )
-        shelf_cnt = len(self.shelf_ocr.items) if self._modules["shelf"] else 0
-
-        r_pill = min(draw_rect.height() / 2.0, 22.0)
-        r_hub = float(eff_theme.corner_radius)
-        r_orb = min(draw_rect.width(), draw_rect.height()) / 2.0
-
-        # Transiciones especiales: Modo Bolita y Pantalla Completa
-        if is_animating and self._paint_special_morph_transition(
-            p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt, t_prog, r_pill, r_hub, r_orb
-        ):
-            return
-
-        is_compact_like = self._state in ("compact", "toast")
-        collapsing_non_oled = bool(
-            is_animating and self._morph_kind == "collapse" and not self._is_oled_music_compact()
-        )
-        use_compact_shell = is_compact_like and not collapsing_non_oled
-        if self._state == "quick_ask" and not is_animating:
-            radius = 24.0
-        elif is_animating and self._morph_kind == "expand":
-            radius = r_pill + (r_hub - r_pill) * t_prog
-        elif is_animating and self._morph_kind == "collapse":
-            radius = r_hub + (r_pill - r_hub) * t_prog
-        elif is_animating and self._morph_kind in ("quick_ask", "game_bar", "vram_alert"):
-            target_r = 24.0 if self._morph_kind == "quick_ask" else 20.0
-            radius = r_pill + (target_r - r_pill) * t_prog
-        elif is_animating and self._morph_kind == "mode_switch":
-            radius = r_hub
-        elif self._state in ("game_bar", "vram_alert"):
-            radius = 20.0
-        elif is_compact_like:
-            radius = r_pill
-        else:
-            radius = r_hub
-
-        is_gaming_surface = bool(
-            self._gaming_mode_active
-            or self._state in ("game_bar", "vram_alert")
-            or (is_animating and self._morph_kind in ("game_bar", "vram_alert"))
-        )
-        if is_gaming_surface:
-            shell_theme = self._oled_gaming_theme()
-            shell_aura_strength = 0.0
-        elif use_compact_shell:
-            # La píldora compacta siempre hereda el estilo de Aura del Álbum
-            shell_theme = pill_theme
-            shell_aura_strength = 1.0
-        else:
-            shell_theme = (
-                media_theme
-                if (self._aura_enabled() and self._aura_strength > 0.001)
-                else eff_theme
-            )
-            shell_aura_strength = self._aura_strength if self._aura_enabled() else 1.0
-
-        aura_reactive = bool(
-            use_compact_shell
-            and not is_gaming_surface
-            and (not is_animating or self._compact_resizing)
-            and self.media.snapshot.source != "none"
-            and self._audio_reactive_waves
-            and (
-                self.media.snapshot.is_playing
-                or self._aura_bass > 0.006
-                or self._aura_mid > 0.006
-                or self._aura_high > 0.006
-            )
-        )
-        self._glass.paint_island_shell(
-            painter=p,
-            rect=draw_rect,
-            radius=radius,
-            theme=shell_theme,
-            is_compact=use_compact_shell,
-            glass_opacity=self._glass_opacity / 100.0,
-            aura_strength=shell_aura_strength,
-            oled_mix=self._oled_mix if (use_compact_shell and not is_gaming_surface) else 0.0,
-            drop_burst=self._drop_burst,
-            clip_pulse=self._clip_pulse,
-            gaming_oled=is_gaming_surface,
-            click_pulse=self._click_pulse,
-            audio_bass=self._aura_bass,
-            audio_mid=self._aura_mid,
-            audio_high=self._aura_high,
-            audio_phase=self._aura_drift_phase,
-            audio_reactive=aura_reactive,
-            audio_intensity=self._music_aura_intensity / 100.0,
-        )
-
-        # Efecto Nieve opcional (solo cuando está activo y expandido)
-        if self._snow_effect and self._state == "expanded" and self._snow_flakes and not is_animating:
-            p.save()
-            clip = QPainterPath()
-            clip.addRoundedRect(draw_rect, radius, radius)
-            p.setClipPath(clip)
-            p.setPen(Qt.PenStyle.NoPen)
-            snow_rgb = (255, 255, 255) if self._theme.is_dark else (120, 150, 210)
-            for fx, fy, fr, _vy, _vx, alpha in self._snow_flakes:
-                p.setBrush(QColor(snow_rgb[0], snow_rgb[1], snow_rgb[2], int(alpha)))
-                p.drawEllipse(QRectF(draw_rect.left() + fx, draw_rect.top() + fy, fr * 2, fr * 2))
-            p.restore()
-
-        if is_animating and self._morph_kind == "mode_switch":
-            if t_prog < 0.40:
-                self._paint_collapse_snapshot_layer(p, draw_rect, 1.0 - t_prog / 0.40, radius)
-            if t_prog >= 0.35:
-                self._paint_expand_snapshot_layer(p, draw_rect, min(1.0, (t_prog - 0.35) / 0.65), radius)
-            return
-
-        if is_animating and self._morph_kind == "collapse":
-            if t_prog < 0.42:
-                self._paint_collapse_snapshot_layer(p, draw_rect, 1.0 - t_prog / 0.42, radius)
-            if t_prog > 0.48:
-                self._paint_compact_contents(
-                    p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt,
-                    min(1.0, (t_prog - 0.48) / 0.52), radius,
-                )
-            return
-
-        if is_animating and self._morph_kind in ("expand", "game_bar", "vram_alert", "quick_ask"):
-            if t_prog < 0.32:
-                self._paint_compact_contents(
-                    p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt,
-                    1.0 - t_prog / 0.32, radius,
-                )
-            if t_prog >= 0.28:
-                self._paint_expand_snapshot_layer(p, draw_rect, min(1.0, (t_prog - 0.28) / 0.72), radius)
-            return
-
-        if is_compact_like and (not is_animating or self._compact_resizing):
-            self._paint_compact_contents(
-                p,
-                draw_rect,
-                pill_theme,
-                pomo_prog,
-                wave_cols,
-                shelf_cnt,
-                1.0,
-                radius,
-                toast_t=self._toast_title if self._state == "toast" else "",
-                toast_s=self._toast_subtitle if self._state == "toast" else "",
-            )
+        self.renderer.paint_surface(p, surf_w, surf_h)
 
     def closeEvent(self, event) -> None:
         self.shutdown()
@@ -4225,11 +3103,9 @@ class IslandWindow(QWidget):
             self._leave_watch_timer,
             self._telemetry_timer,
             self._recent_clip_timer,
-            self._snow_timer,
         ):
             _safe_call("stop_timer", timer.stop)
         for anim in (
-            self._morph_anim,
             self._hover_glow_anim,
             self._drop_burst_anim,
             self._clip_pulse_anim,
@@ -4238,7 +3114,7 @@ class IslandWindow(QWidget):
             self._opacity_anim,
         ):
             _safe_call("stop_anim", anim.stop)
-        _safe_call("stop_active_fade", self._stop_active_fade)
+        _safe_call("renderer.shutdown", self.renderer.shutdown)
         _safe_call("gaming.shutdown", self.gaming.shutdown)
         _safe_call("contextual.shutdown", self.contextual.shutdown)
         _safe_call("media_aura.shutdown", self.media_aura.shutdown)
