@@ -23,7 +23,7 @@
 > El paquete `--onedir` incluye `LICENSE` y `THIRD_PARTY_NOTICES.md` junto a `Ailand.exe`, y mantiene las librerías de Qt/PySide6 separadas en el directorio de la aplicación para cumplir con la licencia LGPL-3.0 y acelerar el arranque.
 
 ### Opción B — Instalador para usuario (Inno Setup 6)
-Si compilas el paquete localmente con PyInstaller (`build_scripts\build_release.ps1`) y tienes **Inno Setup 6**, puedes compilar `build_scripts\Ailand.iss` para generar el instalador por usuario (`Ailand-4.4.0-Setup.exe`, sin requerir privilegios de administrador).
+Si compilas el paquete localmente con PyInstaller (`build_scripts\build_release.ps1`) y tienes **Inno Setup 6**, puedes compilar `build_scripts\Ailand.iss` para generar el instalador por usuario (`Ailand-4.5.0-Setup.exe`, sin requerir privilegios de administrador).
 
 ### Opción C — Ejecutar desde el código fuente
 Requiere **Windows 10/11** y **Python 3.12**:
@@ -58,13 +58,14 @@ python -m venv .venv
 
 - **Apariencia base Nectar Wine (sin música)**: Tono obsidian oscuro con resplandor y acentos vino/carmesí inspirados en *Nectar* cuando no hay música; al reproducir una pista, el aura se adapta automáticamente a su carátula y vuelve suavemente al tono base al detenerla.
 - **Isla contextual en reposo y avisos discretos**: Detecta la actividad activa (Estudio, Código, Diseño, Notas o En llamada) para mostrar micro-chips discretos o el contador de pendientes en reposo, y sugiere acciones con cooldown anti-spam (iniciar Pomodoro tras estudiar/programar, descanso tras sesiones largas o pausar música en llamadas).
-- **Acciones rápidas tras capturas y descargas**: Al tomar una captura (o detectar una nueva en el portapapeles) ofrece abrir el **editor rápido integrado** (lápiz, flecha, rectángulo, difuminar, recorte, deshacer, copiar, guardar, Estante y Paint); tras una descarga sugiere Editar (imágenes), Extraer seguro (ZIP), Abrir o Carpeta.
+- **Acciones rápidas tras capturas y descargas**: Al tomar una captura (o detectar una nueva en el portapapeles) ofrece abrir el **editor rápido integrado** (lápiz, flecha, rectángulo, difuminar, recorte, deshacer, copiar, guardar, Estante y Paint) con prioridad visual anti-solapamiento sobre la notificación del sistema; tras una descarga sugiere Editar (imágenes), Extraer seguro (ZIP en segundo plano, sin congelar la UI), Abrir o Carpeta; y al completarse una descarga o actualización de **Steam** muestra el aviso contextual **«Listo para jugar»**.
+- **Integración local con Discord (RPC bajo demanda)**: Aviso discreto de 10 s al iniciar juegos configurados para unirte al canal de voz, pregunta de **Colgar / Quedarme** al cerrar el juego, y **Voice HUD** invocable con `Ctrl+Alt+D` (mute, ensordecer, colgar) incluso durante Modo Juego con consumo casi nulo en reposo.
 - **Modo Gamer automático mejorado**: Detecta juegos en bibliotecas conocidas (Steam, Epic, Riot, Xbox, GOG) con nombres legibles y permite elegir entre **Gamer + Ocultar** (por defecto) o **Gamer OLED** desde **Ajustes → General**.
 - **Letras sincronizadas con ancho dinámico**: Cuando hay reproducción activa y letra sincronizada, la cápsula ajusta dinámicamente su anchura según la longitud del verso manteniendo el aura continua durante la transición.
 - **Modos de vista**: Cápsula compacta, **Hub completo**, **Hub minimalista** (`Ctrl+Alt+V`) y **Modo Orbe flotante** (`Ctrl+Alt+S`).
 - **Perfiles de pantalla genéricos y HDR condicional**: Captura, renombra, sobrescribe, ordena y elimina perfiles de monitores desde **Ajustes → Pantallas** o el asistente inicial, con emparejamiento compatible incluso con varios monitores idénticos.
 - **Consulta rápida y Gemini + Conversor local (`Ctrl+Alt+Espacio`)**: Conversión instantánea de divisas (con moneda predeterminada detectada según tu sistema y soporte para `MXN`, `USD`, `EUR`, etc.), unidades y zonas horarias, además de integración opcional con tu clave de Gemini.
-- **Portapapeles, capturas y Estante de archivos**: Historial rápido de texto/imágenes, capturas hacia `%USERPROFILE%\Pictures\Ailand_Capturas` y zona de arrastrar y soltar archivos temporales.
+- **Portapapeles, capturas y Estante de archivos**: Historial rápido de texto/imágenes con arrastre nativo (*drag & drop*) de imágenes capturadas y botón **Editar** directo, capturas hacia `%USERPROFILE%\Pictures\Ailand_Capturas` y zona de arrastrar y soltar archivos temporales.
 - **Barra de juego, biblioteca y rendimiento**: Detección automática de juegos en pantalla completa, acceso rápido a Playnite/Steam, ajuste de brillo OLED, overlay de rendimiento (`Ctrl+Alt+O`) y cierre de launchers **desactivado por defecto** (totalmente opt-in).
 - **Lectura de códigos OTP (2FA) por correo (IMAP IDLE) y notificaciones**: Conexión persistente IMAP IDLE nativa sin dependencias externas ni cliente de correo abierto (`Gmail`, `iCloud Mail`, `Yahoo Mail` o servidor IMAP personalizado; sin necesidad de navegador al frente para detectar). Al detectar un código, aparece en la isla con su origen y botón **Pegar**, también operable haciendo clic sobre la isla o con el atajo global configurable (`Ctrl + Alt + Shift + V`), sin robar el foco ni guardar nada en `Win+V`.
 - **Mascota y ojos eficientes**: En reposo solo redibuja cuando cambia el cursor o hay una animación activa, e incluye interruptor **"Animación de mascota y ojos"** en **Ajustes → Apariencia** (`0 FPS` al desactivarlo).
@@ -81,6 +82,7 @@ python -m venv .venv
 | `Ctrl + Alt + V` | Alternar entre Hub completo y modo Minimalista |
 | `Ctrl + Alt + S` | Alternar **Modo Orbe** flotante |
 | `Ctrl + Alt + O` | Mostrar/ocultar overlay de rendimiento |
+| `Ctrl + Alt + D` | Abrir/cerrar **Discord Voice HUD** (mute, ensordecer, colgar o unirte incluso en Modo Juego) |
 | `Ctrl + Alt + Shift + 1..5` | Activar perfil de pantalla #1 a #5 (si está configurado) |
 | `Ctrl + Alt + Shift + H` | Alternar HDR (cuando hay un monitor HDR compatible) |
 | `Ctrl + Alt + Shift + V` *(configurable)* | Pegar el código OTP activo en la ventana actual (excluido de `Win+V`) |
@@ -90,7 +92,7 @@ python -m venv .venv
 ## Privacidad y seguridad
 
 - **Datos locales**: La base SQLite (`ailand.db`), cachés, logs y archivos del estante se almacenan localmente en `%LOCALAPPDATA%\Ailand`.
-- **Cifrado con Windows DPAPI**: Tanto la clave API de Gemini (`gemini_api_key_dpapi`) como las credenciales IMAP opcionales se cifran localmente por usuario mediante la API **DPAPI** de Windows (`CryptProtectData` / `CryptUnprotectData`). Las claves heredadas en texto plano se migran automáticamente a DPAPI al leerse.
+- **Cifrado con Windows DPAPI**: Tanto la clave API de Gemini (`gemini_api_key_dpapi`) como las credenciales IMAP opcionales y las credenciales locales opcionales de Discord RPC (`Client Secret` y tokens OAuth) se cifran localmente por usuario mediante la API **DPAPI** de Windows (`CryptProtectData` / `CryptUnprotectData`). Las claves heredadas en texto plano se migran automáticamente a DPAPI al leerse.
 - **Notificaciones y OTP desactivados por defecto**: La escucha de notificaciones de Windows y la lectura OTP están desactivadas de fábrica (`opt-in` en **Ajustes → Integraciones** o en el asistente inicial). Los códigos OTP extraídos se conservan únicamente en memoria temporal (TTL 30 s) y no se persisten en la base de datos ni en el historial de `Win+V`. El panel de diagnóstico en **Ajustes → Integraciones** muestra solo el permiso, app de origen, lista permitida y motivo técnico sin guardar contenido ni códigos.
 - **Qué lee el cliente IMAP IDLE de correo**: Cuando configuras una cuenta, Ailand abre **una única conexión IMAP SSL en modo solo lectura (`INBOX`)** con `IDLE` renovado cada 22 minutos (y reconexión tras suspensión). Si no hay cuenta configurada, **no abre ninguna conexión**. Solo consulta `UID` nuevos (sin depender de `UNSEEN`), descarta mensajes de más de 10 minutos por `INTERNALDATE`/`Date`, y lee únicamente cabeceras mínimas y texto truncado (`BODY.PEEK`, máximo 32 KB) **sin marcar los correos como leídos ni descargar adjuntos**. Nunca pega códigos sin clic o atajo del usuario, y en Modo Juego no interrumpe ni pega nada.
 - **Cierre de launchers opt-in**: El cierre automático de launchers al detectar juegos está **desactivado por defecto**. Si decides habilitarlo en Ajustes, afecta únicamente a esta lista explícita: `steam.exe`, `steamwebhelper.exe`, `playnite.desktopapp.exe`, `epicgameslauncher.exe` y `epicwebhelper.exe`.

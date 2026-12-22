@@ -181,7 +181,7 @@ class MediaService(QObject):
             self._wake_smtc_loop()
 
     def _sync_ui_tick_state(self) -> None:
-        should_run = bool(not self._game_suspended and self._snapshot.is_playing)
+        should_run = bool(not self._stop_flag and not self._game_suspended and self._snapshot.is_playing)
         if should_run:
             if not self._ui_tick.isActive():
                 self._ui_tick.start()

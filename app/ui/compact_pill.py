@@ -337,6 +337,7 @@ _TOAST_CATEGORY_STYLE: dict[str, tuple[str, str]] = {
     "context_meeting": ("#F59E0B", "video"),
     "context_study": ("#E0526D", "book"),
     "context_code": ("#6BA4C8", "code"),
+    "discord": ("#5865F2", "headphones"),
     "info": ("#E0526D", "bell"),
 }
 

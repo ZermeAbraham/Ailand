@@ -242,6 +242,7 @@ class SettingsWindow(QWidget):
         on_contextual_mode: Optional[Callable[[bool], None]] = None,
         contextual_suggestions: bool = True,
         on_contextual_suggestions: Optional[Callable[[bool], None]] = None,
+        discord_service=None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -335,6 +336,7 @@ class SettingsWindow(QWidget):
             on_contextual_mode=on_contextual_mode,
             contextual_suggestions=contextual_suggestions,
             on_contextual_suggestions=on_contextual_suggestions,
+            discord_service=discord_service,
             parent=self,
         )
         outer.addWidget(self.settings_tab, 1)

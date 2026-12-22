@@ -1,0 +1,277 @@
+"""Pruebas para mejoras v4.5: protección de toasts, ZIP asíncrono, Steam listo, Discord RPC y drag de imágenes."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QColor, QImage
+
+from app.services.discord_service import (
+    IPC_OP_FRAME,
+    DiscordService,
+    DiscordVoiceState,
+    decode_ipc_frame,
+    encode_ipc_frame,
+    matches_discord_trigger_game,
+    parse_discord_channel_url,
+)
+from app.services.download_monitor import DownloadMonitorService
+from app.services.notification_service import NotificationItem
+from app.storage import StorageManager
+from app.ui.clipboard_tab import _DraggableClipboardImageRow
+from app.ui.compact_pill import ToastAction
+from app.ui.island_window import IslandWindow, _is_screenshot_system_notification
+from tests._qt_helpers import clear_qt_warnings, ensure_qapp, pump_events, qt_warnings
+
+
+class V45FeaturesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        ensure_qapp()
+
+    def setUp(self) -> None:
+        clear_qt_warnings()
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_discord_ipc_framing_and_helpers(self) -> None:
+        payload = {"cmd": "GET_VOICE_SETTINGS", "nonce": "abc123"}
+        raw = encode_ipc_frame(IPC_OP_FRAME, payload)
+        op, decoded = decode_ipc_frame(raw)
+        self.assertEqual(op, IPC_OP_FRAME)
+        self.assertEqual(decoded, payload)
+
+        with self.assertRaises(ValueError):
+            decode_ipc_frame(b"short")
+
+        g, c = parse_discord_channel_url("https://discord.com/channels/123456789/987654321")
+        self.assertEqual((g, c), ("123456789", "987654321"))
+        self.assertEqual(parse_discord_channel_url("not-a-url"), ("", ""))
+
+        games = ["cs2.exe", "valorant"]
+        self.assertTrue(matches_discord_trigger_game("cs2.exe", "Counter-Strike 2", games))
+        self.assertTrue(matches_discord_trigger_game("VALORANT-Win64-Shipping.exe", "Valorant", games))
+        self.assertFalse(matches_discord_trigger_game("eldenring.exe", "Elden Ring", games))
+
+    def test_discord_secret_dpapi_storage(self) -> None:
+        st = StorageManager(self.tmp / "disc.db")
+        svc = DiscordService(st)
+        try:
+            svc.save_config(
+                enabled=True,
+                client_id="111222333",
+                client_secret="super-secret-value",
+                target_guild_name="pordos",
+                target_channel_id="999888777",
+                target_channel_name="General",
+                trigger_games=["cs2.exe"],
+            )
+            raw_stored = st.get_setting("discord_client_secret_dpapi", "")
+            self.assertTrue(raw_stored)
+            self.assertNotIn("super-secret-value", str(raw_stored))
+            self.assertTrue(svc.should_prompt_for_game("cs2.exe", "Counter-Strike 2"))
+            self.assertFalse(svc.should_prompt_for_game("eldenring.exe", "Elden Ring"))
+            self.assertEqual(svc.target_display_name(), "pordos · General")
+        finally:
+            svc.shutdown()
+            st.close()
+
+    def test_steam_download_completion_emits_signal(self) -> None:
+        steam_dir = self.tmp / "steamapps"
+        steam_dir.mkdir(parents=True, exist_ok=True)
+        acf = steam_dir / "appmanifest_730.acf"
+        acf.write_text(
+            '"AppState"\n{\n\t"appid"\t"730"\n\t"name"\t"Counter-Strike 2"\n'
+            '\t"StateFlags"\t"1026"\n\t"BytesToDownload"\t"1000"\n\t"BytesDownloaded"\t"500"\n}\n',
+            encoding="utf-8",
+        )
+        completed: list[tuple[str, str]] = []
+        mon = DownloadMonitorService(downloads_dir=self.tmp / "dl_empty", steam_dirs=[steam_dir])
+        mon.steam_download_completed.connect(lambda aid, name: completed.append((aid, name)))
+        try:
+            mon._scan_active()
+            self.assertIn("730", mon._active_steam_apps)
+            self.assertEqual(completed, [])
+
+            acf.write_text(
+                '"AppState"\n{\n\t"appid"\t"730"\n\t"name"\t"Counter-Strike 2"\n'
+                '\t"StateFlags"\t"4"\n\t"BytesToDownload"\t"1000"\n\t"BytesDownloaded"\t"1000"\n}\n',
+                encoding="utf-8",
+            )
+            mon._scan_active()
+            self.assertEqual(completed, [("730", "Counter-Strike 2")])
+            self.assertNotIn("730", mon._active_steam_apps)
+        finally:
+            mon.stop()
+
+    def test_screenshot_notif_dedup_and_actionable_toast_protection(self) -> None:
+        snip_item = NotificationItem(
+            id="n1",
+            source_app="Herramienta Recortes",
+            title="Captura guardada",
+            body="Se ha guardado en el portapapeles",
+            timestamp_str="12:00",
+            category="system",
+        )
+        self.assertTrue(_is_screenshot_system_notification(snip_item))
+
+        st = StorageManager(self.tmp / "toast_prot.db")
+        isl = IslandWindow(st)
+        isl.show()
+        pump_events(0.05)
+        try:
+            isl._last_screenshot_toast_mono = time.monotonic()
+            isl.show_toast(
+                "Captura lista",
+                "demo.png",
+                duration_ms=6000,
+                category="screenshot",
+                actions=[ToastAction("edit", "Editar", True)],
+            )
+            self.assertEqual(isl._toast_title, "Captura lista")
+
+            # Notificación del sistema de Recortes NO debe pisar el toast accionable
+            isl._on_realtime_notification(snip_item)
+            self.assertEqual(isl._toast_title, "Captura lista")
+
+            # Otra notificación genérica tampoco debe pisar un toast con botones
+            other_item = NotificationItem(
+                id="n2",
+                source_app="Sistema",
+                title="Aviso genérico",
+                body="Hola",
+                timestamp_str="12:01",
+                category="info",
+            )
+            isl._on_realtime_notification(other_item)
+            self.assertEqual(isl._toast_title, "Captura lista")
+            isl.show_toast("Info simple", "No debe pisar", duration_ms=1000, category="info")
+            self.assertEqual(isl._toast_title, "Captura lista")
+        finally:
+            isl.shutdown()
+            isl.close()
+            pump_events(0.04)
+            st.close()
+
+    def test_island_discord_10s_prompt_hangup_and_hud_over_paused_game(self) -> None:
+        st = StorageManager(self.tmp / "disc_isl.db")
+        isl = IslandWindow(st)
+        isl.show()
+        pump_events(0.05)
+        try:
+            isl.discord.save_config(
+                enabled=True,
+                target_guild_name="pordos",
+                target_channel_id="999888777",
+                target_channel_name="Voz",
+                trigger_games=["cs2.exe"],
+                ask_on_game_start=True,
+                ask_on_game_exit=True,
+            )
+            isl._on_heavy_game_changed(True, "cs2.exe")
+            self.assertTrue(isl._discord_game_hide_timer.isActive())
+            self.assertEqual(isl._toast_category, "discord")
+            self.assertIn("pordos", isl._toast_title)
+            self.assertFalse(isl._paused_for_game)
+
+            # Simular fin del timer de 10s -> oculta y pausa
+            isl._discord_game_hide_timer.stop()
+            isl._finalize_delayed_game_hide()
+            self.assertTrue(isl._paused_for_game)
+            self.assertFalse(isl.isVisible())
+
+            # Ctrl+Alt+D muestra controles de voz sobre juego pausado
+            with isl.discord._lock:
+                isl.discord._last_state = DiscordVoiceState(
+                    connected=True, in_call=True, channel_id="999888777", channel_name="Voz", muted=False
+                )
+            isl.open_discord_voice_hud()
+            self.assertTrue(isl._discord_hud_over_paused_game)
+            self.assertEqual(isl._toast_category, "discord")
+            self.assertEqual([a.id for a in isl._toast_actions], ["mute", "deaf", "leave"])
+            isl._end_toast()
+            self.assertFalse(isl._discord_hud_over_paused_game)
+            self.assertFalse(isl.isVisible())
+
+            # Al cerrar CS2 -> pregunta si colgar
+            isl._discord_joined_for_game = True
+            isl._on_heavy_game_changed(False, "")
+            self.assertEqual(isl._toast_category, "discord")
+            self.assertEqual([a.id for a in isl._toast_actions], ["hangup_discord", "stay_discord"])
+        finally:
+            isl.shutdown()
+            isl.close()
+            pump_events(0.05)
+            st.close()
+
+        active_timers = [t for t in isl.findChildren(QTimer) if t.isActive()]
+        self.assertEqual(active_timers, [], f"Timers activos tras shutdown: {active_timers}")
+        alive_non_main = [t.name for t in threading.enumerate() if t is not threading.main_thread() and t.is_alive()]
+        self.assertEqual(alive_non_main, [], f"Hilos activos tras shutdown: {alive_non_main}")
+        self.assertEqual(qt_warnings, [], f"Warnings Qt: {qt_warnings}")
+
+    def test_async_zip_extraction_and_draggable_clipboard_image(self) -> None:
+        img = QImage(120, 80, QImage.Format.Format_ARGB32)
+        img.fill(QColor("#E0526D"))
+        img_path = self.tmp / "clip_test.png"
+        self.assertTrue(img.save(str(img_path), "PNG"))
+
+        row = _DraggableClipboardImageRow({"image_path": str(img_path), "content_text": "Imagen 120×80 px"})
+        mime = row._build_mime_data()
+        self.assertTrue(mime.hasUrls())
+        self.assertTrue(mime.hasImage())
+        drag_px = row._build_drag_pixmap()
+        self.assertFalse(drag_px.isNull())
+        row.deleteLater()
+
+        zpath = self.tmp / "async_demo.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("sample.txt", "extraido sin congelar")
+
+        st = StorageManager(self.tmp / "zip_isl.db")
+        isl = IslandWindow(st)
+        isl.show()
+        pump_events(0.05)
+        try:
+            isl._on_file_downloaded(str(zpath))
+            self.assertEqual([a.id for a in isl._toast_actions], ["extract", "reveal"])
+            extract_cb = isl._toast_actions[0].callback
+            self.assertIsNotNone(extract_cb)
+            # Evitar abrir explorer.exe durante el test
+            import app.ui.island_window as iw_mod
+
+            orig_reveal = iw_mod._reveal_in_explorer
+            iw_mod._reveal_in_explorer = lambda _p: None
+            try:
+                extract_cb()
+                deadline = time.monotonic() + 3.0
+                extracted_txt = self.tmp / "async_demo" / "sample.txt"
+                while time.monotonic() < deadline and not extracted_txt.exists():
+                    pump_events(0.03)
+                self.assertTrue(extracted_txt.exists())
+                self.assertEqual(extracted_txt.read_text(encoding="utf-8"), "extraido sin congelar")
+            finally:
+                iw_mod._reveal_in_explorer = orig_reveal
+        finally:
+            isl.shutdown()
+            isl.close()
+            pump_events(0.05)
+            st.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

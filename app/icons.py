@@ -541,6 +541,33 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
         p.drawLine(QPointF(s * 0.50, s * 0.30), QPointF(s * 0.50, s * 0.18))
         p.drawLine(QPointF(s * 0.18, s * 0.82), QPointF(s * 0.72, s * 0.82))
 
+    elif name == "mic":
+        p.drawRoundedRect(QRectF(s * 0.36, s * 0.18, s * 0.28, s * 0.40), s * 0.14, s * 0.14)
+        arc = QPainterPath()
+        arc.moveTo(s * 0.24, s * 0.48)
+        arc.cubicTo(s * 0.24, s * 0.74, s * 0.76, s * 0.74, s * 0.76, s * 0.48)
+        p.drawPath(arc)
+        p.drawLine(QPointF(s * 0.50, s * 0.68), QPointF(s * 0.50, s * 0.84))
+        p.drawLine(QPointF(s * 0.36, s * 0.84), QPointF(s * 0.64, s * 0.84))
+
+    elif name == "mic_off":
+        p.drawRoundedRect(QRectF(s * 0.36, s * 0.18, s * 0.28, s * 0.40), s * 0.14, s * 0.14)
+        arc = QPainterPath()
+        arc.moveTo(s * 0.24, s * 0.48)
+        arc.cubicTo(s * 0.24, s * 0.74, s * 0.76, s * 0.74, s * 0.76, s * 0.48)
+        p.drawPath(arc)
+        p.drawLine(QPointF(s * 0.50, s * 0.68), QPointF(s * 0.50, s * 0.84))
+        p.drawLine(QPointF(s * 0.18, s * 0.20), QPointF(s * 0.82, s * 0.82))
+
+    elif name == "phone_off":
+        handset = QPainterPath()
+        handset.moveTo(s * 0.16, s * 0.56)
+        handset.cubicTo(s * 0.34, s * 0.38, s * 0.66, s * 0.38, s * 0.84, s * 0.56)
+        p.drawPath(handset)
+        p.drawLine(QPointF(s * 0.16, s * 0.56), QPointF(s * 0.26, s * 0.66))
+        p.drawLine(QPointF(s * 0.84, s * 0.56), QPointF(s * 0.74, s * 0.66))
+        p.drawLine(QPointF(s * 0.20, s * 0.22), QPointF(s * 0.80, s * 0.80))
+
     p.end()
     return px
 

@@ -23,6 +23,7 @@ from app.config import (
     HOTKEY_ID_DISP_3,
     HOTKEY_ID_DISP_4,
     HOTKEY_ID_DISP_5,
+    HOTKEY_ID_DISCORD_HUD,
     HOTKEY_ID_GEMINI_QUICK,
     HOTKEY_ID_HDR_TOGGLE,
     HOTKEY_ID_ORB_MODE,
@@ -64,13 +65,14 @@ def _qt_message_handler(mode, _ctx, message: str) -> None:
         log.error("Qt: %s", message)
 
 
-def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, bool, dict[int, bool], bool]:
+def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, bool, dict[int, bool], bool, bool]:
     ok_shot = False
     ok_quick = False
     ok_ui = False
     ok_orb = False
     ok_overlay = False
     ok_hdr = False
+    ok_discord = False
     disp_ok: dict[int, bool] = {}
     try:
         # Alt + Shift + S (0x4005 = MOD_ALT|MOD_SHIFT|MOD_NOREPEAT, 0x53 = 'S')
@@ -112,7 +114,12 @@ def _register_hotkeys(hwnd: int) -> tuple[bool, bool, bool, bool, bool, dict[int
         ok_hdr = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_HDR_TOGGLE, 0x4007, 0x48))
     except Exception:
         pass
-    return ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr
+    try:
+        # Ctrl + Alt + D (0x44 = 'D')
+        ok_discord = bool(ctypes.windll.user32.RegisterHotKey(int(hwnd), HOTKEY_ID_DISCORD_HUD, 0x4003, 0x44))
+    except Exception:
+        pass
+    return ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr, ok_discord
 
 
 def _unregister_hotkeys(
@@ -124,6 +131,7 @@ def _unregister_hotkeys(
     ok_overlay: bool = False,
     disp_ok: Optional[dict[int, bool]] = None,
     ok_hdr: bool = False,
+    ok_discord: bool = False,
 ) -> None:
     try:
         if ok_shot:
@@ -138,6 +146,8 @@ def _unregister_hotkeys(
             ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_PERF_OVERLAY)
         if ok_hdr:
             ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_HDR_TOGGLE)
+        if ok_discord:
+            ctypes.windll.user32.UnregisterHotKey(int(hwnd), HOTKEY_ID_DISCORD_HUD)
         if disp_ok:
             for hk_id, registered in disp_ok.items():
                 if registered:
@@ -176,6 +186,7 @@ def _run_smoke_test(app: QApplication) -> int:
             "app.ui.game_bar_widget",
             "app.ui.screenshot_editor",
             "app.services.context_service",
+            "app.services.discord_service",
             "app.services.win32_windows",
             "modules.game_tracker",
             "modules.gamepad_monitor",
@@ -251,7 +262,7 @@ def main() -> int:
     hotkey_filter = None
     tray = None
     hwnd = 0
-    ok_shot = ok_quick = ok_ui = ok_orb = ok_overlay = ok_hdr = False
+    ok_shot = ok_quick = ok_ui = ok_orb = ok_overlay = ok_hdr = ok_discord = False
     disp_ok: dict[int, bool] = {}
     cleaned_up = False
 
@@ -266,7 +277,7 @@ def main() -> int:
             except Exception:
                 pass
         if hwnd:
-            _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr)
+            _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr, ok_discord)
             if island is not None:
                 try:
                     island.unregister_otp_paste_hotkey(hwnd)
@@ -304,10 +315,11 @@ def main() -> int:
             on_toggle_hdr=island.toggle_monitor_hdr,
             on_power_resume=island.otp_reader.notify_system_resume,
             on_paste_otp=island.paste_active_otp_by_hotkey,
+            on_toggle_discord_hud=island.open_discord_voice_hud,
         )
         app.installNativeEventFilter(hotkey_filter)
         hwnd = int(island.winId())
-        ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr = _register_hotkeys(hwnd)
+        ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr, ok_discord = _register_hotkeys(hwnd)
         ok_otp_hk, otp_hk_msg = island.register_otp_paste_hotkey(hwnd)
         if not ok_otp_hk:
             log.info("Atajo global OTP ocupado (%s); pegado disponible desde la isla.", otp_hk_msg)

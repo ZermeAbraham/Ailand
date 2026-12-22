@@ -313,6 +313,7 @@ class DownloadMonitorService(QObject):
 
     download_updated = Signal(object)  # Optional[DownloadProgress]
     file_downloaded = Signal(str)      # Ruta final de descarga completada en Descargas
+    steam_download_completed = Signal(str, str)  # appid, game_name
 
     def __init__(
         self,
@@ -342,6 +343,7 @@ class DownloadMonitorService(QObject):
         self._speed_ema: dict[str, float] = {}
         self._steam_pid: Optional[int] = None
         self._steam_io: dict[str, dict[str, int]] = {}
+        self._active_steam_apps: dict[str, str] = {}
         self._current_progress: Optional[DownloadProgress] = None
         self._completed_until: float = 0.0
 
@@ -382,6 +384,7 @@ class DownloadMonitorService(QObject):
             self._prev_sample.clear()
             self._speed_ema.clear()
             self._steam_io.clear()
+            self._active_steam_apps.clear()
             self._steam_pid = None
             dirs = self._watcher.directories()
             if dirs:
@@ -397,6 +400,7 @@ class DownloadMonitorService(QObject):
         self._poll_timer.stop()
         self._completed_clear_timer.stop()
         self._steam_io.clear()
+        self._active_steam_apps.clear()
         self._steam_pid = None
         dirs = self._watcher.directories()
         if dirs:
@@ -572,9 +576,12 @@ class DownloadMonitorService(QObject):
                 key = f"steam:{appid}"
                 speed_mbps = self._compute_speed_mbps(key, virtual_bytes, now)
                 tot_b = b_dl_tot if b_dl_tot > 0 else b_st_tot
+                game_title = str(parsed["name"])
+                if appid:
+                    self._active_steam_apps[appid] = game_title
                 return DownloadProgress(
                     source="steam",
-                    name=str(parsed["name"]),
+                    name=game_title,
                     progress=prog,
                     downloaded_mb=dl_mb,
                     total_mb=round(tot_b / (1024.0 * 1024.0), 1),
@@ -583,6 +590,28 @@ class DownloadMonitorService(QObject):
                     completed=False,
                 )
         return None
+
+    def _check_completed_steam_downloads(self) -> None:
+        if not self._active_steam_apps:
+            return
+        for appid, saved_name in list(self._active_steam_apps.items()):
+            for sdir in self._steam_dirs:
+                acf = sdir / f"appmanifest_{appid}.acf"
+                if not acf.exists():
+                    continue
+                try:
+                    parsed = parse_steam_acf(acf.read_text(encoding="utf-8", errors="ignore"))
+                except OSError:
+                    continue
+                if not parsed:
+                    continue
+                flags = int(parsed["state_flags"])
+                b_dl_tot = int(parsed["bytes_to_download"])
+                b_dl_cur = int(parsed["bytes_downloaded"])
+                if flags == 4 and (b_dl_tot == 0 or b_dl_cur >= b_dl_tot):
+                    self._active_steam_apps.pop(appid, None)
+                    self.steam_download_completed.emit(appid, str(parsed["name"] or saved_name))
+                    break
 
     def _compute_speed_mbps(self, key: str, current_bytes: int, now: float) -> float:
         prev = self._prev_sample.get(key)
@@ -604,7 +633,10 @@ class DownloadMonitorService(QObject):
             return
         self._check_completed_downloads()
         now = time.monotonic()
-        active = self._scan_steam_download(now) or self._scan_chrome_download(now)
+        steam_active = self._scan_steam_download(now)
+        if steam_active is None:
+            self._check_completed_steam_downloads()
+        active = steam_active or self._scan_chrome_download(now)
 
         if active is not None:
             self._completed_clear_timer.stop()

@@ -120,6 +120,7 @@ HOTKEY_ID_DISP_5 = 1015        # Ctrl + Alt + Shift + 5 (Perfil de pantalla 5)
 HOTKEY_ID_PERF_OVERLAY = 1016  # Ctrl + Alt + O (Overlay Rendimiento Adrenalin-lite)
 HOTKEY_ID_HDR_TOGGLE = 1017    # Ctrl + Alt + Shift + H (Alternar HDR Monitores)
 HOTKEY_ID_OTP_PASTE = 1018     # Configurable (por defecto Ctrl + Alt + Shift + V)
+HOTKEY_ID_DISCORD_HUD = 1019   # Ctrl + Alt + D (Controles de voz Discord)
 DEFAULT_OTP_PASTE_HOTKEY = "Ctrl+Alt+Shift+V"
 # Combinaciones reservadas del navegador (Chrome marcadores/incógnito) y Windows HDR nativo (Win+Alt+B)
 RESERVED_EXTERNAL_HOTKEYS: frozenset[tuple[int, int]] = frozenset(

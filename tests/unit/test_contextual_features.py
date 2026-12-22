@@ -24,6 +24,7 @@ from app.services.context_service import (
     classify_foreground_activity,
 )
 from app.services.system_monitor import is_known_game_path, prettify_game_name
+from app.services.media_service import MediaSnapshot
 from app.storage import StorageManager
 from app.themes import THEMES, get_theme
 from app.ui.compact_pill import ToastAction, compute_toast_action_rects
@@ -184,10 +185,14 @@ class ContextualFeaturesTests(unittest.TestCase):
             isl._end_toast()
             pump_events(0.05)
 
-            # Contexto en reposo no enciende _compact_pulse_timer
+            # Contexto en reposo sin música no enciende _compact_pulse_timer
+            isl.media.inject_preview(MediaSnapshot(), None)
             isl.collapse()
             pump_events(0.05)
             isl._on_context_changed(classify_foreground_activity("obsidian.exe"))
+            isl._wave_level = 0.0
+            isl._audio_peak = 0.0
+            isl._update_pulse_rate()
             self.assertEqual(isl._current_context.kind, "study")
             self.assertFalse(isl._compact_pulse_timer.isActive())
         finally:

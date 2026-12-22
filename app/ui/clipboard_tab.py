@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QMimeData, QPoint, QRectF, QTimer, QUrl, Qt
+from PySide6.QtGui import QColor, QDrag, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -28,6 +29,93 @@ from app.ui.motion import SlidingNavCapsule
 from app.ui.thumbs import load_thumb
 
 
+class _DraggableClipboardImageRow(QFrame):
+    """Fila de imagen del Portapapeles arrastrable hacia Discord, navegador o carpetas."""
+
+    def __init__(
+        self,
+        item: dict,
+        on_drag_state: Optional[Callable[[bool], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._item = item
+        self._image_path = str(item.get("image_path") or "")
+        self._on_drag_state = on_drag_state
+        self._drag_start: Optional[QPoint] = None
+        self.setObjectName("FlatRow")
+        if self._image_path and Path(self._image_path).exists():
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self.setToolTip("Arrastra para enviar a Discord, carpetas o cualquier app")
+
+    def _build_mime_data(self) -> QMimeData:
+        mime = QMimeData()
+        if self._image_path and Path(self._image_path).exists():
+            mime.setUrls([QUrl.fromLocalFile(self._image_path)])
+            img = QImage(self._image_path)
+            if not img.isNull():
+                mime.setImageData(img)
+        return mime
+
+    def _build_drag_pixmap(self) -> QPixmap:
+        w, h = 210, 42
+        px = QPixmap(w, h)
+        px.fill(Qt.GlobalColor.transparent)
+        p = QPainter(px)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(QColor(224, 82, 109, 110), 1.0))
+        p.setBrush(QColor(18, 12, 16, 242))
+        p.drawRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), 12.0, 12.0)
+        if self._image_path and Path(self._image_path).exists():
+            p.drawPixmap(8, 7, load_thumb(self._image_path, 36, 28))
+        f = QFont("Segoe UI", 11)
+        f.setPixelSize(11)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor("#F8FAFC"))
+        txt_r = QRectF(52, 0, w - 62, h)
+        label = str(self._item.get("content_text") or "Imagen PNG")
+        p.drawText(
+            txt_r,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, int(txt_r.width())),
+        )
+        p.end()
+        return px
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_start = None
+        super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if (
+            self._drag_start is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._drag_start).manhattanLength() > 10
+            and self._image_path
+            and Path(self._image_path).exists()
+        ):
+            if self._on_drag_state:
+                self._on_drag_state(True)
+            try:
+                drag = QDrag(self)
+                drag.setMimeData(self._build_mime_data())
+                drag.setPixmap(self._build_drag_pixmap())
+                drag.setHotSpot(QPoint(22, 21))
+                drag.exec(Qt.DropAction.CopyAction)
+            finally:
+                if self._on_drag_state:
+                    self._on_drag_state(False)
+                self._drag_start = None
+            return
+        super().mouseMoveEvent(event)
+
+
 class ClipboardTab(QWidget):
     """Historial de texto/imágenes copiados + botones de captura de pantalla con filas planas."""
 
@@ -39,6 +127,8 @@ class ClipboardTab(QWidget):
         on_snip_full: Callable[[], None],
         on_toast: Callable[[str, str], None],
         on_dialog_state: Callable[[bool], None],
+        on_drag_state: Optional[Callable[[bool], None]] = None,
+        on_edit_image: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -48,6 +138,8 @@ class ClipboardTab(QWidget):
         self.screenshot = screenshot_service
         self._on_toast = on_toast
         self._on_dialog_state = on_dialog_state
+        self._on_drag_state = on_drag_state
+        self._on_edit_image = on_edit_image
         self._filter = "all"
         self._theme: Optional[ThemeSpec] = None
 
@@ -247,8 +339,11 @@ class ClipboardTab(QWidget):
                 self.items_layout.insertWidget(ins, make_hairline_sep())
                 ins += 1
 
-            row = QFrame()
-            row.setObjectName("FlatRow")
+            if item["item_type"] == "image":
+                row = _DraggableClipboardImageRow(item, on_drag_state=self._on_drag_state)
+            else:
+                row = QFrame()
+                row.setObjectName("FlatRow")
             hl = QHBoxLayout(row)
             hl.setContentsMargins(8, 8, 6, 8)
             hl.setSpacing(10)
@@ -266,11 +361,20 @@ class ClipboardTab(QWidget):
                 info.setSpacing(1)
                 t_lbl = ElidedLabel(item["content_text"])
                 t_lbl.setObjectName("TitleMd")
-                s_lbl = QLabel(f"Imagen PNG • {item['created_at'][11:16]}")
+                s_lbl = QLabel(f"Imagen PNG • {item['created_at'][11:16]} • Arrastrable")
                 s_lbl.setObjectName("Muted")
                 info.addWidget(t_lbl)
                 info.addWidget(s_lbl)
                 hl.addLayout(info, 1)
+
+                if self._on_edit_image is not None and img_path:
+                    btn_edit = QPushButton("Editar")
+                    btn_edit.setObjectName("ChipBtn")
+                    btn_edit.setFixedHeight(26)
+                    btn_edit.setStyleSheet("border-radius: 13px; padding: 0px 10px;")
+                    btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_edit.clicked.connect(lambda _=False, p=img_path: self._on_edit_image(p))
+                    hl.addWidget(btn_edit)
 
                 btn_view = QPushButton("Ver")
                 btn_view.setObjectName("ChipBtn")

@@ -332,6 +332,7 @@ class SettingsTab(QWidget):
         on_contextual_mode: Optional[Callable[[bool], None]] = None,
         contextual_suggestions: bool = True,
         on_contextual_suggestions: Optional[Callable[[bool], None]] = None,
+        discord_service=None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -380,6 +381,7 @@ class SettingsTab(QWidget):
         self._on_contextual_mode = on_contextual_mode
         self._contextual_suggestions = bool(contextual_suggestions)
         self._on_contextual_suggestions = on_contextual_suggestions
+        self._discord_service = discord_service
         self._otp_imap_config: dict = dict(otp_imap_config or {})
         self._on_otp_imap_changed = on_otp_imap_changed
         self._on_otp_imap_cleared = on_otp_imap_cleared
@@ -1125,6 +1127,7 @@ class SettingsTab(QWidget):
         vl.setSpacing(10)
 
         self._build_gemini_group(vl)
+        self._build_discord_group(vl)
         self._build_otp_privacy_group(vl)
         self._build_otp_imap_group(vl)
         self._build_otp_diagnostic_group(vl)
@@ -1185,6 +1188,204 @@ class SettingsTab(QWidget):
         gi.add_custom_row(key_wrap)
 
         vl.addWidget(gi)
+
+    def _build_discord_group(self, vl: QVBoxLayout) -> None:
+        if self._discord_service is None:
+            return
+        cfg = self._discord_service.get_config()
+        vl.addWidget(self._section_label("Discord (Local RPC — Voz en juegos)"))
+        gd = MacSettingsGroup()
+
+        self._discord_enabled_sw = self._make_switch(
+            bool(cfg.get("enabled", False)),
+            lambda v: self._discord_service.save_config(enabled=bool(v)),
+        )
+        gd.add_row(
+            "Activar integración Discord",
+            self._discord_enabled_sw,
+            "Atajo global en juego o escritorio: Ctrl + Alt + D (Mute, Ensordecer, Colgar). 0% CPU en reposo.",
+        )
+
+        id_wrap = QWidget()
+        idl = QHBoxLayout(id_wrap)
+        idl.setContentsMargins(4, 8, 4, 8)
+        idl.setSpacing(8)
+        id_lbl = QLabel("Client ID:")
+        id_lbl.setObjectName("MacRowTitle")
+        self.discord_client_id_in = QLineEdit()
+        self.discord_client_id_in.setPlaceholderText("ID de tu app en Discord Developer Portal")
+        self.discord_client_id_in.setText(str(cfg.get("client_id") or ""))
+        idl.addWidget(id_lbl)
+        idl.addWidget(self.discord_client_id_in, 1)
+        gd.add_custom_row(id_wrap)
+
+        sec_wrap = QWidget()
+        sl = QHBoxLayout(sec_wrap)
+        sl.setContentsMargins(4, 8, 4, 8)
+        sl.setSpacing(8)
+        sec_lbl = QLabel("Client Secret:")
+        sec_lbl.setObjectName("MacRowTitle")
+        self.discord_secret_in = QLineEdit()
+        self.discord_secret_in.setEchoMode(QLineEdit.EchoMode.Password)
+        self.discord_secret_in.setPlaceholderText(
+            "Guardado con DPAPI (escribe para cambiarlo)"
+            if cfg.get("has_secret")
+            else "Se cifra localmente con Windows DPAPI"
+        )
+        self.btn_eye_discord = QPushButton()
+        self.btn_eye_discord.setObjectName("GhostBtn")
+        self.btn_eye_discord.setFixedSize(28, 28)
+        self.btn_eye_discord.clicked.connect(lambda: self._toggle_echo(self.discord_secret_in))
+        self.btn_discord_connect = QPushButton("Conectar y cargar canales")
+        self.btn_discord_connect.setObjectName("ChipBtn")
+        self.btn_discord_connect.clicked.connect(self._on_discord_connect_clicked)
+        sl.addWidget(sec_lbl)
+        sl.addWidget(self.discord_secret_in, 1)
+        sl.addWidget(self.btn_eye_discord)
+        sl.addWidget(self.btn_discord_connect)
+        gd.add_custom_row(sec_wrap)
+
+        ch_wrap = QWidget()
+        chl = QHBoxLayout(ch_wrap)
+        chl.setContentsMargins(4, 8, 4, 8)
+        chl.setSpacing(8)
+        ch_lbl = QLabel("Canal objetivo:")
+        ch_lbl.setObjectName("MacRowTitle")
+        self.discord_channel_combo = QComboBox()
+        cur_cid = str(cfg.get("target_channel_id") or "")
+        cur_g = str(cfg.get("target_guild_name") or "")
+        cur_c = str(cfg.get("target_channel_name") or "")
+        if cur_cid:
+            disp = f"{cur_g} · {cur_c}".strip(" ·") or cur_cid
+            self.discord_channel_combo.addItem(disp, (cur_g, cur_cid, cur_c))
+        else:
+            self.discord_channel_combo.addItem("Sin seleccionar (conecta primero)", ("", "", ""))
+        self.discord_channel_combo.currentIndexChanged.connect(self._on_discord_channel_picked)
+        chl.addWidget(ch_lbl)
+        chl.addWidget(self.discord_channel_combo, 1)
+        gd.add_custom_row(ch_wrap)
+
+        url_wrap = QWidget()
+        ul = QHBoxLayout(url_wrap)
+        ul.setContentsMargins(4, 8, 4, 8)
+        ul.setSpacing(8)
+        u_lbl = QLabel("Enlace respaldo:")
+        u_lbl.setObjectName("MacRowTitle")
+        self.discord_url_in = QLineEdit()
+        self.discord_url_in.setPlaceholderText("https://discord.com/channels/... (opcional)")
+        self.discord_url_in.setText(str(cfg.get("channel_url") or ""))
+        self.discord_url_in.editingFinished.connect(
+            lambda: self._discord_service.save_config(channel_url=self.discord_url_in.text())
+        )
+        ul.addWidget(u_lbl)
+        ul.addWidget(self.discord_url_in, 1)
+        gd.add_custom_row(url_wrap)
+
+        games_wrap = QWidget()
+        gl = QHBoxLayout(games_wrap)
+        gl.setContentsMargins(4, 8, 4, 8)
+        gl.setSpacing(8)
+        g_lbl = QLabel("Juegos aviso:")
+        g_lbl.setObjectName("MacRowTitle")
+        self.discord_games_in = QLineEdit()
+        self.discord_games_in.setPlaceholderText("cs2.exe, valorant, rocketleague.exe")
+        self.discord_games_in.setText(", ".join(cfg.get("trigger_games") or []))
+        btn_save_dgames = QPushButton("Guardar")
+        btn_save_dgames.setObjectName("ChipBtn")
+        btn_save_dgames.clicked.connect(self._save_discord_settings_ui)
+        gl.addWidget(g_lbl)
+        gl.addWidget(self.discord_games_in, 1)
+        gl.addWidget(btn_save_dgames)
+        gd.add_custom_row(games_wrap)
+
+        self._discord_start_sw = self._make_switch(
+            bool(cfg.get("ask_on_game_start", True)),
+            lambda v: self._discord_service.save_config(ask_on_game_start=bool(v)),
+        )
+        gd.add_row(
+            "Preguntar al abrir juego (10s)",
+            self._discord_start_sw,
+            "Mantiene la isla visible 10 s mostrando [Unirme] / [Ahora no] antes de ocultarla",
+        )
+
+        self._discord_exit_sw = self._make_switch(
+            bool(cfg.get("ask_on_game_exit", True)),
+            lambda v: self._discord_service.save_config(ask_on_game_exit=bool(v)),
+        )
+        gd.add_row(
+            "Preguntar si colgar al cerrar juego",
+            self._discord_exit_sw,
+            "Al cerrar el juego pregunta [Colgar] / [Quedarme] si sigues en llamada",
+        )
+
+        self.discord_status_lbl = QLabel(
+            "Credenciales locales cifradas con DPAPI (no se suben a GitHub ni se borran al actualizar)."
+        )
+        self.discord_status_lbl.setObjectName("MacRowSub")
+        self.discord_status_lbl.setWordWrap(True)
+        gd.add_custom_row(self.discord_status_lbl)
+
+        self._discord_service.channels_loaded.connect(self._on_discord_channels_loaded)
+        self._discord_service.action_finished.connect(self._on_discord_action_feedback)
+        vl.addWidget(gd)
+
+    def _save_discord_settings_ui(self) -> None:
+        if self._discord_service is None:
+            return
+        games = [g.strip() for g in self.discord_games_in.text().split(",") if g.strip()]
+        self._discord_service.save_config(
+            client_id=self.discord_client_id_in.text().strip(),
+            client_secret=self.discord_secret_in.text().strip() or None,
+            channel_url=self.discord_url_in.text().strip(),
+            trigger_games=games,
+        )
+        if self.discord_secret_in.text().strip():
+            self.discord_secret_in.clear()
+            self.discord_secret_in.setPlaceholderText("Guardado con DPAPI (escribe para cambiarlo)")
+        self._on_toast("Discord", "Configuración guardada localmente.")
+
+    def _on_discord_connect_clicked(self) -> None:
+        if self._discord_service is None:
+            return
+        self._save_discord_settings_ui()
+        self.discord_status_lbl.setText("Conectando con Discord Local RPC...")
+        self._discord_service.authorize_and_load_channels_async()
+
+    def _on_discord_channels_loaded(self, channels: list) -> None:
+        if not hasattr(self, "discord_channel_combo"):
+            return
+        self.discord_channel_combo.blockSignals(True)
+        self.discord_channel_combo.clear()
+        best_idx = 0
+        cfg = self._discord_service.get_config() if self._discord_service else {}
+        saved_cid = str(cfg.get("target_channel_id") or "")
+        for idx, ch in enumerate(channels):
+            gname = str(ch.get("guild_name") or "")
+            cid = str(ch.get("channel_id") or "")
+            cname = str(ch.get("channel_name") or "")
+            self.discord_channel_combo.addItem(f"{gname} · {cname}", (gname, cid, cname))
+            if (saved_cid and cid == saved_cid) or (not saved_cid and "pordos" in gname.lower()):
+                best_idx = idx
+        if self.discord_channel_combo.count() > 0:
+            self.discord_channel_combo.setCurrentIndex(best_idx)
+            self._on_discord_channel_picked(best_idx)
+        self.discord_channel_combo.blockSignals(False)
+
+    def _on_discord_channel_picked(self, _idx: int) -> None:
+        if self._discord_service is None or not hasattr(self, "discord_channel_combo"):
+            return
+        data = self.discord_channel_combo.currentData()
+        if isinstance(data, tuple) and len(data) == 3:
+            gname, cid, cname = data
+            self._discord_service.save_config(
+                target_guild_name=str(gname),
+                target_channel_id=str(cid),
+                target_channel_name=str(cname),
+            )
+
+    def _on_discord_action_feedback(self, ok: bool, msg: str, _state: object) -> None:
+        if hasattr(self, "discord_status_lbl"):
+            self.discord_status_lbl.setText(msg if msg else ("Conectado" if ok else "Error"))
 
     def _build_otp_privacy_group(self, vl: QVBoxLayout) -> None:
         vl.addWidget(self._section_label("Privacidad: Notificaciones y Códigos OTP (2FA)"))

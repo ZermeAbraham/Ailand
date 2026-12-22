@@ -8,7 +8,9 @@ import logging
 import math
 import os
 import random
+import shutil
 import subprocess
+import threading
 import time
 import zipfile
 from ctypes import wintypes
@@ -98,6 +100,7 @@ from app.config import (
     HOTKEY_ID_DISP_3,
     HOTKEY_ID_DISP_4,
     HOTKEY_ID_DISP_5,
+    HOTKEY_ID_DISCORD_HUD,
     HOTKEY_ID_GEMINI_QUICK,
     HOTKEY_ID_HDR_TOGGLE,
     HOTKEY_ID_ORB_MODE,
@@ -150,6 +153,7 @@ from app.services.context_service import (
     ContextualSuggestion,
 )
 from app.services.converter_service import SmartConverterService
+from app.services.discord_service import DiscordService, DiscordVoiceState
 from app.services.download_monitor import DownloadMonitorService, DownloadProgress
 from app.services.gemini_service import GeminiService
 from app.services.lyrics_service import LyricLine, LyricsService, make_cache_key
@@ -256,8 +260,35 @@ _MAX_ZIP_EXTRACT_FILES = 500
 _MAX_ZIP_EXTRACT_BYTES = 512 * 1024 * 1024
 
 
-def _extract_zip_safely(zip_path: Path) -> Optional[Path]:
-    """Extrae un archivo ZIP en una subcarpeta segura previniendo Zip Slip y zip-bombs."""
+_SCREENSHOT_NOTIF_MARKERS: tuple[str, ...] = (
+    "snipping",
+    "recortes",
+    "screenclipping",
+    "screen sketch",
+    "captura guardada",
+    "screenshot saved",
+    "recorte copiado",
+    "copied to clipboard",
+)
+
+
+def _raise_topmost_noactivate(hwnd: int) -> None:
+    """Re-eleva la isla sobre overlays de Windows sin robar foco (HWND_TOPMOST | SWP_NOACTIVATE)."""
+    if not hwnd:
+        return
+    try:
+        ctypes.windll.user32.SetWindowPos(int(hwnd), -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+    except Exception:
+        pass
+
+
+def _is_screenshot_system_notification(item: NotificationItem) -> bool:
+    blob = f"{item.source_app} {item.title} {item.body}".lower()
+    return any(marker in blob for marker in _SCREENSHOT_NOTIF_MARKERS)
+
+
+def _extract_zip_safely(zip_path: Path, cancel_event: Optional[threading.Event] = None) -> Optional[Path]:
+    """Extrae un archivo ZIP en una subcarpeta segura previniendo Zip Slip, zip-bombs y bloqueos UI."""
     if not zip_path.exists() or not zip_path.is_file():
         return None
     target_dir = zip_path.parent / zip_path.stem
@@ -285,6 +316,9 @@ def _extract_zip_safely(zip_path: Path) -> Optional[Path]:
                     log.warning("ZIP rechazado por ruta insegura (Zip Slip): %s", info.filename)
                     return None
             for info in infos:
+                if cancel_event is not None and cancel_event.is_set():
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                    return None
                 dest = (target_root / info.filename).resolve()
                 if info.is_dir():
                     dest.mkdir(parents=True, exist_ok=True)
@@ -292,12 +326,17 @@ def _extract_zip_safely(zip_path: Path) -> Optional[Path]:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, open(dest, "wb") as dst:
                     while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            dst.close()
+                            shutil.rmtree(target_dir, ignore_errors=True)
+                            return None
                         chunk = src.read(65536)
                         if not chunk:
                             break
                         dst.write(chunk)
         return target_dir
     except Exception as exc:
+        shutil.rmtree(target_dir, ignore_errors=True)
         log.warning("Error extrayendo ZIP (%s): %s", zip_path, exc)
         return None
 
@@ -327,6 +366,7 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         on_toggle_hdr=None,
         on_power_resume=None,
         on_paste_otp=None,
+        on_toggle_discord_hud=None,
     ) -> None:
         super().__init__()
         self._on_shot = on_screenshot_hotkey
@@ -338,6 +378,7 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         self._on_toggle_hdr = on_toggle_hdr
         self._on_power_resume = on_power_resume
         self._on_paste_otp = on_paste_otp
+        self._on_toggle_discord_hud = on_toggle_discord_hud
 
     def nativeEventFilter(self, eventType, message):
         if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
@@ -367,6 +408,9 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
                 if msg.wParam == HOTKEY_ID_OTP_PASTE and self._on_paste_otp is not None:
                     QTimer.singleShot(0, self._on_paste_otp)
                     return True, 0
+                if msg.wParam == HOTKEY_ID_DISCORD_HUD and self._on_toggle_discord_hud is not None:
+                    QTimer.singleShot(0, self._on_toggle_discord_hud)
+                    return True, 0
                 slot_idx = _HOTKEY_TO_DISPLAY_SLOT.get(int(msg.wParam))
                 if slot_idx is not None and self._on_switch_display_profile is not None:
                     QTimer.singleShot(0, lambda idx=slot_idx: self._on_switch_display_profile(idx))
@@ -379,6 +423,7 @@ class IslandWindow(QWidget):
 
     request_quit = Signal()
     theme_changed = Signal(object)
+    _zip_extract_done = Signal(str, str)
 
     def __init__(self, storage: StorageManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -466,6 +511,20 @@ class IslandWindow(QWidget):
         self._current_context: ActivityContext = IDLE_CONTEXT
         self._pending_todos_count = 0
         self._last_own_screenshot_mono = 0.0
+        self._last_screenshot_toast_mono = 0.0
+        self._pending_ext_screenshot: Optional[dict] = None
+        self._ext_screenshot_timer = QTimer(self)
+        self._ext_screenshot_timer.setSingleShot(True)
+        self._ext_screenshot_timer.timeout.connect(self._show_pending_ext_screenshot_toast)
+        self._bg_cancel_event = threading.Event()
+        self._bg_threads: list[threading.Thread] = []
+        self._discord_game_hide_timer = QTimer(self)
+        self._discord_game_hide_timer.setSingleShot(True)
+        self._discord_game_hide_timer.setInterval(10_000)
+        self._discord_game_hide_timer.timeout.connect(self._finalize_delayed_game_hide)
+        self._discord_joined_for_game = False
+        self._discord_hud_over_paused_game = False
+        self._discord_game_pending_name = ""
         self._screenshot_editor = None
         self._active_download: Optional[DownloadProgress] = None
         self._oled_pixel_shift_idx = 0
@@ -668,6 +727,7 @@ class IslandWindow(QWidget):
         self.gamepad_monitor.set_haptics_enabled(self._gamepad_haptics)
         self.vram_guard = VramGuard(parent=self)
         self.display_audio = DisplayAudioManager(parent=self)
+        self.discord = DiscordService(storage, parent=self)
         self.otp_reader = OtpReader(parent=self)
         self._pending_launcher_game = ""
         self._launcher_close_timer = QTimer(self)
@@ -1321,6 +1381,8 @@ class IslandWindow(QWidget):
             on_snip_full=self.screenshot.capture_fullscreen,
             on_toast=self.show_toast,
             on_dialog_state=self._set_suppress_collapse,
+            on_drag_state=self._set_outgoing_drag_state,
+            on_edit_image=self.open_screenshot_editor,
         )
         tab.refresh()
         self._clipboard_dirty = False
@@ -1420,6 +1482,7 @@ class IslandWindow(QWidget):
             "on_contextual_mode": self.set_contextual_mode,
             "contextual_suggestions": self._contextual_suggestions,
             "on_contextual_suggestions": self.set_contextual_suggestions,
+            "discord_service": self.discord,
         }
 
     def open_settings_window(self, open_integrations: bool = False):
@@ -1553,6 +1616,9 @@ class IslandWindow(QWidget):
 
         self.download_monitor.download_updated.connect(self._on_download_updated)
         self.download_monitor.file_downloaded.connect(self._on_file_downloaded)
+        self.download_monitor.steam_download_completed.connect(self._on_steam_download_completed)
+        self._zip_extract_done.connect(self._on_zip_extract_done)
+        self.discord.action_finished.connect(self._on_discord_action_finished)
 
         self._refresh_oled_monitor_state()
 
@@ -1841,7 +1907,12 @@ class IslandWindow(QWidget):
         notif_tab = self._tabs.get("notifications")
         if notif_tab is not None:
             notif_tab.refresh()
-        if self._state == "toast" and self._toast_category == "otp":
+        if (
+            _is_screenshot_system_notification(item)
+            and (time.monotonic() - self._last_screenshot_toast_mono) < 6.0
+        ):
+            return
+        if self._state == "toast" and (self._toast_category == "otp" or bool(self._toast_actions)):
             return
         if self._state not in ("orb", "fullscreen_micro") and not self._paused_for_game:
             badge = (item.source_app or "")[:10].upper()
@@ -2163,16 +2234,31 @@ class IslandWindow(QWidget):
         ):
             img_path = str(item.get("image_path") or "")
             if img_path and Path(img_path).exists():
-                self.show_toast(
-                    "Captura detectada",
-                    f"{item.get('width')}×{item.get('height')} px • Lista para editar",
-                    duration_ms=6000,
-                    category="screenshot",
-                    actions=[
-                        ToastAction("edit", "Editar", True, lambda p=img_path: self.open_screenshot_editor(p)),
-                        ToastAction("shelf", "Estante", False, lambda p=img_path: self._add_file_to_shelf_with_toast(p)),
-                    ],
-                )
+                self._last_screenshot_toast_mono = time.monotonic()
+                self._pending_ext_screenshot = dict(item)
+                self._ext_screenshot_timer.start(260)
+
+    def _show_pending_ext_screenshot_toast(self) -> None:
+        item = self._pending_ext_screenshot
+        self._pending_ext_screenshot = None
+        if not item or self._shutdown_done:
+            return
+        if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
+            return
+        img_path = str(item.get("image_path") or "")
+        if not img_path or not Path(img_path).exists():
+            return
+        self._last_screenshot_toast_mono = time.monotonic()
+        self.show_toast(
+            "Captura detectada",
+            f"{item.get('width')}×{item.get('height')} px • Lista para editar",
+            duration_ms=6500,
+            category="screenshot",
+            actions=[
+                ToastAction("edit", "Editar", True, lambda p=img_path: self.open_screenshot_editor(p)),
+                ToastAction("shelf", "Estante", False, lambda p=img_path: self._add_file_to_shelf_with_toast(p)),
+            ],
+        )
 
     def _add_file_to_shelf_with_toast(self, path: str) -> None:
         if self._modules.get("shelf", True) and path and Path(path).exists():
@@ -2278,7 +2364,9 @@ class IslandWindow(QWidget):
         self.hide()
 
     def _on_screenshot_done(self, path: str, _img) -> None:
-        self._last_own_screenshot_mono = time.monotonic()
+        now_m = time.monotonic()
+        self._last_own_screenshot_mono = now_m
+        self._last_screenshot_toast_mono = now_m
         self._suppress_auto_collapse = False
         self.show()
         self._on_clipboard_changed()
@@ -2287,7 +2375,7 @@ class IslandWindow(QWidget):
             self.show_toast(
                 "Captura lista",
                 fname,
-                duration_ms=6000,
+                duration_ms=6500,
                 category="screenshot",
                 actions=[
                     ToastAction("edit", "Editar", True, lambda p=path: self.open_screenshot_editor(p)),
@@ -3094,12 +3182,21 @@ class IslandWindow(QWidget):
             )
         elif ext == ".zip":
             def _do_extract(p: str = file_path) -> None:
-                out_dir = _extract_zip_safely(Path(p))
-                if out_dir is not None:
-                    self.show_toast("ZIP extraído", out_dir.name, duration_ms=2800, category="download")
-                    _reveal_in_explorer(str(out_dir))
-                else:
-                    self.show_toast("No se pudo extraer", Path(p).name, duration_ms=2600, category="alert")
+                zp = Path(p)
+                self.show_toast("Extrayendo ZIP...", zp.name, duration_ms=2200, category="download")
+
+                def _worker() -> None:
+                    out_dir = _extract_zip_safely(zp, cancel_event=self._bg_cancel_event)
+                    if not self._bg_cancel_event.is_set():
+                        try:
+                            self._zip_extract_done.emit(zp.name, str(out_dir) if out_dir is not None else "")
+                        except RuntimeError:
+                            pass
+
+                t = threading.Thread(target=_worker, name="ailand-zip-extract", daemon=True)
+                self._bg_threads = [th for th in self._bg_threads if th.is_alive()]
+                self._bg_threads.append(t)
+                t.start()
 
             self.show_toast(
                 "Archivo ZIP listo",
@@ -3150,6 +3247,157 @@ class IslandWindow(QWidget):
                     ToastAction("reveal", "Carpeta", False, lambda p=file_path: _reveal_in_explorer(p)),
                 ],
             )
+
+    def _on_zip_extract_done(self, zip_name: str, out_dir_str: str) -> None:
+        if self._shutdown_done:
+            return
+        if out_dir_str:
+            self.show_toast(
+                "ZIP extraído",
+                Path(out_dir_str).name,
+                duration_ms=5200,
+                category="download",
+                actions=[
+                    ToastAction("reveal", "Abrir carpeta", True, lambda d=out_dir_str: _reveal_in_explorer(d)),
+                ],
+            )
+            _reveal_in_explorer(out_dir_str)
+        else:
+            self.show_toast("No se pudo extraer", zip_name, duration_ms=2800, category="alert")
+
+    def _on_steam_download_completed(self, appid: str, game_name: str) -> None:
+        if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
+            return
+        if not self._contextual_suggestions:
+            return
+        self.show_toast(
+            "Listo para jugar",
+            f"{game_name} • Actualización completada",
+            duration_ms=7500,
+            category="gamer",
+            actions=[
+                ToastAction("play_steam", "Jugar", True, lambda aid=appid: self._launch_steam_appid(aid)),
+                ToastAction("dismiss", "Cerrar", False, None),
+            ],
+        )
+
+    @staticmethod
+    def _launch_steam_appid(appid: str) -> None:
+        clean = (appid or "").strip()
+        if not clean:
+            return
+        try:
+            os.startfile(f"steam://rungameid/{clean}")
+        except OSError as exc:
+            log.warning("No se pudo iniciar Steam app %s: %s", clean, exc)
+
+    def _on_discord_action_finished(self, ok: bool, message: str, _state: object) -> None:
+        if self._shutdown_done or not message:
+            return
+        if self._state == "toast" and self._toast_category == "discord" and bool(self._toast_actions):
+            return
+        self.show_toast(
+            "Discord" if ok else "Discord — Aviso",
+            message,
+            duration_ms=2400,
+            category="discord" if ok else "alert",
+        )
+
+    def open_discord_voice_hud(self) -> None:
+        """Menú bajo demanda de voz en Discord (Ctrl+Alt+D). 0% CPU cuando no se usa."""
+        if self._state == "toast" and self._toast_category == "discord" and self._discord_hud_over_paused_game:
+            self._toast_timer.stop()
+            self._end_toast()
+            return
+        was_paused = self._paused_for_game
+        if was_paused:
+            self._discord_hud_over_paused_game = True
+            self._paused_for_game = False
+            self.show()
+        self.discord.refresh_voice_state_async()
+        st: DiscordVoiceState = self.discord.last_voice_state
+        target = self.discord.target_display_name()
+
+        def _mute() -> None:
+            self.discord.toggle_mute_async()
+            self._maybe_rehide_after_discord_hud()
+
+        def _deaf() -> None:
+            self.discord.toggle_deafen_async()
+            self._maybe_rehide_after_discord_hud()
+
+        def _hangup() -> None:
+            self._discord_joined_for_game = False
+            self.discord.leave_voice_async()
+            self._maybe_rehide_after_discord_hud()
+
+        def _join() -> None:
+            self._discord_joined_for_game = True
+            self.discord.join_target_channel_async()
+            self._maybe_rehide_after_discord_hud()
+
+        if st.in_call or st.connected:
+            mute_lbl = "Desmutear" if st.muted else "Mute"
+            deaf_lbl = "Activar" if st.deafened else "Sordo"
+            title = f"Discord · {st.channel_name or target}" if st.in_call else "Discord conectado"
+            sub = "En llamada • Ctrl+Alt+D para cerrar" if st.in_call else f"Listo • Canal: {target}"
+            acts = (
+                [
+                    ToastAction("mute", mute_lbl, True, _mute),
+                    ToastAction("deaf", deaf_lbl, False, _deaf),
+                    ToastAction("leave", "Colgar", False, _hangup),
+                ]
+                if st.in_call
+                else [
+                    ToastAction("join", "Unirme", True, _join),
+                    ToastAction("mute", mute_lbl, False, _mute),
+                ]
+            )
+        else:
+            title = f"Discord · {target}"
+            sub = "Controles rápidos • Ctrl+Alt+D"
+            acts = [
+                ToastAction("join", "Unirme", True, _join),
+                ToastAction("mute", "Mute", False, _mute),
+                ToastAction("leave", "Colgar", False, _hangup),
+            ]
+        self.show_toast(title, sub, duration_ms=6500, category="discord", actions=acts)
+        if was_paused:
+            self._paused_for_game = True
+
+    def _maybe_rehide_after_discord_hud(self) -> None:
+        if self._discord_hud_over_paused_game:
+            self._discord_hud_over_paused_game = False
+            if self._paused_for_game:
+                self.hide()
+
+    def _finalize_delayed_game_hide(self) -> None:
+        if self._shutdown_done or not self._auto_gamer_from_game:
+            return
+        if self._game_mode_action != "suspend_hide":
+            return
+        self._discord_game_pending_name = ""
+        self._paused_for_game = True
+        self._game_bar_over_paused_game = False
+        self._morph_anim.stop()
+        self._toast_timer.stop()
+        self._toast_actions = []
+        self._toast_phase_timer.stop()
+        self._compact_pulse_timer.stop()
+        self._minute_timer.stop()
+        self._leave_watch_timer.stop()
+        self._telemetry_timer.stop()
+        self._update_snow_state()
+        self._hide_all_child_widgets()
+        if self._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast"):
+            self._state = "compact"
+        self.media.set_game_suspended(True)
+        self._sync_gamer_isolation(force_trim=True)
+        if self.home_tab is not None:
+            self.home_tab._clock_timer.stop()
+        self.audio_meter.release()
+        self.hide()
+        self.telemetry.trim_memory()
 
     def _on_launch_game(self, entry: object) -> None:
         if launch_game(entry):
@@ -3220,6 +3468,37 @@ class IslandWindow(QWidget):
                 self._active_game_name = pretty_name
                 self.vram_guard.set_active(True)
                 self.context_service.set_suspended(True)
+
+                if self.discord.should_prompt_for_game(exe_name, pretty_name):
+                    target = self.discord.target_display_name()
+                    self._discord_game_pending_name = pretty_name
+                    self._discord_game_hide_timer.start(10_000)
+                    self._sync_gamer_isolation(force_trim=True)
+                    self._apply_theme_everywhere()
+                    self.show()
+
+                    def _join_now() -> None:
+                        self._discord_joined_for_game = True
+                        self._discord_game_hide_timer.stop()
+                        self.discord.join_target_channel_async()
+                        self._finalize_delayed_game_hide()
+
+                    def _skip_now() -> None:
+                        self._discord_game_hide_timer.stop()
+                        self._finalize_delayed_game_hide()
+
+                    self.show_toast(
+                        f"¿Entrar a voz en {target}?",
+                        f"{pretty_name} • Se oculta en 10 s • Ctrl+Alt+D",
+                        duration_ms=10_000,
+                        category="discord",
+                        actions=[
+                            ToastAction("join_discord", "Unirme", True, _join_now),
+                            ToastAction("skip_discord", "Ahora no", False, _skip_now),
+                        ],
+                    )
+                    return
+
                 self._paused_for_game = True
                 self._game_bar_over_paused_game = False
                 self._morph_anim.stop()
@@ -3241,13 +3520,32 @@ class IslandWindow(QWidget):
                 self.hide()
                 self.telemetry.trim_memory()
         else:
+            self._discord_game_hide_timer.stop()
+            self._discord_hud_over_paused_game = False
+            was_in_delayed_prompt = bool(self._discord_game_pending_name)
+            pending_prev_game = self._discord_game_pending_name
+            self._discord_game_pending_name = ""
+            if was_in_delayed_prompt and not self._paused_for_game:
+                self._auto_gamer_from_game = False
+                self._game_session_started_mono = 0.0
+                self._gaming_mode_active = False
+                self._gamer_hub_mode = self._connected_controller_count > 0
+                self._active_game_name = ""
+                self.vram_guard.set_active(False)
+                self.context_service.set_suspended(False)
+                self._sync_gamer_isolation()
+                self._glass.clear()
+                self._glass.set_album_aura(self._aura_to_p, self._aura_to_s, self._aura_wash, tertiary=self._aura_to_t)
+                self._apply_theme_everywhere()
+                self._maybe_prompt_discord_hangup(pending_prev_game or "Juego")
+                return
             if self._game_mode_action == "gamer_hud" and self._auto_gamer_from_game:
                 dur_min = int((time.monotonic() - self._game_session_started_mono) // 60) if self._game_session_started_mono > 0 else 0
                 prev_game = self._active_game_name
                 self._auto_gamer_from_game = False
                 self._game_session_started_mono = 0.0
                 self._on_gaming_mode_changed(False, "")
-                if dur_min >= 1:
+                if not self._maybe_prompt_discord_hangup(prev_game) and dur_min >= 1:
                     self.show_toast(
                         "Modo Gamer finalizado",
                         f"{prev_game} • {dur_min} min",
@@ -3283,13 +3581,32 @@ class IslandWindow(QWidget):
                 self._sync_gaming_opacity()
                 self._update_pulse_rate()
                 self.update()
-                if dur_min >= 1 and prev_game:
+                if not self._maybe_prompt_discord_hangup(prev_game) and dur_min >= 1 and prev_game:
                     self.show_toast(
                         "Modo Gamer finalizado",
                         f"{prev_game} • {dur_min} min",
                         duration_ms=2800,
                         category="gamepad",
                     )
+
+    def _maybe_prompt_discord_hangup(self, prev_game: str) -> bool:
+        if not self.discord.is_enabled or not self.discord.ask_on_game_exit:
+            return False
+        if not (self._discord_joined_for_game or self.discord.last_voice_state.in_call):
+            return False
+        self._discord_joined_for_game = False
+        target = self.discord.target_display_name()
+        self.show_toast(
+            f"{prev_game or 'Juego'} cerrado",
+            f"¿Salir de llamada en {target}?",
+            duration_ms=9000,
+            category="discord",
+            actions=[
+                ToastAction("hangup_discord", "Colgar", True, self.discord.leave_voice_async),
+                ToastAction("stay_discord", "Quedarme", False, None),
+            ],
+        )
+        return True
 
     def set_notch_mode(self, notch: bool) -> None:
         self._is_notch_mode = bool(notch)
@@ -3674,7 +3991,9 @@ class IslandWindow(QWidget):
         elif state == "vram_alert":
             pw, ph = VRAM_ALERT_W, VRAM_ALERT_H + top_pad
         elif state == "toast":
-            if len(self._toast_actions) >= 2:
+            if len(self._toast_actions) >= 3:
+                pw, ph = 524, TOAST_PILL_H
+            elif len(self._toast_actions) >= 2:
                 pw, ph = 484, TOAST_PILL_H
             elif len(self._toast_actions) == 1:
                 pw, ph = 464, TOAST_PILL_H
@@ -3890,11 +4209,18 @@ class IslandWindow(QWidget):
         actions: Optional[list[ToastAction]] = None,
     ) -> None:
         cat = category or "info"
-        if (self._gamer_isolated or self._gaming_mode_active) and cat not in ("gamepad", "gamer", "display", "vram"):
+        if (self._gamer_isolated or self._gaming_mode_active) and cat not in ("gamepad", "gamer", "display", "vram", "discord"):
             return
-        if self._paused_for_game or self._state in ("game_bar", "vram_alert"):
+        if (self._paused_for_game and cat != "discord") or self._state in ("game_bar", "vram_alert"):
             return
         if self._state == "toast" and self._toast_category == "otp" and cat != "otp":
+            return
+        if (
+            self._state == "toast"
+            and bool(self._toast_actions)
+            and not actions
+            and cat not in ("otp", "discord", "gamer")
+        ):
             return
         if self._state in ("orb", "fullscreen_micro", "expanded", "quick_ask") and cat != "otp":
             if self._state == "expanded" and self._hub_container is not None:
@@ -3932,6 +4258,9 @@ class IslandWindow(QWidget):
         self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         self._start_morph(200, QEasingCurve.Type.OutCubic)
         self._toast_timer.start(duration_ms)
+        if self._toast_actions and self.isVisible():
+            _raise_topmost_noactivate(int(self.winId()))
+            self.raise_()
 
     def _end_toast(self) -> None:
         if self._state == "toast":
@@ -3939,6 +4268,12 @@ class IslandWindow(QWidget):
             self._toast_hovered_idx = -1
             self._toast_hover_paused = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
+            if self._discord_hud_over_paused_game:
+                self._discord_hud_over_paused_game = False
+                if self._paused_for_game:
+                    self._state = "compact"
+                    self.hide()
+                    return
             self.collapse()
 
     def _maybe_start_overlap_fade(self) -> None:
@@ -5916,6 +6251,8 @@ class IslandWindow(QWidget):
             self._leave_watch_timer,
             self._telemetry_timer,
             self._recent_clip_timer,
+            self._ext_screenshot_timer,
+            self._discord_game_hide_timer,
             self._snow_timer,
         ):
             _safe_call("stop_timer", timer.stop)
@@ -5960,6 +6297,12 @@ class IslandWindow(QWidget):
             sw = self._settings_window
             self._settings_window = None
             _safe_call("settings_window.close", sw.close)
+        self._bg_cancel_event.set()
+        for bg_t in list(self._bg_threads):
+            if bg_t.is_alive():
+                bg_t.join(timeout=1.5)
+        self._bg_threads.clear()
+        _safe_call("discord.shutdown", self.discord.shutdown)
         _safe_call("context_service.stop", self.context_service.stop)
         _safe_call("pomodoro.shutdown", self.pomodoro.shutdown)
         _safe_call("clipboard.shutdown", self.clipboard.shutdown)
