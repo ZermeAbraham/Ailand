@@ -357,8 +357,18 @@ def _alloc_clipboard_bytes(raw: bytes) -> Optional[int]:
     return int(hmem)
 
 
+def _open_clipboard_retry(attempts: int = 12, delay_sec: float = 0.008) -> bool:
+    """Reintenta OpenClipboard ante contención breve de Windows 11 (cbdhsvc / Win+V)."""
+    for i in range(max(1, attempts)):
+        if _user32.OpenClipboard(None):
+            return True
+        if i + 1 < attempts:
+            time.sleep(delay_sec)
+    return False
+
+
 def read_clipboard_text_win32() -> Optional[str]:
-    if not _user32.OpenClipboard(None):
+    if not _open_clipboard_retry():
         return None
     try:
         if not _user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
@@ -380,7 +390,7 @@ def read_clipboard_text_win32() -> Optional[str]:
 def write_clipboard_excluded_from_history(text: str) -> bool:
     """Copia texto vía Win32 deshabilitando explícitamente Win+V y sincronización en la nube."""
     raw_txt = (text or "").encode("utf-16-le") + b"\x00\x00"
-    if not _user32.OpenClipboard(None):
+    if not _open_clipboard_retry():
         return False
     try:
         _user32.EmptyClipboard()
@@ -410,7 +420,7 @@ def write_clipboard_excluded_from_history(text: str) -> bool:
 
 
 def restore_clipboard_text_win32(prev_text: Optional[str]) -> bool:
-    if not _user32.OpenClipboard(None):
+    if not _open_clipboard_retry():
         return False
     try:
         _user32.EmptyClipboard()

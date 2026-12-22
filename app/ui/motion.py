@@ -6,7 +6,7 @@ import math
 from typing import Callable, Optional
 
 from PySide6.QtCore import QEasingCurve, QObject, QPointF, QRectF, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QPainter, QPainterPath
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QGraphicsOpacityEffect, QPushButton, QWidget
 
 
@@ -177,16 +177,17 @@ class SlidingNavCapsule(QFrame):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("NavCapsule")
-        self._accent_color = QColor("#FFFFFF")
-        self._soft_fill = QColor(255, 255, 255, 31)
+        self._accent_color = QColor("#5AC8FA")
+        self._soft_fill = QColor(90, 200, 250, 54)
         self._is_dark = True
-        self._radius = 999.0
-        self._indicator_mode = "dot"  # "dot" (OLED) | "pill" (Glass)
+        self._radius = 10.0
         self._pill_rect = QRectF()
         self._start_rect = QRectF()
         self._target_rect = QRectF()
         self._active_btn: Optional[QPushButton] = None
         self._pill_opacity = 1.0
+        self._indicator_style = "pill"
+        self._dot_color = QColor("#FFFFFF")
 
         self._slide_anim = QVariantAnimation(self)
         self._slide_anim.setDuration(230)
@@ -196,25 +197,29 @@ class SlidingNavCapsule(QFrame):
         self._slide_anim.valueChanged.connect(self._on_slide_tick)
         self._slide_anim.finished.connect(self._on_slide_finished)
 
-    def set_indicator_mode(self, mode: str) -> None:
-        self._indicator_mode = "pill" if str(mode).lower() == "pill" else "dot"
+    def set_indicator_style(self, style: str = "pill") -> None:
+        self._indicator_style = "dot" if style == "dot" else "pill"
         self.update()
 
     def set_colors(
         self,
         accent_hex: str,
         is_dark: bool = True,
-        radius: float = 999.0,
-        indicator_mode: Optional[str] = None,
+        radius: float = 10.0,
+        dot_color: Optional[str] = None,
     ) -> None:
         col = QColor(accent_hex)
         if col.isValid():
             self._accent_color = col
-        self._soft_fill = QColor(255, 255, 255, 31 if is_dark else 24)
+            self._soft_fill = QColor(col.red(), col.green(), col.blue(), 54 if is_dark else 48)
         self._is_dark = bool(is_dark)
         self._radius = max(4.0, float(radius))
-        if indicator_mode is not None:
-            self._indicator_mode = "pill" if str(indicator_mode).lower() == "pill" else "dot"
+        if dot_color:
+            dc = QColor(dot_color)
+            if dc.isValid():
+                self._dot_color = dc
+        else:
+            self._dot_color = QColor("#FFFFFF" if is_dark else "#141821")
         self.update()
 
     def set_active_button(self, btn: Optional[QPushButton], animate: bool = True) -> None:
@@ -300,19 +305,32 @@ class SlidingNavCapsule(QFrame):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setOpacity(max(0.0, min(1.0, self._pill_opacity)))
 
-        r = self._pill_rect.adjusted(0.6, 0.6, -0.6, -0.6)
-        if self._indicator_mode == "dot":
-            cx = r.center().x()
-            cy = min(float(self.height()) - 2.2, r.bottom() - 1.5)
+        if self._indicator_style == "dot":
+            cx = self._pill_rect.center().x()
+            cy = float(self.height()) - 2.6
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#FFFFFF"))
-            p.drawEllipse(QPointF(cx, cy), 1.8, 1.8)
+            p.setBrush(self._dot_color)
+            p.drawEllipse(QPointF(cx, cy), 2.0, 2.0)
             p.end()
             return
 
+        # Baño translúcido suave sin contorno de color (estilo Glass Adaptado)
+        r = self._pill_rect.adjusted(0.5, 1.5, -0.5, -2.5)
         rad = min(self._radius, r.height() / 2.0)
+
         path = QPainterPath()
         path.addRoundedRect(r, rad, rad)
-        p.fillPath(path, self._soft_fill)
+        wash = QColor(255, 255, 255, 30) if self._is_dark else QColor(20, 24, 33, 22)
+        p.fillPath(path, wash)
+
+        sheen = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + r.height() * 0.55))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 24 if self._is_dark else 42))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillPath(path, sheen)
+
+        rim_col = QColor(255, 255, 255, 22) if self._is_dark else QColor(20, 24, 33, 18)
+        p.setPen(QPen(rim_col, 0.8))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, rad, rad)
         p.end()
 

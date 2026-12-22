@@ -7,7 +7,6 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -19,8 +18,8 @@ from PySide6.QtWidgets import (
 
 from app.icons import get_icon
 from app.services.notification_service import NotificationService
-from app.theme_tokens import resolve_tokens
-from app.themes import ThemeSpec
+from app.themes import SEMANTIC_PROGRESS, ThemeSpec, accent_foreground_color
+from app.ui.design_widgets import MinimalCheckBox, make_hairline_sep
 
 
 class NotificationsTab(QWidget):
@@ -48,11 +47,11 @@ class NotificationsTab(QWidget):
         cl.setContentsMargins(10, 8, 10, 8)
         cl.setSpacing(8)
 
-        self.chk_dnd = QCheckBox("No molestar")
+        self.chk_dnd = MinimalCheckBox("No molestar")
         self.chk_dnd.setChecked(self.notifs.dnd_enabled)
         self.chk_dnd.toggled.connect(self.notifs.set_dnd)
 
-        self.chk_track = QCheckBox("Cambio de canción")
+        self.chk_track = MinimalCheckBox("Cambio de canción")
         self.chk_track.setChecked(self.notifs.notify_track_change)
         self.chk_track.toggled.connect(self.notifs.set_notify_track_change)
 
@@ -109,8 +108,8 @@ class NotificationsTab(QWidget):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_container = QWidget()
         self.list_layout = QVBoxLayout(self.list_container)
-        self.list_layout.setContentsMargins(0, 0, 4, 8)
-        self.list_layout.setSpacing(2)
+        self.list_layout.setContentsMargins(0, 0, 4, 0)
+        self.list_layout.setSpacing(0)
         self.list_layout.addStretch()
         scroll.setWidget(self.list_container)
         root.addWidget(scroll, 1)
@@ -119,8 +118,10 @@ class NotificationsTab(QWidget):
 
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
-        self.btn_test.setIcon(get_icon("bell", 14, tk["btn_primary_fg"]))
+        btn_col = accent_foreground_color(theme)
+        self.btn_test.setIcon(get_icon("bell", 14, btn_col))
+        self.chk_dnd.set_theme_mode(theme.is_dark, SEMANTIC_PROGRESS)
+        self.chk_track.set_theme_mode(theme.is_dark, SEMANTIC_PROGRESS)
         self.refresh()
 
     def set_listener_status(self, text: str, connected: bool) -> None:
@@ -157,16 +158,15 @@ class NotificationsTab(QWidget):
             self.list_layout.insertWidget(0, empty)
             return
 
+        ins = 0
         for idx, item in enumerate(self.notifs.items):
             if idx > 0:
-                sep = QFrame()
-                sep.setObjectName("Divider")
-                sep.setFixedHeight(1)
-                self.list_layout.insertWidget(self.list_layout.count() - 1, sep)
+                self.list_layout.insertWidget(ins, make_hairline_sep())
+                ins += 1
             card = QFrame()
             card.setObjectName("FlatRow")
             hl = QHBoxLayout(card)
-            hl.setContentsMargins(10, 8, 10, 8)
+            hl.setContentsMargins(8, 8, 8, 8)
             hl.setSpacing(10)
 
             src_badge = QLabel(item.source_app[:16])
@@ -190,4 +190,5 @@ class NotificationsTab(QWidget):
             time_lbl.setObjectName("Muted")
             hl.addWidget(time_lbl)
 
-            self.list_layout.insertWidget(self.list_layout.count() - 1, card)
+            self.list_layout.insertWidget(ins, card)
+            ins += 1

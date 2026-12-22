@@ -1,4 +1,4 @@
-"""Pestaña del Clima de tu ciudad con búsqueda Open-Meteo, pronóstico por horas y 5 días."""
+"""Pestaña del Clima minimalista (OLED / Glass Adaptado) con búsqueda Open-Meteo, pronóstico por horas y 5 días."""
 
 from __future__ import annotations
 
@@ -19,15 +19,16 @@ from PySide6.QtWidgets import (
 
 from app.icons import get_icon, wmo_to_icon_name
 from app.services.weather_service import WeatherService
-from app.theme_tokens import resolve_tokens
 from app.themes import ThemeSpec
+from app.ui.design_widgets import ElidedLabel, make_hairline_sep
 
 
 class WeatherTab(QWidget):
-    """Widget detallado de clima actual, selector de ciudad y pronóstico."""
+    """Widget detallado de clima actual, selector de ciudad y pronóstico sin bordes duros."""
 
     def __init__(self, weather_service: WeatherService, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self.setStyleSheet("background: transparent;")
         self.weather = weather_service
         self._theme: Optional[ThemeSpec] = None
 
@@ -35,45 +36,59 @@ class WeatherTab(QWidget):
         root.setContentsMargins(2, 2, 2, 2)
         root.setSpacing(10)
 
-        # Buscador de ciudad
-        search_row = QHBoxLayout()
+        search_bar = QFrame()
+        search_bar.setObjectName("UnifiedInput")
+        search_bar.setFixedHeight(40)
+        search_row = QHBoxLayout(search_bar)
+        search_row.setContentsMargins(12, 4, 6, 4)
         search_row.setSpacing(8)
+
         self.city_input = QLineEdit()
+        self.city_input.setObjectName("InlineField")
         self.city_input.setPlaceholderText("Cambiar ciudad (ej. Guadalajara, Monterrey, Madrid)...")
         self.city_input.returnPressed.connect(self._do_search)
+
         btn_search = QPushButton("Buscar")
         btn_search.setObjectName("AccentBtn")
+        btn_search.setFixedHeight(28)
+        btn_search.setStyleSheet("border-radius: 14px; padding: 0px 14px;")
+        btn_search.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_search.clicked.connect(self._do_search)
+
         btn_refresh = QPushButton("Actualizar")
+        btn_refresh.setObjectName("ChipBtn")
+        btn_refresh.setFixedHeight(28)
+        btn_refresh.setStyleSheet("border-radius: 14px; padding: 0px 12px;")
+        btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_refresh.clicked.connect(self.weather.refresh)
+
         search_row.addWidget(self.city_input, 1)
         search_row.addWidget(btn_search)
         search_row.addWidget(btn_refresh)
-        root.addLayout(search_row)
+        root.addWidget(search_bar)
 
-        # Lista desplegable de resultados de búsqueda (oculta hasta buscar)
         self.results_list = QListWidget()
         self.results_list.setMaximumHeight(92)
         self.results_list.setVisible(False)
         self.results_list.itemClicked.connect(self._pick_city)
         root.addWidget(self.results_list)
 
-        # Tarjeta principal clima actual
         hero_card = QFrame()
         hero_card.setObjectName("Card")
         hl = QHBoxLayout(hero_card)
-        hl.setContentsMargins(16, 12, 16, 12)
+        hl.setContentsMargins(18, 14, 18, 14)
         hl.setSpacing(16)
 
         self.icon_lbl = QLabel()
-        self.icon_lbl.setFixedSize(56, 56)
+        self.icon_lbl.setFixedSize(52, 52)
+        self.icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hl.addWidget(self.icon_lbl)
 
         temp_col = QVBoxLayout()
         temp_col.setSpacing(0)
         self.temp_lbl = QLabel("--°C")
-        self.temp_lbl.setStyleSheet("font-size: 32px; font-weight: 700;")
-        self.cond_lbl = QLabel("Cargando clima...")
+        self.temp_lbl.setStyleSheet("font-size: 34px; font-weight: 400; background: transparent;")
+        self.cond_lbl = ElidedLabel("Cargando clima...")
         self.cond_lbl.setObjectName("Subtitle")
         temp_col.addWidget(self.temp_lbl)
         temp_col.addWidget(self.cond_lbl)
@@ -81,9 +96,9 @@ class WeatherTab(QWidget):
 
         city_col = QVBoxLayout()
         city_col.setSpacing(2)
-        self.city_lbl = QLabel("Mi Ciudad")
+        self.city_lbl = ElidedLabel("Mi Ciudad")
         self.city_lbl.setObjectName("TitleLg")
-        self.region_lbl = QLabel("")
+        self.region_lbl = ElidedLabel("")
         self.region_lbl.setObjectName("Muted")
         self.updated_lbl = QLabel("")
         self.updated_lbl.setObjectName("Muted")
@@ -105,34 +120,33 @@ class WeatherTab(QWidget):
 
         root.addWidget(hero_card)
 
-        # Fila inferior: Pronóstico por horas + Pronóstico 5 días
         bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(10)
+        bottom_row.setSpacing(12)
 
         hourly_card = QFrame()
         hourly_card.setObjectName("Card")
         hol = QVBoxLayout(hourly_card)
-        hol.setContentsMargins(12, 10, 12, 10)
-        hol.setSpacing(6)
+        hol.setContentsMargins(14, 12, 14, 12)
+        hol.setSpacing(8)
         h_hdr = QLabel("Próximas horas")
         h_hdr.setObjectName("TitleMd")
         hol.addWidget(h_hdr)
         self.hourly_row = QHBoxLayout()
-        self.hourly_row.setSpacing(6)
-        hol.addLayout(self.hourly_row)
+        self.hourly_row.setSpacing(8)
+        hol.addLayout(self.hourly_row, 1)
         bottom_row.addWidget(hourly_card, 3)
 
         daily_card = QFrame()
         daily_card.setObjectName("Card")
         dal = QVBoxLayout(daily_card)
-        dal.setContentsMargins(12, 10, 12, 10)
+        dal.setContentsMargins(14, 12, 14, 12)
         dal.setSpacing(4)
         d_hdr = QLabel("Próximos días")
         d_hdr.setObjectName("TitleMd")
         dal.addWidget(d_hdr)
         self.daily_layout = QVBoxLayout()
-        self.daily_layout.setSpacing(4)
-        dal.addLayout(self.daily_layout)
+        self.daily_layout.setSpacing(0)
+        dal.addLayout(self.daily_layout, 1)
         bottom_row.addWidget(daily_card, 2)
 
         root.addLayout(bottom_row, 1)
@@ -186,11 +200,10 @@ class WeatherTab(QWidget):
         self.humidity_lbl.setText(f"Humedad: {data.get('humidity', '--')}%")
         self.wind_lbl.setText(f"Viento: {data.get('wind_kmh', '--')} km/h")
 
-        icon_col = resolve_tokens(self._theme)["text_primary"] if self._theme else "#F5F5F7"
+        icon_col = "#F5F5F7" if (not self._theme or self._theme.is_dark) else self._theme.text_primary
         icon_name = wmo_to_icon_name(int(data.get("code", 0)), bool(data.get("is_day", True)))
-        self.icon_lbl.setPixmap(get_icon(icon_name, 52, icon_col).pixmap(52, 52))
+        self.icon_lbl.setPixmap(get_icon(icon_name, 48, icon_col).pixmap(48, 48))
 
-        # Reconstruir pronóstico por horas
         while self.hourly_row.count():
             it = self.hourly_row.takeAt(0)
             w = it.widget()
@@ -202,8 +215,8 @@ class WeatherTab(QWidget):
             col = QFrame()
             col.setObjectName("CardAlt")
             vl = QVBoxLayout(col)
-            vl.setContentsMargins(6, 6, 6, 6)
-            vl.setSpacing(4)
+            vl.setContentsMargins(6, 10, 6, 10)
+            vl.setSpacing(6)
             hlbl = QLabel(h["hour"])
             hlbl.setObjectName("Muted")
             hlbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -213,12 +226,13 @@ class WeatherTab(QWidget):
             tlbl = QLabel(f"{h['temp']}°")
             tlbl.setObjectName("TitleMd")
             tlbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            vl.addStretch()
             vl.addWidget(hlbl)
             vl.addWidget(ilbl)
             vl.addWidget(tlbl)
+            vl.addStretch()
             self.hourly_row.addWidget(col)
 
-        # Reconstruir pronóstico 5 días
         while self.daily_layout.count():
             it = self.daily_layout.takeAt(0)
             w = it.widget()
@@ -226,15 +240,13 @@ class WeatherTab(QWidget):
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
-        for idx_d, d in enumerate(data.get("daily", [])[:5]):
-            if idx_d > 0:
-                sep = QFrame()
-                sep.setObjectName("Divider")
-                sep.setFixedHeight(1)
-                self.daily_layout.addWidget(sep)
+        daily = data.get("daily", [])[:5]
+        for idx, d in enumerate(daily):
+            if idx > 0:
+                self.daily_layout.addWidget(make_hairline_sep())
             row = QWidget()
             rl = QHBoxLayout(row)
-            rl.setContentsMargins(2, 2, 2, 2)
+            rl.setContentsMargins(2, 5, 2, 5)
             rl.setSpacing(6)
             dl = QLabel(d["day"])
             dl.setFixedWidth(36)

@@ -770,7 +770,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         _min_stage_geom = island.geometry()
         min_pill = island.visible_pill_rect()
         assert island._hub_container is None and island._minimal_hub is not None
-        assert min_pill.width() == 428 and min_pill.height() >= 162
+        assert min_pill.width() == 524 and min_pill.height() >= 188
         assert island._minimal_hub.isVisible() and island._minimal_hub.width() >= 420
 
         # Estante Minimalista visible automáticamente si ya hay archivos, y oculto al vaciarlo
@@ -960,7 +960,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         for _ in range(18):
             QApplication.processEvents()
             time.sleep(0.02)
-        assert island._state == "compact" and island._oled_mix == 0.0
+        assert island._state == "compact" and island._oled_mix > 0.85
 
         # Quick Ask cambio de altura sin parpadeo
         island.open_gemini_quick()
@@ -1261,7 +1261,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
             }
         )
         assert "49°C" in island._game_bar_widget._temp_badges["gpu"].text()
-        assert "Carga 31%" in island._game_bar_widget._temp_badges["cpu"].text()
+        assert "62°C" in island._game_bar_widget._temp_badges["cpu"].text()
         island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "games"
         island.gamepad_monitor.dpad_action.emit("tab_next")
@@ -1962,12 +1962,12 @@ def test_fase0_music_pill_and_resize(tmp_dir: Path) -> None:
         audio_intensity=0.35,
     )
     p.end()
-    top_lum = img_def.pixelColor(260, 12)
-    bot_lum = img_def.pixelColor(46, 23)
-    assert (top_lum.red() + top_lum.green() + top_lum.blue()) < 75, f"Parte derecha debe seguir oscura: {top_lum}"
+    top_lum = img_def.pixelColor(260, 8)
+    bot_lum = img_def.pixelColor(260, 37)
+    assert (top_lum.red() + top_lum.green() + top_lum.blue()) < 75, f"Parte superior debe seguir oscura: {top_lum}"
     assert (bot_lum.red() + bot_lum.green() + bot_lum.blue()) >= (
         top_lum.red() + top_lum.green() + top_lum.blue()
-    ), "El resplandor difuso debe concentrarse detrás de la portada"
+    ), "El resplandor debe concentrarse en la franja inferior"
 
     img_zero = QImage(340, 46, QImage.Format.Format_ARGB32_Premultiplied)
     img_zero.fill(Qt.GlobalColor.transparent)
@@ -1987,10 +1987,10 @@ def test_fase0_music_pill_and_resize(tmp_dir: Path) -> None:
         audio_intensity=0.0,
     )
     pz.end()
-    zero_bot = img_zero.pixelColor(46, 23)
+    zero_bot = img_zero.pixelColor(260, 37)
     assert (bot_lum.red() + bot_lum.green() + bot_lum.blue()) > (
         zero_bot.red() + zero_bot.green() + zero_bot.blue()
-    ), "Con intensidad 35% debe haber resplandor difuso frente a intensidad 0%"
+    ), "Con intensidad 35% debe ser más luminoso abajo que con intensidad 0%"
 
     # 2) Slider en Settings + redimensionado por longitud de verso + aura continua durante compact_resize
     st = StorageManager(db_path=tmp_dir / "fase0.db")
@@ -2396,7 +2396,12 @@ def test_fase4_security_and_privacy(tmp_dir: Path) -> None:
     assert chosen_sums is not None and sha_sums.endswith("SHA256SUMS.txt")
 
     sample_bin = tmp_dir / "Ailand-Windows.zip"
-    payload_bytes = b"PK\x03\x04ailand-release-payload"
+    import zipfile as _zf_mod
+
+    _zip_buf = io.BytesIO()
+    with _zf_mod.ZipFile(_zip_buf, "w") as _zf:
+        _zf.writestr("Ailand.exe", b"ailand-release-payload")
+    payload_bytes = _zip_buf.getvalue()
     sample_bin.write_bytes(payload_bytes)
     real_hex = hashlib.sha256(payload_bytes).hexdigest()
     wrong_hex = "0" * 64
@@ -2430,8 +2435,11 @@ def test_fase4_security_and_privacy(tmp_dir: Path) -> None:
         upd.download_ready.connect(lambda p: ready_paths.append(p))
         upd.download_failed.connect(lambda m: failed_msgs.append(m))
 
+        gh_dl_url = "https://github.com/ZermeAbraham/Ailand/releases/download/v9.9.9/Ailand-Windows.zip"
+        gh_sha_url = "https://github.com/ZermeAbraham/Ailand/releases/download/v9.9.9/Ailand-Windows.zip.sha256"
+
         # Caso A: sin sha256_url -> cancela
-        upd._download_worker(UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", "https://example/dl.zip", sha256_url=""))
+        upd._download_worker(UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", gh_dl_url, sha256_url=""))
         QApplication.processEvents()
         assert len(failed_msgs) == 1 and len(ready_paths) == 0
 
@@ -2441,7 +2449,7 @@ def test_fase4_security_and_privacy(tmp_dir: Path) -> None:
 
         upd_mod.http_get_bytes = _fail_sha
         upd._download_worker(
-            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", "https://example/dl.zip", sha256_url="https://example/s.sha256")
+            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", gh_dl_url, sha256_url=gh_sha_url)
         )
         QApplication.processEvents()
         assert len(failed_msgs) == 2 and len(ready_paths) == 0
@@ -2449,7 +2457,7 @@ def test_fase4_security_and_privacy(tmp_dir: Path) -> None:
         # Caso C: SHA-256 de otro archivo -> cancela
         upd_mod.http_get_bytes = lambda *_a, **_kw: (200, f"{real_hex}  otro.zip".encode("utf-8"))
         upd._download_worker(
-            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", "https://example/dl.zip", sha256_url="https://example/s.sha256")
+            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", gh_dl_url, sha256_url=gh_sha_url)
         )
         QApplication.processEvents()
         assert len(failed_msgs) == 3 and len(ready_paths) == 0
@@ -2457,7 +2465,7 @@ def test_fase4_security_and_privacy(tmp_dir: Path) -> None:
         # Caso D: SHA-256 válido del archivo exacto -> aprueba
         upd_mod.http_get_bytes = lambda *_a, **_kw: (200, f"{real_hex}  release/Ailand-Windows.zip".encode("utf-8"))
         upd._download_worker(
-            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", "https://example/dl.zip", sha256_url="https://example/s.sha256")
+            UpdateInfo("9.9.9", "v9.9.9", "", "Ailand-Windows.zip", gh_dl_url, sha256_url=gh_sha_url)
         )
         QApplication.processEvents()
         assert len(ready_paths) == 1 and Path(ready_paths[0]).exists()
@@ -2936,36 +2944,36 @@ def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
     print("[PASS] Fase 4 Pendientes: Mascota eficiente en reposo, interruptor en Ajustes y README")
 
 
-def test_v430_visual_system_and_hud(tmp_dir: Path) -> None:
-    from PySide6.QtWidgets import QApplication
+def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
+    import zipfile
     from types import SimpleNamespace
 
-    from app.config import APP_VERSION, parse_hotkey_spec
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QApplication
+
+    from app.config import APP_VERSION, GAME_BAR_H, GAME_BAR_W, MINIMAL_HUB_H, MINIMAL_HUB_W, parse_hotkey_spec
+    from app.icons import draw_battery_pixmap
     from app.services.media_service import MediaSnapshot
+    from app.services.updater_service import _validate_github_https_url, _validate_zip_archive_safe
     from app.storage import StorageManager
-    from app.theme_tokens import (
-        DYNAMIC_OLED_TOKENS,
-        GLASS_ADAPTED_TOKENS,
-        build_qss,
-        canonical_theme_id,
-    )
-    from app.themes import get_theme
+    from app.themes import THEMES, build_stylesheet, get_theme, normalize_theme_id
     from app.ui.game_bar_widget import GamerHubWidget
     from app.ui.island_window import IslandWindow
     from modules.gamepad_monitor import _XINPUT_GAMEPAD, _parse_xinput_state, parse_dualsense_report
 
-    assert APP_VERSION == "4.3.0"
-    assert DYNAMIC_OLED_TOKENS["bg_root_expanded"] == "#000000"
-    assert DYNAMIC_OLED_TOKENS["backdrop_blur"] is False
-    assert GLASS_ADAPTED_TOKENS["backdrop_blur"] is True
-    assert canonical_theme_id("oled_dynamic") == "dynamic_oled"
-    assert canonical_theme_id("album_aura") == "glass_adapted"
+    assert APP_VERSION == "4.3.1"
+    assert (MINIMAL_HUB_W, MINIMAL_HUB_H) == (524, 188)
+    assert (GAME_BAR_W, GAME_BAR_H) == (740, 348)
+    assert len(THEMES) == 6
+    assert normalize_theme_id("dynamic_oled") == "oled_dynamic"
+    assert normalize_theme_id("glass_adapted") == "album_aura"
+    assert normalize_theme_id("unknown_id") == "album_aura"
 
-    qss_oled = build_qss("dynamic_oled", "expanded")
-    qss_glass = build_qss("glass_adapted", "window")
-    assert "border: none" in qss_oled
-    assert "#6BA4C8" in qss_oled
-    assert "MacSegBtn" in qss_glass
+    for tid, spec in THEMES.items():
+        qss = build_stylesheet(spec, 1.0)
+        assert "999px" not in qss, f"No debe haber border-radius 999px en tema {tid}"
+    assert "border: none" in build_stylesheet(get_theme("oled_dynamic"))
+    assert "#6BA4C8" in build_stylesheet(get_theme("oled_dynamic"))
 
     # Hotkeys reservados de Chrome y Windows HDR nunca deben capturarse
     assert parse_hotkey_spec("Ctrl+Shift+B") is None
@@ -2991,35 +2999,64 @@ def test_v430_visual_system_and_hud(tmp_dir: Path) -> None:
     ds_in = parse_dualsense_report(bytes(ds_bt), is_bluetooth=True)
     assert ds_in is not None and ds_in.rstick_x > 0.6 and ds_in.rstick_y < -0.6
 
-    # IslandWindow + SettingsWindow hot-swap sin auto-switch en Letras
-    db = tmp_dir / "v430_ui.db"
+    # Validación de seguridad del Updater (allowlist HTTPS GitHub + Zip Slip)
+    assert _validate_github_https_url("https://github.com/ZermeAbraham/Ailand/releases/download/v4.3.1/Ailand-Windows.zip")
+    assert _validate_github_https_url("https://objects.githubusercontent.com/some/path")
+    assert not _validate_github_https_url("http://github.com/ZermeAbraham/Ailand/releases/download/v4.3.1/Ailand-Windows.zip")
+    assert not _validate_github_https_url("https://evil.example.com/Ailand-Windows.zip")
+    assert not _validate_github_https_url("https://github.com.evil.example/Ailand-Windows.zip")
+
+    good_zip = tmp_dir / "good.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("Ailand.exe", b"ok")
+        zf.writestr("_internal/lib.dll", b"ok")
+    ok_zip, _ = _validate_zip_archive_safe(good_zip)
+    assert ok_zip is True
+
+    bad_zip = tmp_dir / "bad.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../escape.exe", b"evil")
+    ok_bad, _ = _validate_zip_archive_safe(bad_zip)
+    assert ok_bad is False
+
+    # draw_battery_pixmap válido
+    bat_px = draw_battery_pixmap(75, "#F5F5F7")
+    assert not bat_px.isNull()
+
+    # IslandWindow + SettingsWindow hot-swap entre los temas y persistencia de diagnóstico
+    db = tmp_dir / "v431_ui.db"
     st = StorageManager(db)
+    st.set_setting("theme_id", "dynamic_oled")  # alias heredado de v4.3.0
     island = IslandWindow(st)
     try:
-        assert island._theme_id == "dynamic_oled"
-        assert island._effective_theme().id == "dynamic_oled"
+        assert island._theme_id == "oled_dynamic"
+        assert island._effective_theme().id == "oled_dynamic"
 
-        # Abrir Letras NO cambia automáticamente a Glass/translúcido
-        island.expand("music")
-        island.set_show_lyrics(True)
-        QApplication.processEvents()
-        assert island._theme_id == "dynamic_oled"
-        assert not island._effective_theme().is_translucent
+        island.expand("home")
+        island._on_media_position(30_000, 120_000)
+        island.home_tab.set_aura_colors(QColor("#C084FC"), QColor("#38BDF8"))
+        island.music_tab.set_aura_colors(QColor("#C084FC"), QColor("#38BDF8"))
+        assert island.home_tab.home_progress.value() == 250
 
         sw = island.open_settings_window(open_integrations=False)
         QApplication.processEvents()
-        assert not hasattr(sw.settings_tab, "btn_mac_close")
         assert hasattr(sw.settings_tab, "nav_capsule")
         assert hasattr(sw.settings_tab, "_home_diag_sw")
+        assert len(sw.settings_tab._theme_cards) == 6
 
-        sw.settings_tab._choose_theme("glass_adapted")
+        sw.settings_tab._choose_theme("album_aura")
         QApplication.processEvents()
-        assert island._theme_id == "glass_adapted"
+        assert island._theme_id == "album_aura"
         assert island._effective_theme().is_translucent is True
 
-        sw.settings_tab._choose_theme("dynamic_oled")
+        sw.settings_tab._choose_theme("minimal_snow")
         QApplication.processEvents()
-        assert island._theme_id == "dynamic_oled"
+        assert island._theme_id == "minimal_snow"
+        assert island._effective_theme().is_dark is False
+
+        sw.settings_tab._choose_theme("oled_dynamic")
+        QApplication.processEvents()
+        assert island._theme_id == "oled_dynamic"
         assert island._effective_theme().is_translucent is False
 
         sw.settings_tab._home_diag_sw.setChecked(False)
@@ -3033,14 +3070,14 @@ def test_v430_visual_system_and_hud(tmp_dir: Path) -> None:
         QApplication.processEvents()
         st.close()
 
-    # GamerHubWidget: termómetro GPU, sin temperatura CPU N/D y scroll con stick derecho
+    # GamerHubWidget (740x348): termómetro GPU, sin temperatura CPU N/D y scroll con stick derecho
     gb = GamerHubWidget(
         on_select_profile=lambda _k: None,
         on_open_playnite=lambda: None,
         on_close=lambda: None,
     )
-    gb.resize(700, 330)
-    gb.apply_theme(get_theme("dynamic_oled"))
+    gb.resize(GAME_BAR_W, GAME_BAR_H)
+    gb.apply_theme(get_theme("oled_dynamic"))
     gb.update_metrics(
         {
             "cpu_usage_percent": 32.0,
@@ -3054,7 +3091,7 @@ def test_v430_visual_system_and_hud(tmp_dir: Path) -> None:
             "gpu_fan_rpm": 0,
         }
     )
-    assert hasattr(gb, "gpu_thermo_icon")
+    assert gb.gpu_thermo_icon is not None
     assert "N/D" not in gb._temp_badges["cpu"].text()
     assert "Carga" in gb._temp_badges["cpu"].text()
     assert "42°C" in gb._temp_badges["gpu"].text()
@@ -3082,10 +3119,10 @@ def test_v430_visual_system_and_hud(tmp_dir: Path) -> None:
     gb.scroll_by_right_stick(0.9, 0.0)
     assert g_hbar.value() > before_x
 
-    gb.update_media(MediaSnapshot(title="Track Test", artist="Artist", is_playing=True, source="ytm"), None, get_theme("dynamic_oled"))
+    gb.update_media(MediaSnapshot(title="Track Test", artist="Artist", is_playing=True, source="ytm"), None, get_theme("oled_dynamic"))
     gb.close()
     QApplication.processEvents()
-    print("[PASS] v4.3.0 Visual System & HUD: OLED/Glass, Ajustes, HUD Gamer, RS scroll y hotkeys")
+    print("[PASS] v4.3.1 Visual System & HUD: 6 temas ZIP, Ajustes, HUD Gamer 740x348, RS scroll, hotkeys y seguridad Updater")
 
 
 def main() -> int:
@@ -3139,7 +3176,7 @@ def main() -> int:
         gc.collect()
         test_fase4_mascot_idle_and_readme(tmp_dir)
         gc.collect()
-        test_v430_visual_system_and_hud(tmp_dir)
+        test_v431_visual_system_and_hud(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

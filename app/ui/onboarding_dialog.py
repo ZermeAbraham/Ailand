@@ -87,31 +87,31 @@ class OnboardingDialog(QDialog):
         card.setStyleSheet(
             """
             #OnboardingCard {
-                background-color: #000000;
-                border: 1px solid rgba(255, 255, 255, 20);
-                border-radius: 22px;
+                background-color: #050507;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 20px;
                 color: #F5F5F7;
-                font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+                font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif;
             }
             QLabel {
-                color: #F5F5F7;
+                color: #E5E7EE;
                 background: transparent;
             }
             QFrame#TipCard {
-                background-color: #0A0A0D;
+                background-color: #0D0D11;
                 border: none;
-                border-radius: 12px;
+                border-radius: 13px;
             }
             QLineEdit, QComboBox, QListWidget {
-                background-color: rgba(255, 255, 255, 15);
+                background-color: rgba(255, 255, 255, 0.07);
                 color: #F5F5F7;
                 border: none;
-                border-radius: 10px;
+                border-radius: 9px;
                 padding: 6px 10px;
                 font-size: 12px;
             }
             QCheckBox {
-                color: rgba(255, 255, 255, 200);
+                color: #D4D8E0;
                 font-size: 12px;
                 spacing: 8px;
                 padding: 4px 2px;
@@ -120,7 +120,7 @@ class OnboardingDialog(QDialog):
                 width: 16px;
                 height: 16px;
                 border-radius: 5px;
-                border: 1.5px solid rgba(255, 255, 255, 76);
+                border: 1.5px solid rgba(255, 255, 255, 0.30);
                 background: transparent;
             }
             QCheckBox::indicator:checked {
@@ -129,31 +129,31 @@ class OnboardingDialog(QDialog):
             }
             QPushButton#BtnStart {
                 background-color: #FFFFFF;
-                color: #000000;
+                color: #0A0A0D;
                 border: none;
-                border-radius: 999px;
+                border-radius: 12px;
                 padding: 8px 18px;
                 font-size: 12.5px;
                 font-weight: 700;
             }
             QPushButton#BtnStart:hover {
-                background-color: #E8E8ED;
+                background-color: #E5E7EE;
             }
             QPushButton#BtnSec {
-                background-color: rgba(255, 255, 255, 15);
+                background-color: rgba(255, 255, 255, 0.08);
                 color: #F5F5F7;
                 border: none;
-                border-radius: 999px;
+                border-radius: 11px;
                 padding: 7px 14px;
                 font-size: 12px;
                 font-weight: 600;
             }
             QPushButton#BtnSec:hover {
-                background-color: rgba(255, 255, 255, 28);
+                background-color: rgba(255, 255, 255, 0.14);
             }
             QPushButton#BtnClose {
                 background: transparent;
-                color: rgba(255, 255, 255, 148);
+                color: #94A3B8;
                 border: none;
                 font-size: 15px;
                 padding: 2px 6px;
@@ -182,7 +182,7 @@ class OnboardingDialog(QDialog):
                 Qt.TransformationMode.SmoothTransformation,
             )
         else:
-            px = draw_icon_pixmap("gemini", size=34, color="#F5F5F7")
+            px = draw_icon_pixmap("gemini", size=34, color="#E5E7EE")
         icon_lbl.setPixmap(px)
         hdr.addWidget(icon_lbl)
 
@@ -265,7 +265,7 @@ class OnboardingDialog(QDialog):
             tl.setSpacing(10)
             ic = QLabel(tip_box)
             ic.setFixedSize(20, 20)
-            ic.setPixmap(draw_icon_pixmap(icon_name, size=18, color="#F5F5F7"))
+            ic.setPixmap(draw_icon_pixmap(icon_name, size=18, color="#E5E7EE"))
             tl.addWidget(ic, 0, Qt.AlignmentFlag.AlignTop)
             txt_col = QVBoxLayout()
             txt_col.setSpacing(1)
@@ -562,7 +562,7 @@ class OnboardingDialog(QDialog):
 
         help_lbl = QLabel(
             f'Gmail exige <b>Verificación en 2 pasos</b> y '
-            f'<a style="color:#6BA4C8;" href="{GMAIL_APP_PASSWORD_URL}">Contraseña de aplicación</a>. '
+            f'<a style="color:#C084FC;" href="{GMAIL_APP_PASSWORD_URL}">Contraseña de aplicación</a>. '
             "Cuentas de trabajo/escuela pueden bloquearla. Se guarda con Windows DPAPI.",
             imap_box,
         )

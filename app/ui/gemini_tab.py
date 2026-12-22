@@ -24,8 +24,7 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.gemini_service import GeminiService
-from app.theme_tokens import build_qss, resolve_tokens
-from app.themes import ThemeSpec
+from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet
 
 
 def _md_to_rich_html(text: str) -> str:
@@ -161,7 +160,7 @@ class GeminiTab(QWidget):
 
         # ── Cápsula inferior de entrada + botón pequeño de modelo tipo web ───
         input_card = QFrame()
-        input_card.setObjectName("Card")
+        input_card.setObjectName("UnifiedInput")
         il = QHBoxLayout(input_card)
         il.setContentsMargins(12, 8, 10, 8)
         il.setSpacing(8)
@@ -179,8 +178,10 @@ class GeminiTab(QWidget):
         self.btn_model.setToolTip("Seleccionar modelo de Gemini")
         self.btn_model.clicked.connect(self._open_model_menu)
 
-        self.btn_send = QPushButton("Enviar")
+        self.btn_send = QPushButton(" Enviar")
         self.btn_send.setObjectName("AccentBtn")
+        self.btn_send.setFixedHeight(30)
+        self.btn_send.setStyleSheet("border-radius: 15px; padding: 0px 14px;")
         self.btn_send.clicked.connect(self._send_prompt)
 
         il.addWidget(self.prompt_in, 1)
@@ -201,9 +202,10 @@ class GeminiTab(QWidget):
 
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
-        self.btn_send.setIcon(get_icon("gemini", 14, tk["btn_primary_fg"]))
-        self.btn_model.setIcon(get_icon("chevron_down", 12, tk["text_secondary"]))
+        btn_on_accent = accent_foreground_color(theme)
+        self.btn_send.setIcon(get_icon("gemini", 14, btn_on_accent))
+        fg_sec = "rgba(255,255,255,165)" if theme.is_dark else theme.text_secondary
+        self.btn_model.setIcon(get_icon("chevron_down", 12, fg_sec))
         missing = not bool(self.gemini.get_api_key())
         self.btn_key_warn.setVisible(missing)
         self.key_missing_banner.setVisible(missing)
@@ -241,7 +243,7 @@ class GeminiTab(QWidget):
         self.gemini.refresh_available_models()
         menu = QMenu(self)
         if self._theme is not None:
-            menu.setStyleSheet(build_qss(self._theme, "window"))
+            menu.setStyleSheet(build_stylesheet(self._theme))
         current = self.gemini.get_model()
         for mid, short, desc in self.gemini.get_available_models():
             label = f"{short}  —  {desc}" if desc else short
@@ -403,9 +405,8 @@ class GeminiTab(QWidget):
         body.setWordWrap(True)
         body.setTextFormat(Qt.TextFormat.RichText)
         body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        if role == "error":
-            tk = resolve_tokens(self._theme) if self._theme else resolve_tokens("dynamic_oled")
-            body.setStyleSheet(f"color: {tk['prio_high']};")
+        if role == "error" and self._theme:
+            body.setStyleSheet(f"color: {self._theme.danger};")
         vl.addWidget(body)
         card._tag_lbl = tag  # type: ignore[attr-defined]
         card._body_lbl = body  # type: ignore[attr-defined]

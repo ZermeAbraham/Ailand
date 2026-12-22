@@ -20,7 +20,7 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
     p = QPainter(px)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     col = QColor(color)
-    pen = QPen(col, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    pen = QPen(col, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
 
@@ -119,27 +119,29 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
 
     elif name in ("weather_cloud", "weather_partly", "weather_rain", "weather_storm"):
         if name == "weather_partly":
-            p.drawArc(QRectF(s * 0.22, s * 0.22, s * 0.26, s * 0.26), 20 * 16, 210 * 16)
+            p.setBrush(QColor("#FBBF24"))
+            p.setPen(QPen(QColor("#FBBF24"), 1.5))
+            p.drawEllipse(QPointF(s * 0.36, s * 0.36), s * 0.13, s * 0.13)
+            p.setPen(pen)
         cloud = QPainterPath()
-        cloud.moveTo(s * 0.28, s * 0.68)
-        cloud.lineTo(s * 0.72, s * 0.68)
-        cloud.cubicTo(s * 0.84, s * 0.68, s * 0.86, s * 0.50, s * 0.74, s * 0.47)
-        cloud.cubicTo(s * 0.72, s * 0.32, s * 0.50, s * 0.28, s * 0.42, s * 0.40)
-        cloud.cubicTo(s * 0.26, s * 0.38, s * 0.16, s * 0.52, s * 0.22, s * 0.64)
-        cloud.quadTo(s * 0.24, s * 0.68, s * 0.28, s * 0.68)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(pen)
+        cloud.addRoundedRect(QRectF(s * 0.20, s * 0.44, s * 0.60, s * 0.24), s * 0.12, s * 0.12)
+        cloud.addEllipse(QPointF(s * 0.40, s * 0.43), s * 0.15, s * 0.15)
+        cloud.addEllipse(QPointF(s * 0.58, s * 0.46), s * 0.12, s * 0.12)
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(cloud)
+        p.setPen(pen)
         if name == "weather_rain":
             p.drawLine(QPointF(s * 0.35, s * 0.74), QPointF(s * 0.31, s * 0.86))
             p.drawLine(QPointF(s * 0.51, s * 0.74), QPointF(s * 0.47, s * 0.86))
             p.drawLine(QPointF(s * 0.66, s * 0.74), QPointF(s * 0.62, s * 0.86))
         elif name == "weather_storm":
+            p.setPen(QPen(QColor("#FBBF24"), 1.8))
             bolt = QPainterPath()
-            bolt.moveTo(s * 0.52, s * 0.70)
-            bolt.lineTo(s * 0.42, s * 0.81)
-            bolt.lineTo(s * 0.52, s * 0.81)
-            bolt.lineTo(s * 0.45, s * 0.93)
+            bolt.moveTo(s * 0.52, s * 0.68)
+            bolt.lineTo(s * 0.42, s * 0.80)
+            bolt.lineTo(s * 0.52, s * 0.80)
+            bolt.lineTo(s * 0.45, s * 0.92)
             p.drawPath(bolt)
 
     elif name == "pomodoro":
@@ -432,8 +434,33 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
         p.drawLine(QPointF(s * 0.67, s * 0.48), QPointF(s * 0.50, s * 0.65))
         p.drawLine(QPointF(s * 0.22, s * 0.80), QPointF(s * 0.78, s * 0.80))
 
+
+    elif name == "plus":
+        p.drawLine(QPointF(s * 0.50, s * 0.22), QPointF(s * 0.50, s * 0.78))
+        p.drawLine(QPointF(s * 0.22, s * 0.50), QPointF(s * 0.78, s * 0.50))
+
+    elif name == "check":
+        chk = QPainterPath()
+        chk.moveTo(s * 0.22, s * 0.52)
+        chk.lineTo(s * 0.42, s * 0.72)
+        chk.lineTo(s * 0.78, s * 0.30)
+        p.drawPath(chk)
+
+    elif name == "close":
+        p.drawLine(QPointF(s * 0.26, s * 0.26), QPointF(s * 0.74, s * 0.74))
+        p.drawLine(QPointF(s * 0.74, s * 0.26), QPointF(s * 0.26, s * 0.74))
+
+    elif name == "minimize":
+        p.drawLine(QPointF(s * 0.22, s * 0.52), QPointF(s * 0.78, s * 0.52))
+
+    elif name == "target":
+        c = QPointF(s * 0.50, s * 0.50)
+        p.drawEllipse(c, s * 0.30, s * 0.30)
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(c, s * 0.11, s * 0.11)
+
     elif name == "thermometer":
-        # Termómetro lineal discreto
         p.drawRoundedRect(QRectF(s * 0.40, s * 0.16, s * 0.20, s * 0.46), s * 0.10, s * 0.10)
         p.drawEllipse(QPointF(s * 0.50, s * 0.70), s * 0.15, s * 0.15)
         p.drawLine(QPointF(s * 0.50, s * 0.36), QPointF(s * 0.50, s * 0.68))
@@ -441,29 +468,41 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QPointF(s * 0.50, s * 0.70), s * 0.08, s * 0.08)
 
-    elif name == "plus":
-        p.drawLine(QPointF(s * 0.50, s * 0.24), QPointF(s * 0.50, s * 0.76))
-        p.drawLine(QPointF(s * 0.24, s * 0.50), QPointF(s * 0.76, s * 0.50))
-
-    elif name == "check":
-        path = QPainterPath()
-        path.moveTo(s * 0.24, s * 0.52)
-        path.lineTo(s * 0.43, s * 0.70)
-        path.lineTo(s * 0.76, s * 0.32)
-        p.drawPath(path)
-
     elif name == "external_link":
         p.drawLine(QPointF(s * 0.30, s * 0.70), QPointF(s * 0.72, s * 0.28))
         p.drawLine(QPointF(s * 0.44, s * 0.28), QPointF(s * 0.72, s * 0.28))
         p.drawLine(QPointF(s * 0.72, s * 0.28), QPointF(s * 0.72, s * 0.56))
 
-    elif name == "minimize":
-        p.drawLine(QPointF(s * 0.24, s * 0.50), QPointF(s * 0.76, s * 0.50))
+    p.end()
+    return px
 
-    elif name == "close":
-        p.drawLine(QPointF(s * 0.28, s * 0.28), QPointF(s * 0.72, s * 0.72))
-        p.drawLine(QPointF(s * 0.72, s * 0.28), QPointF(s * 0.28, s * 0.72))
 
+@functools.lru_cache(maxsize=64)
+def draw_battery_pixmap(percent: int | None, color: str = "#F5F5F7", width: int = 22, height: int = 11) -> QPixmap:
+    """Dibuja un indicador minimalista monocromático de batería @2x."""
+    dpr = 2
+    px = QPixmap(width * dpr, height * dpr)
+    px.setDevicePixelRatio(dpr)
+    px.fill(Qt.GlobalColor.transparent)
+    p = QPainter(px)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color)
+    outline = QColor(col.red(), col.green(), col.blue(), 175)
+    body = QRectF(0.8, 0.8, width - 4.0, height - 1.6)
+    p.setPen(QPen(outline, 1.0))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(body, 2.5, 2.5)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(outline)
+    p.drawRoundedRect(QRectF(body.right() + 0.8, height * 0.30, 1.8, height * 0.40), 0.8, 0.8)
+    if percent is not None:
+        pct = max(0, min(100, int(percent)))
+        inner = body.adjusted(1.7, 1.7, -1.7, -1.7)
+        fill_w = max(1.5 if pct > 0 else 0.0, inner.width() * (pct / 100.0))
+        if fill_w > 0.0:
+            fill_col = QColor("#E57373") if pct <= 15 else (QColor("#EAB365") if pct <= 30 else col)
+            p.setBrush(fill_col)
+            p.drawRoundedRect(QRectF(inner.left(), inner.top(), fill_w, inner.height()), 1.2, 1.2)
     p.end()
     return px
 

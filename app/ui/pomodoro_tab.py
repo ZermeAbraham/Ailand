@@ -20,8 +20,7 @@ from PySide6.QtWidgets import (
 
 from app.services.pomodoro_service import PomodoroService
 from app.storage import StorageManager
-from app.theme_tokens import resolve_tokens
-from app.themes import ThemeSpec
+from app.themes import SEMANTIC_HIGH, ThemeSpec
 
 
 class PomodoroRingWidget(QWidget):
@@ -33,17 +32,16 @@ class PomodoroRingWidget(QWidget):
         self._progress = 1.0
         self._time_text = "25:00"
         self._mode_text = "Enfoque"
-        self._accent = QColor("#6BA4C8")
-        self._track = QColor(255, 255, 255, 24)
-        self._text_col = QColor("#F5F5F7")
-        self._sub_col = QColor(255, 255, 255, 148)
+        self._accent = QColor("#5AC8FA")
+        self._track = QColor(255, 255, 255, 45)
+        self._text_col = QColor("#FFFFFF")
+        self._sub_col = QColor("#B8C0CF")
 
     def set_theme(self, theme: ThemeSpec) -> None:
-        tk = resolve_tokens(theme)
-        self._accent = QColor(tk["accent_semantic"])
-        self._track = QColor(255, 255, 255, 24)
-        self._text_col = QColor(tk["text_primary"])
-        self._sub_col = QColor(tk["text_secondary"])
+        self._accent = QColor(SEMANTIC_HIGH if theme.is_dark else theme.accent)
+        self._track = QColor(255, 255, 255, 26) if theme.is_dark else QColor(20, 24, 33, 26)
+        self._text_col = QColor(theme.text_primary)
+        self._sub_col = QColor(theme.text_secondary)
         self.update()
 
     def set_state(self, remaining_sec: int, total_sec: int, mode_label: str) -> None:
@@ -58,21 +56,21 @@ class PomodoroRingWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(14, 14, self.width() - 28, self.height() - 28)
 
-        p.setPen(QPen(self._track, 6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(self._track, 5.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawEllipse(rect)
 
-        p.setPen(QPen(self._accent, 6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(self._accent, 5.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         span = int(-360 * 16 * max(0.0, min(1.0, self._progress)))
         p.drawArc(rect, 90 * 16, span)
 
-        f_time = QFont("Segoe UI Variable", 28)
+        f_time = QFont("Segoe UI", 28)
         f_time.setPixelSize(34)
         f_time.setBold(True)
         p.setFont(f_time)
         p.setPen(self._text_col)
         p.drawText(rect.adjusted(0, -10, 0, -10), Qt.AlignmentFlag.AlignCenter, self._time_text)
 
-        f_mode = QFont("Segoe UI Variable", 12)
+        f_mode = QFont("Segoe UI", 12)
         f_mode.setPixelSize(12)
         p.setFont(f_mode)
         p.setPen(self._sub_col)
@@ -130,6 +128,8 @@ class PomodoroTab(QWidget):
         ctrl_row = QHBoxLayout()
         self.btn_toggle = QPushButton("Iniciar")
         self.btn_toggle.setObjectName("AccentBtn")
+        self.btn_toggle.setFixedHeight(34)
+        self.btn_toggle.setStyleSheet("border-radius: 17px;")
         self.btn_toggle.clicked.connect(self.pomo.toggle_start_pause)
         btn_reset = QPushButton("Reiniciar")
         btn_reset.clicked.connect(self.pomo.reset)

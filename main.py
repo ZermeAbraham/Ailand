@@ -36,7 +36,7 @@ from app.config import (
 )
 from app.icons import draw_icon_pixmap
 from app.storage import StorageManager
-from app.theme_tokens import build_qss
+from app.themes import build_stylesheet
 from app.ui.island_window import GlobalHotkeyFilter, IslandWindow
 
 
@@ -362,7 +362,7 @@ def main() -> int:
     act_quit.triggered.connect(_quit_app)
 
     def _restyle_tray_menus(_theme=None) -> None:
-        qss = build_qss(island._effective_theme(), "window", island._font_scale)
+        qss = build_stylesheet(island._effective_theme(), island._font_scale)
         menu.setStyleSheet(qss)
         disp_menu.setStyleSheet(qss)
 

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand v4.3.0."""
+"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand v4.3.1."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_data_files
@@ -14,6 +14,7 @@ hidden_imports = sorted(
         winrt_imports
         + [
             "zoneinfo",
+            "app.ui.design_widgets",
             "app.ui.minimal_hub",
             "app.ui.weather_tab",
             "app.ui.clipboard_tab",

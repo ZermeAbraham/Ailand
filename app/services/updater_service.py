@@ -11,7 +11,9 @@ import re
 import subprocess
 import sys
 import threading
+import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -22,6 +24,53 @@ from app.config import APP_VERSION, GITHUB_RELEASES_API, GITHUB_REPO, UPDATES_DI
 from app.http_client import HttpClientError, http_get_bytes, http_get_json
 
 log = logging.getLogger("ailand.updater")
+
+_ALLOWED_UPDATE_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
+
+
+def _validate_github_https_url(url: str) -> bool:
+    """Valida que la URL use HTTPS y pertenezca estrictamente a dominios oficiales de GitHub."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in _ALLOWED_UPDATE_HOSTS
+
+
+def _validate_zip_archive_safe(zip_path: Path) -> tuple[bool, str]:
+    """Verifica que el ZIP no contenga rutas absolutas, traversal ('..') ni symlinks peligrosos."""
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                name = info.filename.replace("\\", "/")
+                if not name or name.startswith("/") or "\x00" in name:
+                    return False, f"Entrada ZIP inválida: {info.filename}"
+                # Detectar prefijos de unidad Windows (ej. C:/...)
+                if len(name) >= 2 and name[1] == ":" and name[0].isalpha():
+                    return False, f"Ruta absoluta en ZIP: {info.filename}"
+                parts = [p for p in name.split("/") if p]
+                if ".." in parts:
+                    return False, f"Path traversal detectado en ZIP: {info.filename}"
+                # Bloquear enlaces simbólicos Unix empaquetados (S_IFLNK = 0o120000)
+                unix_mode = (info.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    return False, f"Enlace simbólico no permitido en ZIP: {info.filename}"
+        return True, ""
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        return False, f"Archivo ZIP corrupto o ilegible: {exc}"
 
 
 @dataclass
@@ -297,6 +346,10 @@ class UpdaterService(QObject):
         try:
             if not info.sha256_url:
                 raise RuntimeError("El release no incluye archivo SHA-256; actualización cancelada.")
+            if not _validate_github_https_url(info.download_url):
+                raise RuntimeError("URL de descarga no permitida (se requiere HTTPS oficial de GitHub).")
+            if not _validate_github_https_url(info.sha256_url):
+                raise RuntimeError("URL de hash SHA-256 no permitida (se requiere HTTPS oficial de GitHub).")
 
             UPDATES_DIR.mkdir(parents=True, exist_ok=True)
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", info.asset_name or "Ailand.exe")
@@ -309,6 +362,10 @@ class UpdaterService(QObject):
             )
             self.download_progress.emit(0)
             with urllib.request.urlopen(req, timeout=45.0) as resp:
+                get_url = getattr(resp, "geturl", None)
+                final_url = str((get_url() if callable(get_url) else None) or info.download_url)
+                if not _validate_github_https_url(final_url):
+                    raise RuntimeError("Redirección de descarga fuera de GitHub HTTPS; cancelado.")
                 total = int(resp.headers.get("Content-Length") or 0)
                 read_bytes = 0
                 last_pct = -1
@@ -338,6 +395,11 @@ class UpdaterService(QObject):
             sha_txt = raw_sha.decode("utf-8", errors="ignore")
             if not _verify_sha256_text(tmp_dest, sha_txt, expected_filename=info.asset_name):
                 raise RuntimeError("El SHA-256 no corresponde al archivo exacto; instalación cancelada.")
+
+            if tmp_dest.suffix.lower() == ".zip":
+                zip_ok, zip_err = _validate_zip_archive_safe(tmp_dest)
+                if not zip_ok:
+                    raise RuntimeError(zip_err)
 
             if dest.exists():
                 dest.unlink()
@@ -404,6 +466,10 @@ class UpdaterService(QObject):
             return True, "Aplicando actualización y reiniciando Ailand..."
 
         if src.suffix.lower() == ".zip":
+            zip_ok, zip_err = _validate_zip_archive_safe(src)
+            if not zip_ok:
+                return False, zip_err
+
             def _ps_q(p: Path) -> str:
                 return str(p).replace("'", "''")
 

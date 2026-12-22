@@ -1,4 +1,4 @@
-"""Interfaz Minimalista ultra-compacta (428x162) sin reducir fuentes y adaptativa si no hay música."""
+"""Interfaz Minimalista limpia (524x188) con Inicio estilo OLED/Glass sin cajas y aura reactiva del álbum."""
 
 from __future__ import annotations
 
@@ -10,13 +10,11 @@ from typing import Callable, Optional
 from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -32,8 +30,8 @@ from app.services.media_service import MediaSnapshot
 from app.services.pomodoro_service import PomodoroService
 from app.services.shelf_ocr_service import ShelfItem, ShelfOcrService
 from app.storage import StorageManager
-from app.theme_tokens import resolve_tokens
-from app.themes import THEMES, ThemeSpec, build_stylesheet
+from app.themes import SEMANTIC_PROGRESS, THEMES, ThemeSpec, accent_foreground_color, build_stylesheet
+from app.ui.design_widgets import ElidedLabel, MinimalCheckBox, make_hairline_sep
 from app.ui.mascot import MascotWidget
 from app.ui.motion import SlidingNavCapsule, fade_widget, spring_drop_pop
 from app.ui.shelf_tab import _DraggableShelfCard, _fmt_size
@@ -72,6 +70,90 @@ def _round_tile_pixmap(px: QPixmap, size: int, radius: int = 10) -> QPixmap:
     p.drawPixmap((size - scaled.width()) // 2, (size - scaled.height()) // 2, scaled)
     p.end()
     return out
+
+
+class _AuraCoverWidget(QWidget):
+    """Portada redondeada con halo radial difuminado reactivo al color del álbum (puro QPainter, 0% CPU en reposo)."""
+
+    def __init__(self, cover_size: int = 80, glow_pad: int = 12, radius: int = 12, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._cover_size = int(cover_size)
+        self._glow_pad = int(glow_pad)
+        self._radius = int(radius)
+        total = self._cover_size + self._glow_pad * 2
+        self.setFixedSize(total, total)
+        self._pixmap: Optional[QPixmap] = None
+        self._primary = QColor("#C084FC")
+        self._secondary = QColor("#38BDF8")
+        self._is_dark = True
+
+    def setPixmap(self, px: Optional[QPixmap]) -> None:
+        self._pixmap = px if (px is not None and not px.isNull()) else None
+        self.update()
+
+    def set_aura_colors(self, primary: QColor, secondary: Optional[QColor] = None, is_dark: Optional[bool] = None) -> None:
+        if primary.isValid():
+            self._primary = QColor(primary)
+        if secondary is not None and secondary.isValid():
+            self._secondary = QColor(secondary)
+        else:
+            self._secondary = QColor(self._primary).darker(125)
+        if is_dark is not None:
+            self._is_dark = bool(is_dark)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        pad = float(self._glow_pad)
+        sz = float(self._cover_size)
+        cover_rect = QRectF(pad, pad, sz, sz)
+        center = cover_rect.center()
+
+        # Halo radial suave detrás de la carátula con el color del álbum
+        c1 = self._primary
+        c2 = self._secondary
+        outer_alpha = 114 if self._is_dark else 48
+        mid_alpha = 48 if self._is_dark else 20
+        glow1 = QRadialGradient(center, sz * 0.5 + pad * 0.96)
+        glow1.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), outer_alpha))
+        glow1.setColorAt(0.58, QColor(c1.red(), c1.green(), c1.blue(), mid_alpha))
+        glow1.setColorAt(1.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.fillRect(self.rect(), glow1)
+
+        sec_center = QPointF(center.x() + sz * 0.14, center.y() + sz * 0.16)
+        glow2 = QRadialGradient(sec_center, sz * 0.48 + pad * 0.75)
+        glow2.setColorAt(0.0, QColor(c2.red(), c2.green(), c2.blue(), 44 if self._is_dark else 20))
+        glow2.setColorAt(1.0, QColor(c2.red(), c2.green(), c2.blue(), 0))
+        p.fillRect(self.rect(), glow2)
+
+        # Portada redondeada
+        clip = QPainterPath()
+        clip.addRoundedRect(cover_rect, float(self._radius), float(self._radius))
+        p.save()
+        p.setClipPath(clip)
+        if self._pixmap is not None and not self._pixmap.isNull():
+            px_w = self._pixmap.width() / max(1.0, self._pixmap.devicePixelRatio())
+            px_h = self._pixmap.height() / max(1.0, self._pixmap.devicePixelRatio())
+            dx = cover_rect.left() + (sz - px_w) * 0.5
+            dy = cover_rect.top() + (sz - px_h) * 0.5
+            p.drawPixmap(QPointF(dx, dy), self._pixmap)
+        else:
+            bg = QColor(255, 255, 255, 16) if self._is_dark else QColor(20, 24, 33, 18)
+            p.fillRect(cover_rect, bg)
+            ico = draw_icon_pixmap("music", size=28, color=c1.name())
+            p.drawPixmap(int(center.x() - 14), int(center.y() - 14), ico)
+        p.restore()
+
+        # Borde hairline sutil sobre la carátula
+        rim = QColor(255, 255, 255, 22) if self._is_dark else QColor(20, 24, 33, 24)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(rim, 1.0))
+        p.drawRoundedRect(cover_rect.adjusted(0.5, 0.5, -0.5, -0.5), float(self._radius), float(self._radius))
+        p.end()
 
 
 class _MinimalDropOverlay(QWidget):
@@ -181,7 +263,6 @@ class _MinimalDropOverlay(QWidget):
         acc = self._accent
 
         if self._drag_active:
-            # Fondo más oscuro redondeado iluminado por el foco de color donde pasa el archivo
             p.fillRect(rect, QColor(6, 9, 16, 178))
             spot = self._smooth_pos if self._smooth_pos.x() >= 0 else rect.center()
             sx = max(rect.left(), min(rect.right(), spot.x()))
@@ -197,7 +278,6 @@ class _MinimalDropOverlay(QWidget):
             p.drawPixmap(int(rect.center().x() - 12), int(rect.center().y() - 12), ico)
 
         elif self._burst_active:
-            # Solo onda expansiva luminosa al soltar (sin mensaje ni insignia)
             t = self._burst_progress
             k = spring_drop_pop(t)
             fade = max(0.0, 1.0 - t)
@@ -326,7 +406,7 @@ class _ShelfPageContainer(QWidget):
 
 
 class MinimalHubWidget(QWidget):
-    """Hub ultra-compacto (428x162) con tipografía legible, Estante inteligente y vista Inicio adaptativa."""
+    """Hub minimalista (524x188) con vista Inicio limpia sin tarjetas encajonadas y aura reactiva del álbum."""
 
     SUBTABS = ("home", "music", "todos", "shelf")
 
@@ -373,6 +453,7 @@ class MinimalHubWidget(QWidget):
         self._current_subtab = "home"
         self._duration_ms = 0
         self._seeking = False
+        self._h_seeking = False
         self._last_art_key: Optional[int] = None
         self._current_art: Optional[QImage] = None
         self._drag_active = False
@@ -382,20 +463,24 @@ class MinimalHubWidget(QWidget):
         self._pomodoro_enabled = True
         self._shelf_enabled = True
         self._weather_enabled = True
+        self._aura_primary = QColor("#C084FC")
+        self._aura_secondary = QColor("#38BDF8")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 6, 10, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(16, 10, 16, 12)
+        root.setSpacing(8)
 
-        # ── Micro barra superior limpia (4 pestañas + 4 acciones) ────────────
+        # ── Barra superior minimalista (texto + punto activo + 4 iconos limpios) ──
         nav_row = QHBoxLayout()
-        nav_row.setSpacing(4)
+        nav_row.setContentsMargins(4, 0, 2, 0)
+        nav_row.setSpacing(6)
 
         self.nav_capsule = SlidingNavCapsule()
+        self.nav_capsule.set_indicator_style("dot")
         self.nav_capsule.setFixedHeight(28)
         cap = QHBoxLayout(self.nav_capsule)
-        cap.setContentsMargins(3, 3, 3, 3)
-        cap.setSpacing(2)
+        cap.setContentsMargins(0, 0, 0, 0)
+        cap.setSpacing(14)
 
         self._nav_btns: dict[str, QPushButton] = {}
         for tid, lbl in (
@@ -406,35 +491,41 @@ class MinimalHubWidget(QWidget):
         ):
             b = QPushButton(lbl)
             b.setObjectName("NavBtn")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setProperty("active", tid == "home")
             b.clicked.connect(lambda _=False, t=tid: self.switch_subtab(t))
             self._nav_btns[tid] = b
             cap.addWidget(b)
         self._nav_btns["shelf"].setVisible(False)
+        cap.addStretch()
         self.nav_capsule.set_active_button(self._nav_btns["home"], animate=False)
         nav_row.addWidget(self.nav_capsule, 1)
 
         self.btn_gem = QPushButton()
-        self.btn_gem.setObjectName("GhostBtn")
-        self.btn_gem.setFixedSize(24, 24)
+        self.btn_gem.setObjectName("TopIconBtn")
+        self.btn_gem.setFixedSize(26, 26)
+        self.btn_gem.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_gem.setToolTip("Consulta rápida / Conversor (Ctrl+Alt+Espacio)")
         self.btn_gem.clicked.connect(on_open_quick_gemini)
 
         self.btn_orb = QPushButton()
-        self.btn_orb.setObjectName("GhostBtn")
-        self.btn_orb.setFixedSize(24, 24)
+        self.btn_orb.setObjectName("TopIconBtn")
+        self.btn_orb.setFixedSize(26, 26)
+        self.btn_orb.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_orb.setToolTip("Modo Bolita (Ctrl+Alt+S)")
         self.btn_orb.clicked.connect(on_enter_orb)
 
         self.btn_cfg = QPushButton()
-        self.btn_cfg.setObjectName("GhostBtn")
-        self.btn_cfg.setFixedSize(24, 24)
+        self.btn_cfg.setObjectName("TopIconBtn")
+        self.btn_cfg.setFixedSize(26, 26)
+        self.btn_cfg.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cfg.setToolTip("Abrir Configuración")
         self.btn_cfg.clicked.connect(on_open_settings)
 
         self.btn_full = QPushButton()
-        self.btn_full.setObjectName("GhostBtn")
-        self.btn_full.setFixedSize(24, 24)
+        self.btn_full.setObjectName("TopIconBtn")
+        self.btn_full.setFixedSize(26, 26)
+        self.btn_full.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_full.setToolTip("Cambiar a Interfaz Completa (Ctrl+Alt+V)")
         self.btn_full.clicked.connect(on_toggle_ui_mode)
 
@@ -442,7 +533,7 @@ class MinimalHubWidget(QWidget):
             nav_row.addWidget(b)
         root.addLayout(nav_row)
 
-        # ── Stack minimalista (5 sub-vistas: Estante inteligente dinámico) ───
+        # ── Stack minimalista (4 sub-vistas: Estante inteligente dinámico) ───
         self.stack = QStackedWidget()
         self._sub_indices: dict[str, int] = {}
 
@@ -453,109 +544,150 @@ class MinimalHubWidget(QWidget):
 
         root.addWidget(self.stack, 1)
 
+    @staticmethod
+    def _make_home_divider() -> QWidget:
+        wrap = QWidget()
+        wrap.setFixedWidth(1)
+        vl = QVBoxLayout(wrap)
+        vl.setContentsMargins(0, 12, 0, 12)
+        vl.setSpacing(0)
+        line = QFrame()
+        line.setObjectName("HomeDivider")
+        line.setFixedWidth(1)
+        vl.addWidget(line, 1)
+        return wrap
+
     def _build_home_page(self, on_play, on_prev, on_next, on_gem) -> None:
         self.home_stack = QStackedWidget()
 
-        # Vista 0: Con música activa (2 zonas planas separadas por espacio + divisor vertical 1px)
+        # ── Vista 0: Con música activa (sin tarjetas encajonadas, 1 divisor sutil) ──
         w_music = QWidget()
         hm = QHBoxLayout(w_music)
-        hm.setContentsMargins(2, 2, 2, 2)
-        hm.setSpacing(10)
+        hm.setContentsMargins(0, 2, 0, 2)
+        hm.setSpacing(12)
 
-        m_card = QWidget()
-        ml = QHBoxLayout(m_card)
-        ml.setContentsMargins(6, 4, 6, 4)
+        # Bloque izquierdo: Portada con aura + Título/Artista/Progreso/Controles
+        left_pane = QWidget()
+        ml = QHBoxLayout(left_pane)
+        ml.setContentsMargins(0, 0, 4, 0)
         ml.setSpacing(10)
 
-        self.h_cover = QLabel()
-        self.h_cover.setFixedSize(56, 56)
-        self.h_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.h_cover = _AuraCoverWidget(cover_size=80, glow_pad=12, radius=12)
         if self._on_focus_media_app is not None:
             self.h_cover.setCursor(Qt.CursorShape.PointingHandCursor)
             self.h_cover.setToolTip("Clic para enfocar app de música")
             self.h_cover.installEventFilter(self)
-        ml.addWidget(self.h_cover)
+        ml.addWidget(self.h_cover, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        info = QVBoxLayout()
+        info.setContentsMargins(0, 2, 0, 2)
+        info.setSpacing(2)
+        info.addStretch()
+
+        self.h_title = QLabel("Sin reproducción")
+        self.h_title.setObjectName("HomeSongTitle")
+        self.h_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.h_title.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.h_title.setToolTip("Abrir pestaña de música")
+        self.h_title.installEventFilter(self)
+
+        self.h_artist = QLabel("Spotify / Navegador")
+        self.h_artist.setObjectName("HomeSongArtist")
+        self.h_artist.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.h_artist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.h_artist.installEventFilter(self)
+
+        self.h_slider = QSlider(Qt.Orientation.Horizontal)
+        self.h_slider.setObjectName("HomeProgressSlider")
+        self.h_slider.setRange(0, 1000)
+        self.h_slider.setFixedHeight(14)
+        self.h_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.h_slider.sliderPressed.connect(lambda: setattr(self, "_h_seeking", True))
+        self.h_slider.sliderReleased.connect(self._on_home_seek_released)
 
         ctrl = QHBoxLayout()
-        ctrl.setSpacing(4)
+        ctrl.setContentsMargins(0, 2, 0, 0)
+        ctrl.setSpacing(10)
         self.h_prev = QPushButton()
-        self.h_prev.setObjectName("GhostBtn")
-        self.h_prev.setFixedSize(22, 22)
+        self.h_prev.setObjectName("HomeMediaIconBtn")
+        self.h_prev.setFixedSize(26, 26)
+        self.h_prev.setCursor(Qt.CursorShape.PointingHandCursor)
         self.h_prev.clicked.connect(on_prev)
+
         self.h_play = QPushButton()
-        self.h_play.setObjectName("AccentBtn")
-        self.h_play.setFixedSize(26, 26)
-        self.h_play.setStyleSheet("padding: 0px; border-radius: 13px;")
+        self.h_play.setObjectName("HomePlayBtn")
+        self.h_play.setFixedSize(34, 34)
+        self.h_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.h_play.clicked.connect(on_play)
+
         self.h_next = QPushButton()
-        self.h_next.setObjectName("GhostBtn")
-        self.h_next.setFixedSize(22, 22)
+        self.h_next.setObjectName("HomeMediaIconBtn")
+        self.h_next.setFixedSize(26, 26)
+        self.h_next.setCursor(Qt.CursorShape.PointingHandCursor)
         self.h_next.clicked.connect(on_next)
+
         ctrl.addWidget(self.h_prev)
         ctrl.addWidget(self.h_play)
         ctrl.addWidget(self.h_next)
         ctrl.addStretch()
 
-        info = QVBoxLayout()
-        info.setSpacing(3)
-        info.addStretch()
-        self.h_title = QLabel("Sin reproducción")
-        self.h_title.setObjectName("TitleMd")
-        self.h_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.h_title.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.h_title.setToolTip("Abrir pestaña de música")
-        self.h_title.installEventFilter(self)
-        self.h_artist = QLabel("Spotify / Navegador")
-        self.h_artist.setObjectName("Muted")
-        self.h_artist.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.h_artist.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.h_artist.installEventFilter(self)
-
-        self.h_progress = QProgressBar()
-        self.h_progress.setRange(0, 1000)
-        self.h_progress.setValue(0)
-        self.h_progress.setTextVisible(False)
-        self.h_progress.setFixedHeight(3)
-        self.h_progress.setStyleSheet(
-            "QProgressBar { background: rgba(255,255,255,34); border: none; border-radius: 1.5px; }"
-            "QProgressBar::chunk { background: #FFFFFF; border-radius: 1.5px; }"
-        )
-
         info.addWidget(self.h_title)
         info.addWidget(self.h_artist)
-        info.addWidget(self.h_progress)
+        info.addSpacing(7)
+        info.addWidget(self.h_slider)
+        info.addSpacing(7)
         info.addLayout(ctrl)
         info.addStretch()
         ml.addLayout(info, 1)
-        hm.addWidget(m_card, 3)
+        hm.addWidget(left_pane, 17)
 
-        v_div = QFrame()
-        v_div.setObjectName("Divider")
-        v_div.setFixedWidth(1)
-        hm.addWidget(v_div)
+        # Divisor vertical sutil
+        hm.addWidget(self._make_home_divider())
 
-        r_card = QWidget()
-        rl = QVBoxLayout(r_card)
-        rl.setContentsMargins(6, 4, 6, 4)
-        rl.setSpacing(6)
+        # Bloque derecho: Clima limpio + cápsula notificaciones + cápsula tareas
+        right_pane = QWidget()
+        rl = QVBoxLayout(right_pane)
+        rl.setContentsMargins(4, 4, 2, 4)
+        rl.setSpacing(10)
+        rl.addStretch()
+
         top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+
+        self.h_weather_box = QWidget()
+        self.h_weather_box.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.h_weather_box.setToolTip("Ver pronóstico completo")
+        self.h_weather_box.installEventFilter(self)
+        wb_lay = QHBoxLayout(self.h_weather_box)
+        wb_lay.setContentsMargins(0, 0, 0, 0)
+        wb_lay.setSpacing(7)
         self.h_w_icon = QLabel()
-        self.h_w_icon.setFixedSize(18, 18)
+        self.h_w_icon.setFixedSize(22, 22)
+        self.h_w_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.h_w_temp = QLabel("--°")
-        self.h_w_temp.setStyleSheet("font-size: 18px; font-weight: 700; background: transparent;")
-        self.btn_h_notifs = QPushButton("0")
-        self.btn_h_notifs.setObjectName("ChipBtn")
-        self.btn_h_notifs.setFixedHeight(22)
+        self.h_w_temp.setObjectName("HomeWeatherTemp")
+        wb_lay.addWidget(self.h_w_icon)
+        wb_lay.addWidget(self.h_w_temp)
+
+        self.btn_h_notifs = QPushButton(" 0")
+        self.btn_h_notifs.setObjectName("HomePillBtn")
+        self.btn_h_notifs.setFixedHeight(28)
+        self.btn_h_notifs.setMinimumWidth(52)
+        self.btn_h_notifs.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_h_notifs.setToolTip("Notificaciones")
         self.btn_h_notifs.clicked.connect(lambda: self._on_open_full_tab("notifications"))
-        top.addWidget(self.h_w_icon)
-        top.addWidget(self.h_w_temp)
+
+        top.addWidget(self.h_weather_box)
         top.addStretch()
         top.addWidget(self.btn_h_notifs)
         rl.addLayout(top)
-        self.btn_h_event = QPushButton("0 tareas")
-        self.btn_h_event.setObjectName("ChipBtn")
-        self.btn_h_event.setFixedHeight(24)
+
+        self.btn_h_event = QPushButton("Sin tareas pendientes")
+        self.btn_h_event.setObjectName("HomeTaskPill")
+        self.btn_h_event.setFixedHeight(30)
+        self.btn_h_event.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_h_event.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.btn_h_event.clicked.connect(lambda: self.switch_subtab("todos"))
         rl.addWidget(self.btn_h_event)
 
@@ -571,33 +703,35 @@ class MinimalHubWidget(QWidget):
         self.btn_h_clip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.btn_h_clip.clicked.connect(self._handle_copy_recent_clip)
         self.btn_h_clip_x = QPushButton("×")
-        self.btn_h_clip_x.setObjectName("GhostBtn")
+        self.btn_h_clip_x.setObjectName("TopIconBtn")
         self.btn_h_clip_x.setFixedSize(18, 18)
         self.btn_h_clip_x.clicked.connect(self._handle_dismiss_recent_clip)
         hcl.addWidget(self.btn_h_clip, 1)
         hcl.addWidget(self.btn_h_clip_x)
         rl.addWidget(self.h_clip_row)
-        hm.addWidget(r_card, 2)
+
+        rl.addStretch()
+        hm.addWidget(right_pane, 11)
         self.home_stack.addWidget(w_music)
 
-        # Vista 1: Sin música (reloj + clima + resumen útil + acciones rápidas)
+        # ── Vista 1: Sin música (mismo lenguaje minimalista sin cajas encajonadas) ──
         w_idle = QWidget()
         hi = QHBoxLayout(w_idle)
-        hi.setContentsMargins(0, 0, 0, 0)
-        hi.setSpacing(8)
+        hi.setContentsMargins(4, 2, 2, 2)
+        hi.setSpacing(12)
 
-        c_card = QFrame()
-        c_card.setObjectName("Card")
-        cl = QVBoxLayout(c_card)
-        cl.setContentsMargins(12, 8, 12, 8)
-        cl.setSpacing(3)
+        c_pane = QWidget()
+        cl = QVBoxLayout(c_pane)
+        cl.setContentsMargins(2, 4, 4, 4)
+        cl.setSpacing(4)
+
         top_i = QHBoxLayout()
         self.i_clock = QLabel(datetime.now().strftime("%H:%M"))
-        self.i_clock.setStyleSheet("font-size: 22px; font-weight: 700;")
+        self.i_clock.setObjectName("HomeIdleClock")
         self.i_w_icon = QLabel()
         self.i_w_icon.setFixedSize(20, 20)
         self.i_w_temp = QLabel("--°")
-        self.i_w_temp.setObjectName("TitleMd")
+        self.i_w_temp.setObjectName("HomeIdleTemp")
         top_i.addWidget(self.i_clock)
         top_i.addStretch()
         top_i.addWidget(self.i_w_icon)
@@ -605,12 +739,12 @@ class MinimalHubWidget(QWidget):
         cl.addLayout(top_i)
 
         self.i_tasks_lbl = QLabel("0 tareas pendientes")
-        self.i_tasks_lbl.setObjectName("Subtitle")
+        self.i_tasks_lbl.setObjectName("HomeSongArtist")
 
         idle_mid = QHBoxLayout()
         idle_mid.setContentsMargins(0, 0, 0, 0)
-        idle_mid.setSpacing(6)
-        self.mascot = MascotWidget(next(iter(THEMES.values())), size=48, robot_name=self._robot_name, parent=c_card)
+        idle_mid.setSpacing(8)
+        self.mascot = MascotWidget(next(iter(THEMES.values())), size=48, robot_name=self._robot_name, parent=c_pane)
         self.mascot.clicked.connect(self._on_mascot_clicked)
         idle_mid.addWidget(self.mascot)
         idle_mid.addWidget(self.i_tasks_lbl, 1)
@@ -618,11 +752,11 @@ class MinimalHubWidget(QWidget):
 
         # Banner efímero de Portapapeles Reciente en Inicio minimalista (5 min)
         self.i_clip_bar = QFrame()
-        self.i_clip_bar.setObjectName("CardAlt")
+        self.i_clip_bar.setObjectName("HomeClipBar")
         self.i_clip_bar.setFixedHeight(26)
         self.i_clip_bar.setVisible(False)
         icl = QHBoxLayout(self.i_clip_bar)
-        icl.setContentsMargins(6, 2, 4, 2)
+        icl.setContentsMargins(8, 2, 5, 2)
         icl.setSpacing(4)
         self.btn_i_clip = QPushButton("Copiado recientemente")
         self.btn_i_clip.setObjectName("MiniClipLink")
@@ -643,84 +777,110 @@ class MinimalHubWidget(QWidget):
         icl.addWidget(self.btn_i_clip_shelf)
         icl.addWidget(self.btn_i_clip_x)
         cl.addWidget(self.i_clip_bar)
-        hi.addWidget(c_card, 3)
+        hi.addWidget(c_pane, 17)
 
-        self.a_card = QFrame()
-        self.a_card.setObjectName("Card")
+        hi.addWidget(self._make_home_divider())
+
+        self.a_card = QWidget()
         al = QVBoxLayout(self.a_card)
-        al.setContentsMargins(10, 8, 10, 8)
-        al.setSpacing(6)
+        al.setContentsMargins(4, 4, 2, 4)
+        al.setSpacing(8)
+        al.addStretch()
+
         self.b_gem = QPushButton("Gemini")
-        self.b_gem.setObjectName("AccentBtn")
+        self.b_gem.setObjectName("HomePrimaryPill")
+        self.b_gem.setFixedHeight(32)
+        self.b_gem.setCursor(Qt.CursorShape.PointingHandCursor)
         self.b_gem.clicked.connect(on_gem)
+
         row_b = QHBoxLayout()
-        row_b.setSpacing(6)
+        row_b.setSpacing(8)
         self.btn_i_pomo = QPushButton("25:00")
-        self.btn_i_pomo.setObjectName("ChipBtn")
+        self.btn_i_pomo.setObjectName("HomePillBtn")
+        self.btn_i_pomo.setFixedHeight(30)
+        self.btn_i_pomo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_i_pomo.clicked.connect(self.pomo.toggle_start_pause)
+
         self.b_snip_idle = QPushButton("Captura")
-        self.b_snip_idle.setObjectName("ChipBtn")
+        self.b_snip_idle.setObjectName("HomePillBtn")
+        self.b_snip_idle.setFixedHeight(30)
+        self.b_snip_idle.setCursor(Qt.CursorShape.PointingHandCursor)
         if self._on_snip_region is not None:
             self.b_snip_idle.clicked.connect(self._on_snip_region)
         else:
             self.b_snip_idle.clicked.connect(lambda: self._on_open_full_tab("clipboard"))
         row_b.addWidget(self.btn_i_pomo, 1)
         row_b.addWidget(self.b_snip_idle, 1)
+
         al.addWidget(self.b_gem)
         al.addLayout(row_b)
-        hi.addWidget(self.a_card, 2)
+        al.addStretch()
+        hi.addWidget(self.a_card, 11)
         self.home_stack.addWidget(w_idle)
         self.home_stack.setCurrentIndex(1)
 
         self._sub_indices["home"] = self.stack.addWidget(self.home_stack)
 
     def _build_music_page(self, on_play, on_prev, on_next) -> None:
-        """Widget reproductor compacto unificado y monocromático."""
-        card = QWidget()
-        hl = QHBoxLayout(card)
-        hl.setContentsMargins(8, 6, 8, 6)
-        hl.setSpacing(12)
+        """Vista Música compacta sin bordes ni franjas, integrada sobre el fondo raíz con aura difusa."""
+        wrap = QWidget()
+        wrap.setAutoFillBackground(False)
+        wrap.setStyleSheet("background: transparent; border: none;")
+        hl = QHBoxLayout(wrap)
+        hl.setContentsMargins(2, 2, 6, 2)
+        hl.setSpacing(14)
 
-        self.m_cover = QLabel()
-        self.m_cover.setFixedSize(78, 78)
-        self.m_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.m_cover = _AuraCoverWidget(cover_size=88, glow_pad=10, radius=13)
         if self._on_focus_media_app is not None:
             self.m_cover.setCursor(Qt.CursorShape.PointingHandCursor)
             self.m_cover.setToolTip("Clic para enfocar app de música")
             self.m_cover.installEventFilter(self)
-        hl.addWidget(self.m_cover)
+        hl.addWidget(self.m_cover, 0, Qt.AlignmentFlag.AlignVCenter)
 
         col = QVBoxLayout()
-        col.setSpacing(4)
-        self.m_title = QLabel("Sin reproducción")
-        self.m_title.setObjectName("TitleMd")
-        self.m_artist = QLabel("Spotify / Navegador")
-        self.m_artist.setObjectName("Muted")
+        col.setContentsMargins(0, 4, 0, 4)
+        col.setSpacing(2)
+        col.addStretch()
+        self.m_title = ElidedLabel("Sin reproducción")
+        self.m_title.setObjectName("HomeSongTitle")
+        self.m_title.setAutoFillBackground(False)
+        self.m_title.setStyleSheet("background: transparent; border: none;")
+        self.m_artist = ElidedLabel("Spotify / Navegador")
+        self.m_artist.setObjectName("HomeSongArtist")
+        self.m_artist.setAutoFillBackground(False)
+        self.m_artist.setStyleSheet("background: transparent; border: none;")
         col.addWidget(self.m_title)
         col.addWidget(self.m_artist)
+        col.addSpacing(8)
 
         self.m_slider = QSlider(Qt.Orientation.Horizontal)
+        self.m_slider.setObjectName("HomeProgressSlider")
         self.m_slider.setRange(0, 1000)
+        self.m_slider.setFixedHeight(14)
+        self.m_slider.setCursor(Qt.CursorShape.PointingHandCursor)
         self.m_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
         self.m_slider.sliderReleased.connect(self._on_music_seek_released)
         col.addWidget(self.m_slider)
+        col.addSpacing(4)
 
         ctrl = QHBoxLayout()
-        ctrl.setSpacing(8)
+        ctrl.setSpacing(10)
         self.m_pos = QLabel("0:00")
         self.m_pos.setObjectName("Muted")
         self.m_prev = QPushButton()
-        self.m_prev.setObjectName("GhostBtn")
-        self.m_prev.setFixedSize(26, 26)
+        self.m_prev.setObjectName("HomeMediaIconBtn")
+        self.m_prev.setFixedSize(28, 28)
+        self.m_prev.setCursor(Qt.CursorShape.PointingHandCursor)
         self.m_prev.clicked.connect(on_prev)
         self.m_play = QPushButton()
-        self.m_play.setObjectName("AccentBtn")
-        self.m_play.setFixedSize(32, 32)
-        self.m_play.setStyleSheet("padding: 0px; border-radius: 16px;")
+        self.m_play.setObjectName("HomePlayBtnLarge")
+        self.m_play.setFixedSize(36, 36)
+        self.m_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.m_play.clicked.connect(on_play)
         self.m_next = QPushButton()
-        self.m_next.setObjectName("GhostBtn")
-        self.m_next.setFixedSize(26, 26)
+        self.m_next.setObjectName("HomeMediaIconBtn")
+        self.m_next.setFixedSize(28, 28)
+        self.m_next.setCursor(Qt.CursorShape.PointingHandCursor)
         self.m_next.clicked.connect(on_next)
         self.m_dur = QLabel("0:00")
         self.m_dur.setObjectName("Muted")
@@ -733,34 +893,49 @@ class MinimalHubWidget(QWidget):
         ctrl.addStretch()
         ctrl.addWidget(self.m_dur)
         col.addLayout(ctrl)
+        col.addStretch()
 
         hl.addLayout(col, 1)
-        self._sub_indices["music"] = self.stack.addWidget(card)
+        self._sub_indices["music"] = self.stack.addWidget(wrap)
 
     def _build_todos_page(self) -> None:
         w = QWidget()
+        w.setStyleSheet("background: transparent;")
         vl = QVBoxLayout(w)
-        vl.setContentsMargins(0, 0, 0, 0)
-        vl.setSpacing(5)
+        vl.setContentsMargins(2, 2, 2, 0)
+        vl.setSpacing(6)
 
-        add_row = QHBoxLayout()
+        input_bar = QFrame()
+        input_bar.setObjectName("UnifiedInput")
+        input_bar.setFixedHeight(36)
+        add_row = QHBoxLayout(input_bar)
+        add_row.setContentsMargins(12, 4, 5, 4)
+        add_row.setSpacing(6)
+
         self.t_in = QLineEdit()
+        self.t_in.setObjectName("InlineField")
         self.t_in.setPlaceholderText("Nueva tarea...")
         self.t_in.returnPressed.connect(self._add_todo)
-        b_add = QPushButton("Agregar")
-        b_add.setObjectName("AccentBtn")
-        b_add.clicked.connect(self._add_todo)
+
+        self.t_btn_add = QPushButton()
+        self.t_btn_add.setObjectName("MiniPlusBtn")
+        self.t_btn_add.setFixedSize(26, 26)
+        self.t_btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.t_btn_add.setToolTip("Agregar tarea")
+        self.t_btn_add.clicked.connect(self._add_todo)
+
         add_row.addWidget(self.t_in, 1)
-        add_row.addWidget(b_add)
-        vl.addLayout(add_row)
+        add_row.addWidget(self.t_btn_add)
+        vl.addWidget(input_bar)
 
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.t_cont = QWidget()
+        self.t_cont.setStyleSheet("background: transparent;")
         self.t_lay = QVBoxLayout(self.t_cont)
-        self.t_lay.setContentsMargins(0, 0, 4, 0)
-        self.t_lay.setSpacing(4)
+        self.t_lay.setContentsMargins(2, 0, 6, 4)
+        self.t_lay.setSpacing(0)
         self.t_lay.addStretch()
         sc.setWidget(self.t_cont)
         vl.addWidget(sc, 1)
@@ -825,6 +1000,16 @@ class MinimalHubWidget(QWidget):
         self._robot_name = clean
         self.mascot.set_name(clean)
 
+    def set_aura_colors(self, primary: QColor, secondary: Optional[QColor] = None) -> None:
+        if primary.isValid():
+            self._aura_primary = QColor(primary)
+        if secondary is not None and secondary.isValid():
+            self._aura_secondary = QColor(secondary)
+        is_dark = self._theme.is_dark if self._theme is not None else True
+        self.h_cover.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=is_dark)
+        if hasattr(self, 'm_cover') and isinstance(self.m_cover, _AuraCoverWidget):
+            self.m_cover.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=is_dark)
+
     def _on_mascot_clicked(self) -> None:
         if self._on_toast is not None:
             self._on_toast(self._robot_name, "¡Listo para ayudarte!")
@@ -835,6 +1020,7 @@ class MinimalHubWidget(QWidget):
         self._shelf_enabled = bool(shelf)
         self._weather_enabled = bool(weather)
 
+        self.h_weather_box.setVisible(self._weather_enabled)
         self.h_w_icon.setVisible(self._weather_enabled)
         self.h_w_temp.setVisible(self._weather_enabled)
         self.i_w_icon.setVisible(self._weather_enabled)
@@ -953,8 +1139,14 @@ class MinimalHubWidget(QWidget):
             one_line = " ".join(str(clip.get("content_text") or "").split())
             preview = one_line if len(one_line) <= 28 else (one_line[:25].rstrip() + "…")
 
-        self.btn_i_clip.setText(f"Clip: {preview}")
-        self.btn_h_clip.setText(f"Clip: {preview[:14]}{'…' if len(preview) > 14 else ''}")
+        full_i = f"Clip: {preview}"
+        w_i = max(80, (self.btn_i_clip.width() or 160) - 14)
+        self.btn_i_clip.setText(self.btn_i_clip.fontMetrics().elidedText(full_i, Qt.TextElideMode.ElideRight, w_i))
+        self.btn_i_clip.setToolTip(full_i)
+        full_h = f"Clip: {preview}"
+        w_h = max(60, (self.btn_h_clip.width() or 126) - 18)
+        self.btn_h_clip.setText(self.btn_h_clip.fontMetrics().elidedText(full_h, Qt.TextElideMode.ElideRight, w_h))
+        self.btn_h_clip.setToolTip(full_h)
         self.i_clip_bar.setVisible(True)
         self.h_clip_row.setVisible(True)
         if animate and self.isVisible() and self._current_subtab == "home":
@@ -1003,6 +1195,13 @@ class MinimalHubWidget(QWidget):
         ):
             self.switch_subtab("music")
             return True
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+            and obj is getattr(self, "h_weather_box", None)
+        ):
+            self._on_open_full_tab("weather")
+            return True
         return super().eventFilter(obj, event)
 
     def current_subtab(self) -> str:
@@ -1016,112 +1215,293 @@ class MinimalHubWidget(QWidget):
 
     @staticmethod
     def minimal_qss_overrides(theme: ThemeSpec, font_scale: float = 1.0) -> str:
-        """Overrides compactos sin bordes internos anidados y con radios concéntricos."""
-        tk = resolve_tokens(theme)
+        """Estilos minimalistas limpios para la barra superior con punto activo y la vista Inicio sin cajas."""
+        is_dark = theme.is_dark
+        nav_inactive = "rgba(255, 255, 255, 138)" if is_dark else "rgba(20, 24, 33, 140)"
+        nav_active = "#FFFFFF" if is_dark else "#141821"
+        divider_col = "rgba(255, 255, 255, 22)" if is_dark else "rgba(20, 24, 33, 24)"
+        pill_bg = "rgba(255, 255, 255, 11)" if is_dark else "rgba(20, 24, 33, 12)"
+        pill_hover = "rgba(255, 255, 255, 22)" if is_dark else "rgba(20, 24, 33, 22)"
+        play_bg = "#FFFFFF" if is_dark else "#141821"
+        play_hover = "#E8ECF4" if is_dark else "#242B3A"
+        play_fg = "#090A0E" if is_dark else "#FFFFFF"
+        slider_track = "rgba(255, 255, 255, 42)" if is_dark else "rgba(20, 24, 33, 40)"
+        slider_fill = "#FFFFFF" if is_dark else "#141821"
+        slider_knob = "#E5E9F0" if is_dark else "#141821"
+        artist_col = "rgba(255, 255, 255, 145)" if is_dark else theme.text_muted
+        task_txt = "rgba(255, 255, 255, 195)" if is_dark else theme.text_secondary
+
         return f"""
         QFrame#NavCapsule {{
             background-color: transparent;
             border: none;
+            border-radius: 0px;
         }}
         QPushButton#NavBtn {{
-            border-radius: 999px;
-            padding: 2px 8px;
-            font-size: 11px;
+            background-color: transparent;
+            border: none;
+            border-radius: 12px;
+            padding: {'2px 10px 3px 10px' if theme.is_translucent else '1px 3px 7px 3px'};
+            font-size: 13px;
+            font-weight: 500;
+            color: {nav_inactive};
+        }}
+        QPushButton#NavBtn:hover {{
+            background-color: transparent;
+            color: {nav_active};
+        }}
+        QPushButton#NavBtn[active="true"] {{
+            background-color: transparent;
+            border: none;
+            font-weight: 600;
+            color: {nav_active};
+        }}
+        QPushButton#TopIconBtn {{
+            background-color: transparent;
+            border: none;
+            border-radius: 13px;
+            padding: 0px;
+        }}
+        QPushButton#TopIconBtn:hover {{
+            background-color: {pill_bg};
+        }}
+        QFrame#HomeDivider {{
+            background-color: {divider_col};
+            border: none;
+        }}
+        QLabel#HomeSongTitle {{
+            font-size: 16px;
+            font-weight: 700;
+            color: {nav_active};
+        }}
+        QLabel#HomeSongArtist {{
+            font-size: 13px;
+            font-weight: 400;
+            color: {artist_col};
+        }}
+        QLabel#HomeWeatherTemp {{
+            font-size: 24px;
+            font-weight: 400;
+            color: {nav_active};
+        }}
+        QLabel#HomeIdleClock {{
+            font-size: 26px;
+            font-weight: 700;
+            color: {nav_active};
+        }}
+        QLabel#HomeIdleTemp {{
+            font-size: 18px;
+            font-weight: 500;
+            color: {nav_active};
+        }}
+        QSlider#HomeProgressSlider::groove:horizontal {{
+            height: 2px;
+            border-radius: 1px;
+            background: {slider_track};
+        }}
+        QSlider#HomeProgressSlider::sub-page:horizontal {{
+            height: 2px;
+            border-radius: 1px;
+            background: {slider_fill};
+        }}
+        QSlider#HomeProgressSlider::handle:horizontal {{
+            width: 8px;
+            height: 8px;
+            margin: -3px 0;
+            border-radius: 4px;
+            background: {slider_knob};
+            border: none;
+        }}
+        QPushButton#HomeMediaIconBtn {{
+            background-color: transparent;
+            border: none;
+            border-radius: 13px;
+            padding: 0px;
+        }}
+        QPushButton#HomeMediaIconBtn:hover {{
+            background-color: {pill_bg};
+        }}
+        QPushButton#HomePlayBtn {{
+            background-color: {play_bg};
+            color: {play_fg};
+            border: none;
+            border-radius: 17px;
+            padding: 0px;
+        }}
+        QPushButton#HomePlayBtn:hover {{
+            background-color: {play_hover};
+        }}
+        QPushButton#HomePlayBtnLarge {{
+            background-color: {play_bg};
+            color: {play_fg};
+            border: none;
+            border-radius: 18px;
+            padding: 0px;
+        }}
+        QPushButton#HomePlayBtnLarge:hover {{
+            background-color: {play_hover};
+        }}
+        QPushButton#MiniPlusBtn {{
+            background-color: {play_bg};
+            color: {play_fg};
+            border: none;
+            border-radius: 13px;
+            padding: 0px;
+        }}
+        QPushButton#MiniPlusBtn:hover {{
+            background-color: {play_hover};
+        }}
+        QPushButton#HomePillBtn {{
+            background-color: {'rgba(255, 255, 255, 18)' if is_dark else 'rgba(20, 24, 33, 12)'};
+            border: none;
+            border-radius: 14px;
+            padding: 2px 11px;
+            font-size: 12px;
+            font-weight: 500;
+            color: {nav_active};
+        }}
+        QPushButton#HomePillBtn:hover {{
+            background-color: {pill_hover};
+        }}
+        QPushButton#HomeTaskPill {{
+            background-color: {'rgba(255, 255, 255, 16)' if is_dark else 'rgba(20, 24, 33, 12)'};
+            border: none;
+            border-radius: 15px;
+            padding: 2px 12px;
+            font-size: 12px;
+            font-weight: 400;
+            text-align: left;
+            color: {task_txt};
+        }}
+        QPushButton#HomeTaskPill:hover {{
+            background-color: {pill_hover};
+            color: {nav_active};
+        }}
+        QPushButton#HomePrimaryPill {{
+            background-color: {play_bg};
+            color: {play_fg};
+            border: none;
+            border-radius: 16px;
+            padding: 4px 12px;
+            font-size: 12px;
+            font-weight: 700;
+        }}
+        QPushButton#HomePrimaryPill:hover {{
+            background-color: {play_hover};
+        }}
+        QFrame#HomeClipBar {{
+            background-color: {'rgba(255, 255, 255, 16)' if is_dark else 'rgba(20, 24, 33, 12)'};
+            border: none;
+            border-radius: 13px;
         }}
         QFrame#Card {{
-            border-radius: 12px;
+            border-radius: 14px;
         }}
         QFrame#CardAlt {{
             border-radius: 10px;
         }}
         QPushButton#ChipBtn {{
-            border-radius: 999px;
-            padding: 2px 8px;
+            border-radius: 9px;
+            padding: 2px 7px;
             font-size: 11px;
         }}
         QPushButton#MiniActionChip {{
-            background-color: {tk["surface_control"]};
+            background-color: {'rgba(255, 255, 255, 16)' if is_dark else 'rgba(20, 24, 33, 12)'};
             border: none;
-            border-radius: 999px;
-            padding: 1px 8px;
+            border-radius: 10px;
+            text-align: left;
+            padding: 1px 7px;
             font-size: 10px;
             font-weight: 600;
-            color: {tk["text_secondary"]};
+            color: {theme.text_secondary};
         }}
         QPushButton#MiniActionChip:hover {{
-            background-color: {tk["surface_control_hover"]};
-            color: {tk["text_primary"]};
+            background-color: {pill_hover};
+            border-color: {theme.accent};
+            color: {theme.text_primary};
         }}
         QPushButton#MiniClipLink {{
             background-color: transparent;
-            border: none;
+            border: 1px solid transparent;
             border-radius: 7px;
             padding: 1px 4px;
             font-size: 11px;
-            font-weight: 600;
+            font-weight: 500;
             text-align: left;
-            color: {tk["text_primary"]};
+            color: {theme.text_primary};
         }}
         QPushButton#MiniClipLink:hover {{
-            background-color: {tk["surface_control"]};
+            background-color: {pill_hover};
         }}
         QFrame#DesktopTile {{
-            background-color: {tk["surface_control"]};
+            background-color: {'rgba(255, 255, 255, 12)' if is_dark else theme.surface_alt};
             border: none;
             border-radius: 12px;
         }}
         QFrame#DesktopTile:hover {{
-            background-color: {tk["surface_control_hover"]};
+            background-color: {theme.surface_hover};
+            border-color: {theme.accent};
         }}
         QLabel#TileCaption {{
             font-size: 10px;
             font-weight: 600;
-            color: {tk["text_primary"]};
+            color: {theme.text_primary};
         }}
         QPushButton#TileCloseBtn {{
-            background-color: {tk["surface_inner"]};
+            background-color: {'rgba(255, 255, 255, 22)' if is_dark else 'rgba(20, 24, 33, 18)'};
             border: none;
             border-radius: 8px;
             padding: 0px;
             font-size: 11px;
             font-weight: 700;
-            color: {tk["text_secondary"]};
+            color: {theme.text_secondary};
         }}
         QPushButton#TileCloseBtn:hover {{
-            background-color: {tk["btn_primary_bg"]};
-            color: {tk["btn_primary_fg"]};
+            background-color: {theme.accent};
+            border-color: {theme.accent};
+            color: {accent_foreground_color(theme)};
         }}
         """
 
     def apply_theme(self, theme: ThemeSpec, pinned: bool = False, font_scale: float = 1.0) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
         self.setStyleSheet(
             build_stylesheet(theme, font_scale) + "\n" + self.minimal_qss_overrides(theme, font_scale)
         )
-        btn_fg = str(tk["btn_primary_fg"])
-        txt_p = str(tk["text_primary"])
-        txt_s = str(tk["text_secondary"])
-        self.drop_overlay.set_accent("#FFFFFF")
-        self.btn_gem.setIcon(get_icon("gemini", 13, txt_s))
-        self.btn_orb.setIcon(get_icon("orb", 13, txt_s))
-        self.btn_cfg.setIcon(get_icon("gear", 13, txt_s))
-        self.btn_full.setIcon(get_icon("expand_out", 13, txt_s))
-        self.btn_h_notifs.setIcon(get_icon("bell", 12, txt_s))
+        on_acc = accent_foreground_color(theme)
+        top_ico_col = "#D4D8E0" if theme.is_dark else "#4B5563"
+        play_ico_col = "#0A0A0D" if theme.is_dark else "#FFFFFF"
+        media_ico_col = "#F5F5F7" if theme.is_dark else "#141821"
+        bell_col = "#E8ECF2" if theme.is_dark else "#1F2937"
 
-        self.h_prev.setIcon(get_icon("prev", 13, txt_p))
-        self.h_next.setIcon(get_icon("next", 13, txt_p))
-        self.m_prev.setIcon(get_icon("prev", 14, txt_p))
-        self.m_next.setIcon(get_icon("next", 14, txt_p))
-        self.h_play.setIcon(get_icon("play", 13, btn_fg))
-        self.m_play.setIcon(get_icon("play", 15, btn_fg))
+        self.drop_overlay.set_accent(theme.accent)
+        self.btn_gem.setIcon(get_icon("gemini", 14, top_ico_col))
+        self.btn_orb.setIcon(get_icon("target", 14, top_ico_col))
+        self.btn_cfg.setIcon(get_icon("gear", 14, top_ico_col))
+        self.btn_full.setIcon(get_icon("expand_out", 14, top_ico_col))
+        self.btn_h_notifs.setIcon(get_icon("bell", 13, bell_col))
 
-        self.nav_capsule.set_colors(
-            "#FFFFFF",
-            is_dark=True,
-            radius=999.0,
-            indicator_mode=str(tk.get("tab_mode", "dot")),
-        )
+        self.h_prev.setIcon(get_icon("prev", 14, media_ico_col))
+        self.h_next.setIcon(get_icon("next", 14, media_ico_col))
+        self.h_play.setIcon(get_icon("play", 15, play_ico_col))
+
+        self.m_prev.setIcon(get_icon("prev", 15, media_ico_col))
+        self.m_next.setIcon(get_icon("next", 15, media_ico_col))
+        self.m_play.setIcon(get_icon("play", 16, on_acc))
+        if hasattr(self, "t_btn_add"):
+            self.t_btn_add.setIcon(get_icon("plus", 14, play_ico_col))
+
+        if not theme.is_album_aura:
+            acc_col = QColor(theme.accent)
+            self.h_cover.set_aura_colors(acc_col, acc_col.darker(135), is_dark=theme.is_dark)
+            self.m_cover.set_aura_colors(acc_col, acc_col.darker(135), is_dark=theme.is_dark)
+        else:
+            self.h_cover.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=theme.is_dark)
+            self.m_cover.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=theme.is_dark)
+
+        dot_col = "#FFFFFF" if theme.is_dark else "#141821"
+        self.nav_capsule.set_indicator_style("pill" if theme.is_translucent else "dot")
+        self.nav_capsule.set_colors(theme.accent, is_dark=theme.is_dark, radius=12.0, dot_color=dot_col)
         self.mascot.set_theme(theme)
         for b in self._nav_btns.values():
             b.style().unpolish(b)
@@ -1132,36 +1512,41 @@ class MinimalHubWidget(QWidget):
 
     def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], _lyric: str, theme: ThemeSpec) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
         has_media = snap.source != "none"
-        self.mascot.set_playing(bool(has_media and snap.is_playing), "#FFFFFF")
+        self.mascot.set_playing(bool(has_media and snap.is_playing), theme.accent)
         self.home_stack.setCurrentIndex(0 if has_media else 1)
         self.i_clock.setText(datetime.now().strftime("%H:%M"))
 
-        btn_fg = str(tk["btn_primary_fg"])
-        self.h_title.setText(self.h_title.fontMetrics().elidedText(snap.title, Qt.TextElideMode.ElideRight, 145))
-        self.h_artist.setText(
-            self.h_artist.fontMetrics().elidedText(snap.artist or snap.app_name or "Música", Qt.TextElideMode.ElideRight, 145)
-        )
-        self.m_title.setText(self.m_title.fontMetrics().elidedText(snap.title, Qt.TextElideMode.ElideRight, 260))
-        self.m_artist.setText(
-            self.m_artist.fontMetrics().elidedText(snap.artist or snap.app_name or "Música", Qt.TextElideMode.ElideRight, 260)
-        )
+        on_acc = accent_foreground_color(theme)
+        play_ico_col = "#090A0E" if theme.is_dark else "#FFFFFF"
+
+        self.h_title.setText(snap.title[:22] + ("…" if len(snap.title) > 22 else ""))
+        self.h_artist.setText((snap.artist or snap.app_name or "Música")[:24])
+        self.m_title.setText(snap.title)
+        self.m_artist.setText(snap.artist or snap.app_name or "Música")
 
         ico_name = "pause" if snap.is_playing else "play"
-        self.h_play.setIcon(get_icon(ico_name, 13, btn_fg))
-        self.m_play.setIcon(get_icon(ico_name, 15, btn_fg))
+        self.h_play.setIcon(get_icon(ico_name, 15, play_ico_col))
+        self.m_play.setIcon(get_icon(ico_name, 15, on_acc))
+
+        if theme.is_album_aura:
+            self.h_cover.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=theme.is_dark)
+            self.m_cover.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=theme.is_dark)
+        else:
+            acc = QColor(theme.accent)
+            self.h_cover.set_aura_colors(acc, acc.darker(135), is_dark=theme.is_dark)
+            self.m_cover.set_aura_colors(acc, acc.darker(135), is_dark=theme.is_dark)
 
         key = artwork.cacheKey() if (artwork is not None and not artwork.isNull()) else None
         if key != self._last_art_key or (key is None and self._current_art is not None):
             self._last_art_key = key
             self._current_art = artwork
             if artwork is not None and not artwork.isNull():
-                self.h_cover.setPixmap(_round_mini_cover(artwork, 54, 10))
-                self.m_cover.setPixmap(_round_mini_cover(artwork, 76, 12))
+                self.h_cover.setPixmap(_round_mini_cover(artwork, 80, 12))
+                self.m_cover.setPixmap(_round_mini_cover(artwork, 88, 13))
             else:
-                self.h_cover.setPixmap(get_icon("music", 22, str(tk["text_secondary"])).pixmap(22, 22))
-                self.m_cover.setPixmap(get_icon("music", 30, str(tk["text_secondary"])).pixmap(30, 30))
+                self.h_cover.setPixmap(None)
+                self.m_cover.setPixmap(None)
 
     def update_position(self, pos_ms: int, dur_ms: int) -> None:
         self._duration_ms = max(0, dur_ms)
@@ -1169,10 +1554,22 @@ class MinimalHubWidget(QWidget):
         dm, ds = divmod(max(0, dur_ms // 1000), 60)
         self.m_pos.setText(f"{pm}:{ps:02d}")
         self.m_dur.setText(f"{dm}:{ds:02d}")
-        val = max(0, min(1000, int((pos_ms / dur_ms) * 1000))) if dur_ms > 0 else 0
-        self.h_progress.setValue(val)
-        if not self._seeking:
-            self.m_slider.setValue(val)
+        if dur_ms > 0:
+            val = max(0, min(1000, int((pos_ms / dur_ms) * 1000)))
+            if not self._seeking:
+                self.m_slider.setValue(val)
+            if not self._h_seeking:
+                self.h_slider.setValue(val)
+        else:
+            if not self._seeking:
+                self.m_slider.setValue(0)
+            if not self._h_seeking:
+                self.h_slider.setValue(0)
+
+    def _on_home_seek_released(self) -> None:
+        self._h_seeking = False
+        if self._duration_ms > 0:
+            self._on_seek(int((self.h_slider.value() / 1000.0) * self._duration_ms))
 
     def _on_music_seek_released(self) -> None:
         self._seeking = False
@@ -1188,12 +1585,12 @@ class MinimalHubWidget(QWidget):
         self.h_w_temp.setText(t_txt)
         self.i_w_temp.setText(t_txt)
         ico = wmo_to_icon_name(int(weather.get("code", 0)), bool(weather.get("is_day", True)))
-        px = get_icon(ico, 19, theme.text_primary).pixmap(19, 19)
-        self.h_w_icon.setPixmap(px)
-        self.i_w_icon.setPixmap(px)
+        ico_col = "#FFFFFF" if theme.is_dark else theme.text_primary
+        self.h_w_icon.setPixmap(get_icon(ico, 21, ico_col).pixmap(21, 21))
+        self.i_w_icon.setPixmap(get_icon(ico, 19, ico_col).pixmap(19, 19))
 
     def update_notifications_count(self, unread: int) -> None:
-        self.btn_h_notifs.setText(f"{unread}")
+        self.btn_h_notifs.setText(f" {unread}")
 
     def update_pomodoro(self, rem_sec: int, _is_running: bool) -> None:
         m, s = divmod(max(0, rem_sec), 60)
@@ -1204,7 +1601,17 @@ class MinimalHubWidget(QWidget):
         pending = max(0, total - done)
         lbl = f"{pending} tarea{'s' if pending != 1 else ''} pendiente{'s' if pending != 1 else ''}"
         self.i_tasks_lbl.setText(lbl)
-        self.btn_h_event.setText(f"{pending} tareas" if pending else "Sin tareas")
+
+        pending_rows = self.storage.list_todos("pending")
+        if pending_rows:
+            first_title = " ".join(str(pending_rows[0].get("title") or "").split())
+            if len(first_title) > 16:
+                first_title = first_title[:15].rstrip() + "…"
+            self.btn_h_event.setText(f"{pending} tarea{'s' if pending != 1 else ''} • {first_title}")
+            self.btn_h_event.setToolTip(f"{lbl}: {pending_rows[0].get('title', '')}")
+        else:
+            self.btn_h_event.setText("Sin tareas pendientes")
+            self.btn_h_event.setToolTip("Abrir lista de tareas")
 
     def _add_todo(self) -> None:
         txt = self.t_in.text().strip()
@@ -1230,20 +1637,31 @@ class MinimalHubWidget(QWidget):
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.t_lay.insertWidget(0, lbl)
             return
-        del_c = self._theme.text_muted if self._theme else "#9499AD"
+        is_dark = self._theme.is_dark if self._theme else True
+        del_c = "rgba(255, 255, 255, 118)" if is_dark else "#6E778B"
+        ins = 0
         for idx, r in enumerate(rows):
+            if idx > 0:
+                sep = make_hairline_sep()
+                self.t_lay.insertWidget(ins, sep)
+                ins += 1
             row = QFrame()
             row.setObjectName("FlatRow")
+            row.setFixedHeight(36)
             hl = QHBoxLayout(row)
-            hl.setContentsMargins(8, 4, 6, 4)
-            chk = QCheckBox(r["title"][:34])
+            hl.setContentsMargins(6, 2, 4, 2)
+            hl.setSpacing(8)
+            chk = MinimalCheckBox(str(r["title"]))
+            chk.set_theme_mode(is_dark, SEMANTIC_PROGRESS)
             chk.setChecked(bool(r["completed"]))
             chk.clicked.connect(lambda _=False, tid=r["id"]: (self.storage.toggle_todo(tid), self.refresh_todos(), self._on_changed_todos()))
             b_del = QPushButton()
             b_del.setObjectName("GhostBtn")
-            b_del.setFixedSize(22, 22)
-            b_del.setIcon(get_icon("trash", 12, del_c))
+            b_del.setFixedSize(24, 24)
+            b_del.setCursor(Qt.CursorShape.PointingHandCursor)
+            b_del.setIcon(get_icon("trash", 13, del_c))
             b_del.clicked.connect(lambda _=False, tid=r["id"]: (self.storage.delete_todo(tid), self.refresh_todos(), self._on_changed_todos()))
             hl.addWidget(chk, 1)
             hl.addWidget(b_del)
-            self.t_lay.insertWidget(idx, row)
+            self.t_lay.insertWidget(ins, row)
+            ins += 1

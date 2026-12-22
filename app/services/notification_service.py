@@ -275,6 +275,15 @@ class NotificationService(QObject):
             self.access_status_label = clean
             self.access_status_changed.emit(clean)
 
+    def _safe_emit_status(self, access: Optional[str] = None, listener: Optional[tuple[str, bool]] = None) -> None:
+        try:
+            if access is not None:
+                self._raw_access_status.emit(access)
+            if listener is not None:
+                self._raw_listener_status.emit(listener[0], listener[1])
+        except RuntimeError:
+            pass
+
     # ── Hilo secundario WinRT UserNotificationListener ───────────────────────
     def _run_winrt_listener(self) -> None:
         loop = asyncio.new_event_loop()
@@ -285,9 +294,9 @@ class NotificationService(QObject):
             loop.run_until_complete(self._winrt_listener_worker())
         except Exception as exc:
             log.info("Monitor WinRT de notificaciones no disponible: %s", exc)
-            self._raw_access_status.emit("No disponible")
-            self._raw_listener_status.emit(
-                "Alertas internas activas (Bluetooth, Música y Sistema)", False
+            self._safe_emit_status(
+                access="No disponible",
+                listener=("Alertas internas activas (Bluetooth, Música y Sistema)", False),
             )
         finally:
             self._listener_loop = None
@@ -310,9 +319,9 @@ class NotificationService(QObject):
             )
         except Exception as exc:
             log.info("WinRT Notification Management no cargado: %s", exc)
-            self._raw_access_status.emit("No disponible")
-            self._raw_listener_status.emit(
-                "Alertas internas activas (Bluetooth, Música y Sistema)", False
+            self._safe_emit_status(
+                access="No disponible",
+                listener=("Alertas internas activas (Bluetooth, Música y Sistema)", False),
             )
             return
 
@@ -323,15 +332,16 @@ class NotificationService(QObject):
             status = listener.get_access_status()
 
         if status != UserNotificationListenerAccessStatus.ALLOWED:
-            self._raw_access_status.emit("Denegado")
-            self._raw_listener_status.emit(
-                "Alertas internas activas • Activa 'Acceso a notificaciones' en Windows para leer apps externas",
-                False,
+            self._safe_emit_status(
+                access="Denegado",
+                listener=("Alertas internas activas • Activa 'Acceso a notificaciones' en Windows para leer apps externas", False),
             )
             return
 
-        self._raw_access_status.emit("Concedido")
-        self._raw_listener_status.emit("Conectado al centro de notificaciones de Windows 11", True)
+        self._safe_emit_status(
+            access="Concedido",
+            listener=("Conectado al centro de notificaciones de Windows 11", True),
+        )
         loop = asyncio.get_running_loop()
         wake_ev = self._listener_wake or asyncio.Event()
         self._listener_wake = wake_ev

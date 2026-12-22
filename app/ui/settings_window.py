@@ -1,23 +1,173 @@
-"""Ventana independiente de Configuración con estética OLED Obsidian Minimal / Glass Adaptado (0 MB al cerrarla)."""
+"""Ventana independiente de Configuración (OLED Obsidian Minimal / Glass Adaptado), estilo nativo Windows 11 sin semáforos ni sidebar."""
 
 from __future__ import annotations
 
 from typing import Callable, Optional
 
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from app.config import DEFAULT_OTP_PASTE_HOTKEY
 from app.services.gemini_service import GeminiService
-from app.theme_tokens import apply_dwm_blur, build_qss, resolve_tokens
-from app.themes import ThemeSpec
+from app.themes import ThemeSpec, build_stylesheet
 from app.ui.settings_tab import SettingsTab
 from modules.display_audio import DisplayAudioManager
 
 
+def _clean_settings_qss(theme: ThemeSpec) -> str:
+    """QSS unificado minimalista (sin cian eléctrico, sin semáforos macOS y sin cajas agrupadas)."""
+    is_dark = theme.is_dark
+    seg_bg = "rgba(255, 255, 255, 16)" if is_dark else "rgba(20, 24, 33, 12)"
+    seg_active_bg = "#FFFFFF" if is_dark else "#141821"
+    seg_active_fg = "#0A0A0D" if is_dark else "#FFFFFF"
+    row_sep = "rgba(255, 255, 255, 18)" if is_dark else "rgba(20, 24, 33, 18)"
+    keycap_bg = "rgba(255, 255, 255, 18)" if is_dark else "rgba(20, 24, 33, 12)"
+    banner_bg = "rgba(255, 255, 255, 14)" if is_dark else "rgba(20, 24, 33, 10)"
+    tile_bg = "rgba(255, 255, 255, 10)" if is_dark else "rgba(20, 24, 33, 8)"
+    tile_active_bg = "rgba(255, 255, 255, 22)" if is_dark else "rgba(20, 24, 33, 18)"
+    tile_active_bdr = "#FFFFFF" if is_dark else "#141821"
+    win_btn_hover = "rgba(255, 255, 255, 22)" if is_dark else "rgba(20, 24, 33, 16)"
+
+    return f"""
+    QFrame#SettingsRootPane {{
+        background-color: transparent;
+        border: none;
+    }}
+    QLabel#MacBrandBadge {{
+        background-color: transparent;
+        border: none;
+        border-radius: 6px;
+    }}
+    QLabel#MacSidebarTitle {{
+        font-size: 13px;
+        font-weight: 700;
+        color: {theme.text_primary};
+    }}
+    QLabel#MacSidebarSub {{
+        font-size: 11px;
+        color: {theme.text_muted};
+    }}
+    QPushButton#WinCtrlBtn {{
+        background-color: transparent;
+        border: none;
+        border-radius: 8px;
+        padding: 0px;
+    }}
+    QPushButton#WinCtrlBtn:hover {{
+        background-color: {win_btn_hover};
+    }}
+    QPushButton#WinCtrlCloseBtn {{
+        background-color: transparent;
+        border: none;
+        border-radius: 8px;
+        padding: 0px;
+    }}
+    QPushButton#WinCtrlCloseBtn:hover {{
+        background-color: rgba(229, 115, 115, 68);
+    }}
+    QLabel#MacSectionHdr {{
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.7px;
+        color: {theme.text_muted};
+    }}
+    QFrame#MacGroup {{
+        background-color: transparent;
+        border: none;
+        border-radius: 0px;
+    }}
+    QFrame#SettingsRowCard {{
+        background-color: {tile_bg};
+        border: none;
+        border-radius: 12px;
+    }}
+    QFrame#MacRowSep {{
+        background-color: {row_sep};
+        border: none;
+    }}
+    QLabel#MacRowTitle {{
+        font-size: 12px;
+        font-weight: 600;
+        color: {theme.text_primary};
+    }}
+    QLabel#MacRowSub {{
+        font-size: 11px;
+        color: {theme.text_muted};
+    }}
+    QLabel#MacIconPill {{
+        background-color: {seg_bg};
+        border: none;
+        border-radius: 8px;
+    }}
+    QFrame#MacSegBox {{
+        background-color: {seg_bg};
+        border: none;
+        border-radius: 10px;
+    }}
+    QPushButton#MacSegBtn {{
+        background-color: transparent;
+        border: none;
+        border-radius: 8px;
+        padding: 4px 11px;
+        font-size: 11px;
+        font-weight: 500;
+        color: {theme.text_secondary};
+    }}
+    QPushButton#MacSegBtn:hover {{
+        color: {theme.text_primary};
+    }}
+    QPushButton#MacSegBtn[active="true"] {{
+        background-color: {seg_active_bg};
+        border: none;
+        color: {seg_active_fg};
+        font-weight: 700;
+    }}
+    QPushButton#MacThemeTile {{
+        background-color: {tile_bg};
+        border: 1.5px solid transparent;
+        border-radius: 12px;
+        padding: 0px;
+    }}
+    QPushButton#MacThemeTile:hover {{
+        background-color: {tile_active_bg};
+    }}
+    QPushButton#MacThemeTile[active="true"] {{
+        background-color: {tile_active_bg};
+        border: 1.5px solid {tile_active_bdr};
+    }}
+    QLabel#MacThemeName {{
+        font-size: 11px;
+        font-weight: 600;
+        color: {theme.text_primary};
+    }}
+    QFrame#MacBanner {{
+        background-color: {banner_bg};
+        border: none;
+        border-radius: 12px;
+    }}
+    QLabel#MacKeycap {{
+        background-color: {keycap_bg};
+        border: none;
+        border-radius: 7px;
+        padding: 3px 9px;
+        font-size: 11px;
+        font-weight: 600;
+        color: {theme.text_secondary};
+    }}
+    QComboBox {{
+        background-color: {seg_bg};
+        border: none;
+        border-radius: 9px;
+        padding: 5px 10px;
+        color: {theme.text_primary};
+        font-size: 12px;
+    }}
+    """
+
+
 class SettingsWindow(QWidget):
-    """Ventana nativa independiente de Ailand (0 MB al cerrarse)."""
+    """Ventana independiente de Configuración de Ailand alineada al tema activo (0 MB al cerrarse)."""
 
     closed = Signal()
 
@@ -95,7 +245,7 @@ class SettingsWindow(QWidget):
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self.resize(800, 560)
+        self.resize(800, 580)
 
         scr = QGuiApplication.primaryScreen()
         if scr is not None:
@@ -103,7 +253,7 @@ class SettingsWindow(QWidget):
             self.move(g.center().x() - self.width() // 2, g.center().y() - self.height() // 2)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(4, 4, 4, 4)
         outer.setSpacing(0)
 
         self.settings_tab = SettingsTab(
@@ -174,25 +324,11 @@ class SettingsWindow(QWidget):
         outer.addWidget(self.settings_tab, 1)
         self.apply_theme(theme, current_theme_id, font_scale)
 
-    def _sync_dwm_blur(self) -> None:
-        if not self.isVisible():
-            return
-        tk = resolve_tokens(self._theme)
-        try:
-            apply_dwm_blur(int(self.winId()), enable=bool(tk["backdrop_blur"]))
-        except Exception:
-            pass
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._sync_dwm_blur()
-
     def apply_theme(self, theme: ThemeSpec, active_theme_id: str, font_scale: float) -> None:
         self._theme = theme
         self._font_scale = font_scale
-        self.setStyleSheet(build_qss(theme, surface_mode="window", font_scale=font_scale))
+        self.setStyleSheet(build_stylesheet(theme, font_scale) + "\n" + _clean_settings_qss(theme))
         self.settings_tab.apply_theme(theme, active_theme_id)
-        self._sync_dwm_blur()
         self.update()
 
     def update_process_metrics(
@@ -210,7 +346,7 @@ class SettingsWindow(QWidget):
         self.settings_tab.set_update_status(text, has_update=has_update, downloading=downloading, progress=progress)
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 52:
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 54:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             return
         super().mousePressEvent(event)
@@ -233,24 +369,27 @@ class SettingsWindow(QWidget):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        tk = resolve_tokens(self._theme)
-        rad = float(tk.get("window_radius", 18))
-        r = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
-        is_glass = tk["id"] == "glass_adapted"
-        bg = QColor(18, 18, 22, 222) if is_glass else QColor(0, 0, 0, 255)
+        r = QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0)
         clip = QPainterPath()
-        clip.addRoundedRect(r, rad, rad)
-        p.fillPath(clip, bg)
-
-        if is_glass:
-            # Borde especular sutil: ligeramente más brillante arriba
-            p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, rad, rad)
-            p.setPen(QPen(QColor(255, 255, 255, 52), 1.0))
-            p.drawLine(int(rad), 1, max(int(rad) + 1, self.width() - int(rad)), 1)
+        clip.addRoundedRect(r, 18.0, 18.0)
+        t = self._theme
+        if not t.is_dark:
+            bg = QColor("#F5F5F7")
+            p.fillPath(clip, bg)
+            p.setPen(QPen(QColor(20, 24, 33, 28), 1.0))
+        elif t.is_translucent:
+            grad = QLinearGradient(r.topLeft(), r.bottomLeft())
+            grad.setColorAt(0.0, QColor(24, 24, 29, 234))
+            grad.setColorAt(1.0, QColor(14, 14, 18, 240))
+            p.fillPath(clip, grad)
+            spec = QLinearGradient(r.topLeft(), r.bottomRight())
+            spec.setColorAt(0.0, QColor(255, 255, 255, 52))
+            spec.setColorAt(0.5, QColor(255, 255, 255, 18))
+            spec.setColorAt(1.0, QColor(255, 255, 255, 32))
+            p.setPen(QPen(spec, 1.0))
         else:
-            p.setPen(QPen(QColor(255, 255, 255, 20), 1.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(r, rad, rad)
+            bg = QColor(t.window_bg)
+            p.fillPath(clip, bg)
+            p.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 18.0, 18.0)
         p.end()

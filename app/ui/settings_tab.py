@@ -1,4 +1,4 @@
-"""Panel de Configuración con navegación superior horizontal, filas planas y tokens unificados."""
+"""Panel de Configuración sobrio estilo macOS System Settings / Nusa con gestión de módulos."""
 
 from __future__ import annotations
 
@@ -38,8 +38,7 @@ from app.services.converter_service import SUPPORTED_CURRENCIES, detect_system_c
 from app.services.gemini_service import GeminiService
 from app.services.system_monitor import is_startup_enabled, set_startup_enabled
 from app.services.telemetry_service import ProcessTelemetry
-from app.theme_tokens import THEME_TOKENS, canonical_theme_id, resolve_tokens
-from app.themes import FONT_SCALE_LABELS, FONT_SCALES, ThemeSpec
+from app.themes import FONT_SCALE_LABELS, FONT_SCALES, THEMES, ThemeSpec, normalize_theme_id
 from app.ui.motion import SlidingNavCapsule
 from modules.display_audio import DisplayAudioManager, list_audio_devices, list_displays
 from modules.otp_reader import (
@@ -52,7 +51,7 @@ from modules.otp_reader import (
 
 
 class MacToggleSwitch(QAbstractButton):
-    """Interruptor monocromático minimalista (40x22): pista blanca + thumb oscuro en ON."""
+    """Interruptor animado estilo macOS/iOS (38x22) pintado con QPainter."""
 
     def __init__(self, checked: bool = False, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -62,10 +61,8 @@ class MacToggleSwitch(QAbstractButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._pos = 1.0 if self.isChecked() else 0.0
-        self._on_track = QColor("#FFFFFF")
-        self._on_thumb = QColor("#0A0A0D")
-        self._off_track = QColor(255, 255, 255, 36)
-        self._off_thumb = QColor(255, 255, 255, 184)
+        self._accent = QColor("#0A84FF")
+        self._is_dark = True
 
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(150)
@@ -94,25 +91,11 @@ class MacToggleSwitch(QAbstractButton):
         self._pos = 1.0 if checked else 0.0
         self.update()
 
-    @staticmethod
-    def _parse_rgba(val: str, fallback: QColor) -> QColor:
-        s = (val or "").strip()
-        if s.startswith("rgba(") and s.endswith(")"):
-            parts = [p.strip() for p in s[5:-1].split(",")]
-            if len(parts) == 4:
-                try:
-                    return QColor(int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]))
-                except ValueError:
-                    return fallback
-        c = QColor(s)
-        return c if c.isValid() else fallback
-
-    def apply_theme(self, theme_or_accent: object, _is_dark: bool = True) -> None:
-        tk = resolve_tokens(theme_or_accent)
-        self._on_track = self._parse_rgba(tk["switch_on_track"], QColor("#FFFFFF"))
-        self._on_thumb = self._parse_rgba(tk["switch_on_thumb"], QColor("#0A0A0D"))
-        self._off_track = self._parse_rgba(tk["switch_off_track"], QColor(255, 255, 255, 36))
-        self._off_thumb = self._parse_rgba(tk["switch_off_thumb"], QColor(255, 255, 255, 184))
+    def apply_theme(self, accent_hex: str, is_dark: bool) -> None:
+        c = QColor(accent_hex)
+        if c.isValid():
+            self._accent = c
+        self._is_dark = bool(is_dark)
         self.update()
 
     def paintEvent(self, _event) -> None:
@@ -124,27 +107,41 @@ class MacToggleSwitch(QAbstractButton):
         r = h / 2.0
         t = max(0.0, min(1.0, self._pos))
 
-        def _lerp(c0: QColor, c1: QColor) -> QColor:
-            return QColor(
-                int(c0.red() + (c1.red() - c0.red()) * t),
-                int(c0.green() + (c1.green() - c0.green()) * t),
-                int(c0.blue() + (c1.blue() - c0.blue()) * t),
-                int(c0.alpha() + (c1.alpha() - c0.alpha()) * t),
-            )
+        off_col = QColor(255, 255, 255, 38) if self._is_dark else QColor(20, 24, 33, 46)
+        on_col = QColor("#FFFFFF") if self._is_dark else QColor("#141821")
+        track = QColor(
+            int(off_col.red() + (on_col.red() - off_col.red()) * t),
+            int(off_col.green() + (on_col.green() - off_col.green()) * t),
+            int(off_col.blue() + (on_col.blue() - off_col.blue()) * t),
+            int(off_col.alpha() + (on_col.alpha() - off_col.alpha()) * t),
+        )
 
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(_lerp(self._off_track, self._on_track))
+        p.setBrush(track)
         p.drawRoundedRect(QRectF(0.0, 0.0, w, h), r, r)
 
-        knob_d = h - 6.0
-        knob_x = 3.0 + t * (w - knob_d - 6.0)
-        p.setBrush(_lerp(self._off_thumb, self._on_thumb))
-        p.drawEllipse(QRectF(knob_x, 3.0, knob_d, knob_d))
+        knob_d = h - 4.0
+        knob_x = 2.0 + t * (w - knob_d - 4.0)
+        # Thumb oscuro sobre pista blanca ON para contraste inmediato (estilo OLED minimal)
+        if self._is_dark:
+            k_off = QColor(255, 255, 255, 210)
+            k_on = QColor("#0A0A0D")
+        else:
+            k_off = QColor("#FFFFFF")
+            k_on = QColor("#FFFFFF")
+        knob_col = QColor(
+            int(k_off.red() + (k_on.red() - k_off.red()) * t),
+            int(k_off.green() + (k_on.green() - k_off.green()) * t),
+            int(k_off.blue() + (k_on.blue() - k_off.blue()) * t),
+            int(k_off.alpha() + (k_on.alpha() - k_off.alpha()) * t),
+        )
+        p.setBrush(knob_col)
+        p.drawEllipse(QRectF(knob_x, 2.0, knob_d, knob_d))
         p.end()
 
 
 class MacSegmentedControl(QFrame):
-    """Control segmentado en píldora sin bordes y opción activa blanca."""
+    """Control segmentado sobrio estilo macOS."""
 
     def __init__(
         self,
@@ -190,7 +187,7 @@ class MacSegmentedControl(QFrame):
 
 
 class MacSettingsGroup(QFrame):
-    """Grupo de filas planas sobre la superficie raíz separadas por divisores de 1px."""
+    """Grupo de ajustes estilo macOS con filas alineadas y divisores hairline."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -209,7 +206,7 @@ class MacSettingsGroup(QFrame):
     ) -> QWidget:
         if self._row_count > 0:
             sep = QFrame()
-            sep.setObjectName("Divider")
+            sep.setObjectName("MacRowSep")
             sep.setFixedHeight(1)
             self._lay.addWidget(sep)
 
@@ -223,7 +220,7 @@ class MacSettingsGroup(QFrame):
 
         txt_col = QVBoxLayout()
         txt_col.setContentsMargins(0, 0, 0, 0)
-        txt_col.setSpacing(2)
+        txt_col.setSpacing(1)
         t_lbl = QLabel(title)
         t_lbl.setObjectName("MacRowTitle")
         txt_col.addWidget(t_lbl)
@@ -242,7 +239,7 @@ class MacSettingsGroup(QFrame):
     def add_custom_row(self, widget: QWidget) -> None:
         if self._row_count > 0:
             sep = QFrame()
-            sep.setObjectName("Divider")
+            sep.setObjectName("MacRowSep")
             sep.setFixedHeight(1)
             self._lay.addWidget(sep)
         self._lay.addWidget(widget)
@@ -250,7 +247,7 @@ class MacSettingsGroup(QFrame):
 
 
 class SettingsTab(QWidget):
-    """Panel de configuración minimalista con navegación superior y filas planas."""
+    """Panel de configuración sobrio tipo macOS System Settings (con sidebar y módulos)."""
 
     _imap_test_done = Signal(bool, str)
 
@@ -331,7 +328,7 @@ class SettingsTab(QWidget):
     ) -> None:
         super().__init__(parent)
         self.gemini = gemini
-        self._current_theme_id = canonical_theme_id(current_theme_id)
+        self._current_theme_id = normalize_theme_id(current_theme_id)
         self._on_theme_selected = on_theme_selected
         self._on_clipboard_limits = on_clipboard_limits
         self._clip_limits = (int(clipboard_limits[0]), int(clipboard_limits[1]))
@@ -384,53 +381,62 @@ class SettingsTab(QWidget):
         self._seg_controls: list[MacSegmentedControl] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 14, 24, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # ── 1) Encabezado minimalista de Windows 11 (arrastrable, sin semáforos) ──
-        hdr_row = QHBoxLayout()
-        hdr_row.setContentsMargins(0, 0, 0, 2)
-        hdr_row.setSpacing(10)
+        self.content_pane = QFrame()
+        self.content_pane.setObjectName("SettingsRootPane")
+        cp = QVBoxLayout(self.content_pane)
+        cp.setContentsMargins(24, 16, 20, 14)
+        cp.setSpacing(10)
+
+        # ── Encabezado minimalista nativo de Windows 11 (sin semáforos macOS) ──
+        top_hdr = QHBoxLayout()
+        top_hdr.setContentsMargins(0, 0, 0, 0)
+        top_hdr.setSpacing(10)
 
         self.brand_ico = QLabel()
-        self.brand_ico.setFixedSize(22, 22)
+        self.brand_ico.setFixedSize(26, 26)
+        self.brand_ico.setObjectName("MacBrandBadge")
         self.brand_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hdr_row.addWidget(self.brand_ico)
-
+        b_txt = QVBoxLayout()
+        b_txt.setSpacing(0)
         b_title = QLabel("Ailand")
-        b_title.setObjectName("SettingsAppTitle")
-        b_sub = QLabel(f"v{APP_VERSION}  •  Trabajo y Gaming")
-        b_sub.setObjectName("SettingsAppSub")
-        hdr_row.addWidget(b_title)
-        hdr_row.addWidget(b_sub)
-        hdr_row.addStretch()
+        b_title.setObjectName("MacSidebarTitle")
+        b_sub = QLabel(f"v{APP_VERSION} • Configuración")
+        b_sub.setObjectName("MacSidebarSub")
+        b_txt.addWidget(b_title)
+        b_txt.addWidget(b_sub)
+        top_hdr.addWidget(self.brand_ico)
+        top_hdr.addLayout(b_txt)
+        top_hdr.addStretch()
 
+        self.btn_mac_min: Optional[QPushButton] = None
+        self.btn_mac_close: Optional[QPushButton] = None
         if on_minimize_window is not None:
-            self.btn_win_min = QPushButton()
-            self.btn_win_min.setObjectName("GhostBtn")
-            self.btn_win_min.setFixedSize(28, 28)
-            self.btn_win_min.setToolTip("Minimizar")
-            self.btn_win_min.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.btn_win_min.clicked.connect(on_minimize_window)
-            hdr_row.addWidget(self.btn_win_min)
-
+            self.btn_mac_min = QPushButton()
+            self.btn_mac_min.setObjectName("WinCtrlBtn")
+            self.btn_mac_min.setFixedSize(28, 28)
+            self.btn_mac_min.setToolTip("Minimizar")
+            self.btn_mac_min.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_mac_min.clicked.connect(on_minimize_window)
+            top_hdr.addWidget(self.btn_mac_min)
         if on_close_window is not None:
-            self.btn_win_close = QPushButton()
-            self.btn_win_close.setObjectName("GhostBtn")
-            self.btn_win_close.setFixedSize(28, 28)
-            self.btn_win_close.setToolTip("Cerrar Configuración")
-            self.btn_win_close.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.btn_win_close.clicked.connect(on_close_window)
-            hdr_row.addWidget(self.btn_win_close)
+            self.btn_mac_close = QPushButton()
+            self.btn_mac_close.setObjectName("WinCtrlCloseBtn")
+            self.btn_mac_close.setFixedSize(28, 28)
+            self.btn_mac_close.setToolTip("Cerrar Configuración")
+            self.btn_mac_close.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_mac_close.clicked.connect(on_close_window)
+            top_hdr.addWidget(self.btn_mac_close)
+        cp.addLayout(top_hdr)
 
-        root.addLayout(hdr_row)
-
-        # ── 2) Navegación superior horizontal (alineada con la barra de la isla) ──
-        self.nav_capsule = SlidingNavCapsule(self)
-        self.nav_capsule.set_indicator_mode("dot")
-        nav_lay = QHBoxLayout(self.nav_capsule)
-        nav_lay.setContentsMargins(0, 0, 0, 6)
-        nav_lay.setSpacing(6)
+        # ── Barra de pestañas horizontal unificada con la isla ──
+        self.nav_capsule = SlidingNavCapsule()
+        self.nav_capsule.setFixedHeight(30)
+        tab_lay = QHBoxLayout(self.nav_capsule)
+        tab_lay.setContentsMargins(0, 0, 0, 0)
+        tab_lay.setSpacing(14)
 
         self._nav_btns: dict[str, QPushButton] = {}
         self._section_indices: dict[str, int] = {}
@@ -439,19 +445,21 @@ class SettingsTab(QWidget):
             btn.setObjectName("NavBtn")
             btn.setProperty("active", sid == self._current_section)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setMinimumHeight(28)
             btn.clicked.connect(lambda _=False, s=sid: self.select_section(s))
             self._nav_btns[sid] = btn
-            nav_lay.addWidget(btn)
-        nav_lay.addStretch()
-        root.addWidget(self.nav_capsule)
+            tab_lay.addWidget(btn)
+        tab_lay.addStretch()
+        self.nav_capsule.set_active_button(self._nav_btns.get(self._current_section), animate=False)
+        cp.addWidget(self.nav_capsule)
 
-        top_div = QFrame()
-        top_div.setObjectName("Divider")
-        top_div.setFixedHeight(1)
-        root.addWidget(top_div)
+        hdr_sep = QFrame()
+        hdr_sep.setObjectName("MacRowSep")
+        hdr_sep.setFixedHeight(1)
+        cp.addWidget(hdr_sep)
 
-        # ── 3) Stack scrollable con las secciones ─────────────────────────────
+        self.section_title_lbl = QLabel("General")
+        self.section_title_lbl.setVisible(False)
+
         self.stack = QStackedWidget()
         self._build_general_page(
             is_notch_mode=is_notch_mode,
@@ -468,7 +476,7 @@ class SettingsTab(QWidget):
             on_game_mode_action=on_game_mode_action,
         )
         self._build_appearance_page(
-            current_theme_id=self._current_theme_id,
+            current_theme_id=current_theme_id,
             ui_mode=ui_mode,
             font_scale_key=font_scale_key,
             glass_opacity=glass_opacity,
@@ -487,15 +495,15 @@ class SettingsTab(QWidget):
         self._build_integrations_page()
         self._build_system_page()
 
-        root.addWidget(self.stack, 1)
-
-        foot_row = QHBoxLayout()
-        foot_row.setContentsMargins(2, 2, 2, 0)
+        cp.addWidget(self.stack, 1)
+        foot_sep = QFrame()
+        foot_sep.setObjectName("MacRowSep")
+        foot_sep.setFixedHeight(1)
+        cp.addWidget(foot_sep)
         foot_hint = QLabel("Configuración local")
-        foot_hint.setObjectName("SettingsAppSub")
-        foot_row.addWidget(foot_hint)
-        foot_row.addStretch()
-        root.addLayout(foot_row)
+        foot_hint.setObjectName("MacSidebarSub")
+        cp.addWidget(foot_hint)
+        root.addWidget(self.content_pane, 1)
 
         self.select_section("general")
 
@@ -515,7 +523,7 @@ class SettingsTab(QWidget):
     def _section_label(text: str) -> QLabel:
         lbl = QLabel(text.upper())
         lbl.setObjectName("MacSectionHdr")
-        lbl.setContentsMargins(4, 4, 0, 2)
+        lbl.setContentsMargins(4, 10, 0, 2)
         return lbl
 
     def _make_switch(self, initial: bool, callback: Callable[[bool], None]) -> MacToggleSwitch:
@@ -674,35 +682,31 @@ class SettingsTab(QWidget):
         themes_group = MacSettingsGroup()
         themes_wrap = QWidget()
         th_lay = QHBoxLayout(themes_wrap)
-        th_lay.setContentsMargins(0, 4, 0, 8)
-        th_lay.setSpacing(12)
+        th_lay.setContentsMargins(12, 12, 12, 12)
+        th_lay.setSpacing(8)
         self._theme_cards: dict[str, QPushButton] = {}
-        active_canon = canonical_theme_id(current_theme_id)
-        for tid in ("dynamic_oled", "glass_adapted"):
-            tk_item = THEME_TOKENS[tid]
+        for tid in ("album_aura", "oled_dynamic", "liquid_glass", "obsidian", "minimal_slate", "minimal_snow"):
+            spec = THEMES[tid]
             card_btn = QPushButton()
             card_btn.setObjectName("MacThemeTile")
-            card_btn.setProperty("active", tid == active_canon)
-            card_btn.setToolTip(str(tk_item["subtitle"]))
+            card_btn.setProperty("active", tid == current_theme_id)
+            card_btn.setToolTip(spec.subtitle)
             card_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            card_btn.setMinimumHeight(96)
+            card_btn.setMinimumHeight(74)
             card_btn.clicked.connect(lambda _=False, t=tid: self._choose_theme(t))
 
             cl = QVBoxLayout(card_btn)
-            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setContentsMargins(8, 8, 8, 8)
             cl.setSpacing(6)
             sw = QFrame()
-            sw.setFixedHeight(28)
-            sw.setStyleSheet(self._swatch_css_token(tid))
-            lbl = QLabel(str(tk_item["name"]))
+            sw.setFixedHeight(24)
+            sw.setStyleSheet(self._swatch_css(spec))
+            lbl = QLabel(spec.name)
             lbl.setObjectName("MacThemeName")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            sub_lbl = QLabel(str(tk_item["subtitle"]))
-            sub_lbl.setObjectName("MacRowSub")
-            sub_lbl.setWordWrap(True)
+            lbl.setWordWrap(True)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cl.addWidget(sw)
             cl.addWidget(lbl)
-            cl.addWidget(sub_lbl)
 
             self._theme_cards[tid] = card_btn
             th_lay.addWidget(card_btn, 1)
@@ -876,7 +880,8 @@ class SettingsTab(QWidget):
         ]
         for mid, ico_name, title, desc in specs:
             ico_lbl = QLabel()
-            ico_lbl.setFixedSize(26, 26)
+            ico_lbl.setFixedSize(28, 28)
+            ico_lbl.setObjectName("MacIconPill")
             ico_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._module_icons[mid] = (ico_lbl, ico_name)
 
@@ -906,7 +911,7 @@ class SettingsTab(QWidget):
         self.disp_live_lbl.setWordWrap(True)
         live_wrap = QWidget()
         ll = QHBoxLayout(live_wrap)
-        ll.setContentsMargins(14, 9, 14, 9)
+        ll.setContentsMargins(4, 8, 4, 8)
         ll.addWidget(self.disp_live_lbl, 1)
         btn_refresh_disp = QPushButton("Detectar")
         btn_refresh_disp.setObjectName("ChipBtn")
@@ -916,7 +921,7 @@ class SettingsTab(QWidget):
 
         name_wrap = QWidget()
         nl = QHBoxLayout(name_wrap)
-        nl.setContentsMargins(14, 9, 14, 9)
+        nl.setContentsMargins(4, 8, 4, 8)
         nl.setSpacing(8)
         n_lbl = QLabel("Nombre:")
         n_lbl.setObjectName("MacRowTitle")
@@ -929,7 +934,7 @@ class SettingsTab(QWidget):
 
         audio_wrap = QWidget()
         al = QHBoxLayout(audio_wrap)
-        al.setContentsMargins(14, 9, 14, 9)
+        al.setContentsMargins(4, 8, 4, 8)
         al.setSpacing(8)
         a_lbl = QLabel("Audio:")
         a_lbl.setObjectName("MacRowTitle")
@@ -1019,16 +1024,10 @@ class SettingsTab(QWidget):
             aud_name = str(aud.get("name") or "Audio actual") if aud else "Sin cambio de audio"
             slot_txt = f"Ctrl+Alt+Shift+{idx + 1}" if idx < 5 else "Sin atajo"
 
-            if idx > 0:
-                sep = QFrame(self.disp_list_container)
-                sep.setObjectName("Divider")
-                sep.setFixedHeight(1)
-                self.disp_list_lay.addWidget(sep)
-
             row = QFrame(self.disp_list_container)
-            row.setObjectName("FlatRow")
+            row.setObjectName("SettingsRowCard")
             rl = QHBoxLayout(row)
-            rl.setContentsMargins(6, 8, 6, 8)
+            rl.setContentsMargins(10, 8, 10, 8)
             rl.setSpacing(6)
 
             info_col = QVBoxLayout()
@@ -1141,7 +1140,7 @@ class SettingsTab(QWidget):
 
         key_wrap = QWidget()
         kw = QHBoxLayout(key_wrap)
-        kw.setContentsMargins(14, 10, 14, 10)
+        kw.setContentsMargins(4, 8, 4, 8)
         kw.setSpacing(8)
         k_lbl = QLabel("API Key:")
         k_lbl.setObjectName("MacRowTitle")
@@ -1248,7 +1247,7 @@ class SettingsTab(QWidget):
 
         self._imap_server_row_widget = QWidget()
         srw = QHBoxLayout(self._imap_server_row_widget)
-        srw.setContentsMargins(14, 9, 14, 9)
+        srw.setContentsMargins(4, 8, 4, 8)
         srw.setSpacing(8)
         s_lbl = QLabel("Servidor:")
         s_lbl.setObjectName("MacRowTitle")
@@ -1270,7 +1269,7 @@ class SettingsTab(QWidget):
 
         email_wrap = QWidget()
         ew = QHBoxLayout(email_wrap)
-        ew.setContentsMargins(14, 9, 14, 9)
+        ew.setContentsMargins(4, 8, 4, 8)
         ew.setSpacing(8)
         e_lbl = QLabel("Correo:")
         e_lbl.setObjectName("MacRowTitle")
@@ -1283,7 +1282,7 @@ class SettingsTab(QWidget):
 
         pass_wrap = QWidget()
         pw = QHBoxLayout(pass_wrap)
-        pw.setContentsMargins(14, 9, 14, 9)
+        pw.setContentsMargins(4, 8, 4, 8)
         pw.setSpacing(8)
         pass_lbl = QLabel("Contraseña app:")
         pass_lbl.setObjectName("MacRowTitle")
@@ -1307,7 +1306,7 @@ class SettingsTab(QWidget):
 
         help_wrap = QWidget()
         hw = QVBoxLayout(help_wrap)
-        hw.setContentsMargins(14, 8, 14, 8)
+        hw.setContentsMargins(4, 8, 4, 8)
         hw.setSpacing(4)
         self.imap_help_lbl = QLabel(
             f'Gmail requiere <b>Verificación en 2 pasos</b> activa y una '
@@ -1324,7 +1323,7 @@ class SettingsTab(QWidget):
 
         act_wrap = QWidget()
         aw = QHBoxLayout(act_wrap)
-        aw.setContentsMargins(14, 9, 14, 10)
+        aw.setContentsMargins(4, 8, 4, 8)
         aw.setSpacing(8)
         status_init = str(imap_cfg.get("status_text") or "Sin cuenta configurada")
         self.otp_imap_status_lbl = QLabel(status_init)
@@ -1431,7 +1430,7 @@ class SettingsTab(QWidget):
         gp.add_row("Proceso activo", btns_box)
         p_info_wrap = QWidget()
         pil = QHBoxLayout(p_info_wrap)
-        pil.setContentsMargins(14, 9, 14, 10)
+        pil.setContentsMargins(4, 8, 4, 8)
         pil.addWidget(self.proc_detail_lbl, 1)
         gp.add_custom_row(p_info_wrap)
         vl.addWidget(gp)
@@ -1460,7 +1459,7 @@ class SettingsTab(QWidget):
 
         u_info_wrap = QWidget()
         uil = QVBoxLayout(u_info_wrap)
-        uil.setContentsMargins(14, 8, 14, 10)
+        uil.setContentsMargins(4, 8, 4, 8)
         uil.setSpacing(6)
         uil.addWidget(self.upd_status_lbl)
         self.upd_progress = QProgressBar()
@@ -1482,11 +1481,14 @@ class SettingsTab(QWidget):
             return
         self._current_section = section_id
         self.stack.setCurrentIndex(self._section_indices[section_id])
+        titles = {sid: lbl for sid, lbl, _ico in self._SECTIONS}
+        self.section_title_lbl.setText(titles.get(section_id, "Configuración"))
         for sid, btn in self._nav_btns.items():
             btn.setProperty("active", sid == section_id)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        self.nav_capsule.set_active_button(self._nav_btns.get(section_id))
+        self.nav_capsule.set_active_button(self._nav_btns.get(section_id), animate=True)
+        self._refresh_sidebar_icons()
 
     def open_integrations(self) -> None:
         self.select_section("integrations")
@@ -1515,14 +1517,16 @@ class SettingsTab(QWidget):
             self._toggle_module(module_id, enabled)
 
     @staticmethod
-    def _swatch_css_token(tid: str) -> str:
-        if tid == "glass_adapted":
-            return (
-                "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-                "stop:0 rgba(28, 30, 38, 220), stop:1 rgba(64, 72, 92, 180)); "
-                "border: 1px solid rgba(255, 255, 255, 45); border-radius: 8px;"
-            )
-        return "background: #000000; border: 1px solid rgba(255, 255, 255, 24); border-radius: 8px;"
+    def _swatch_css(spec: ThemeSpec) -> str:
+        if spec.id == "oled_dynamic":
+            return "background: #000000; border: 1px solid rgba(255, 255, 255, 58); border-radius: 7px;"
+        if spec.is_album_aura:
+            bg_css = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6D28D9, stop:0.5 #EC4899, stop:1 #06B6D4)"
+        elif spec.is_translucent:
+            bg_css = "#17223B"
+        else:
+            bg_css = spec.window_bg
+        return f"background: {bg_css}; border: 1px solid rgba(255, 255, 255, 36); border-radius: 7px;"
 
     @staticmethod
     def _toggle_echo(field: QLineEdit) -> None:
@@ -1774,7 +1778,7 @@ class SettingsTab(QWidget):
             pass
 
     def _choose_theme(self, theme_id: str) -> None:
-        canon = canonical_theme_id(theme_id)
+        canon = normalize_theme_id(theme_id)
         self._current_theme_id = canon
         for tid, btn in self._theme_cards.items():
             btn.setProperty("active", tid == canon)
@@ -1788,10 +1792,17 @@ class SettingsTab(QWidget):
     def set_ui_mode_state(self, ui_mode: str) -> None:
         self._ui_seg.set_active(ui_mode)
 
+    def _refresh_sidebar_icons(self) -> None:
+        t = self._theme
+        fg = "#D4D8E0" if (not t or t.is_dark) else "#3E4656"
+        if getattr(self, "btn_mac_min", None) is not None:
+            self.btn_mac_min.setIcon(get_icon("minimize", 13, fg))
+        if getattr(self, "btn_mac_close", None) is not None:
+            self.btn_mac_close.setIcon(get_icon("close", 13, fg))
+
     def apply_theme(self, theme: ThemeSpec, active_theme_id: Optional[str] = None) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
-        target_id = canonical_theme_id(active_theme_id or self._current_theme_id)
+        target_id = normalize_theme_id(active_theme_id or self._current_theme_id)
         self._current_theme_id = target_id
 
         ico_path = resource_path("assets/ailand_256.png")
@@ -1802,31 +1813,30 @@ class SettingsTab(QWidget):
                 )
             )
         else:
-            self.brand_ico.setPixmap(get_icon("orb", 16, tk["text_primary"]).pixmap(16, 16))
-
-        if hasattr(self, "btn_win_min"):
-            self.btn_win_min.setIcon(get_icon("minimize", 13, tk["text_secondary"]))
-        if hasattr(self, "btn_win_close"):
-            self.btn_win_close.setIcon(get_icon("close", 13, tk["text_secondary"]))
-
-        self.btn_eye_key.setIcon(get_icon("eye", 14, tk["text_secondary"]))
+            self.brand_ico.setPixmap(get_icon("gemini", 15, theme.accent).pixmap(15, 15))
+        self.btn_eye_key.setIcon(get_icon("eye", 14, theme.text_secondary))
         if hasattr(self, "btn_eye_imap"):
-            self.btn_eye_imap.setIcon(get_icon("eye", 14, tk["text_secondary"]))
-
-        self.nav_capsule.set_indicator_mode(str(tk.get("tab_mode", "dot")))
-        self.nav_capsule.set_colors(
-            "#FFFFFF",
-            True,
-            indicator_mode=str(tk.get("tab_mode", "dot")),
-        )
-        self.nav_capsule.set_active_button(self._nav_btns.get(self._current_section), animate=False)
+            self.btn_eye_imap.setIcon(get_icon("eye", 14, theme.text_secondary))
+        self._refresh_sidebar_icons()
 
         for sw in self._switches:
-            sw.apply_theme(theme, True)
+            sw.apply_theme(theme.accent, theme.is_dark)
         for seg in self._seg_controls:
             seg.refresh_styles()
-        for _mid, (ico_lbl, ico_name) in self._module_icons.items():
-            ico_lbl.setPixmap(get_icon(ico_name, 15, tk["text_secondary"]).pixmap(15, 15))
+        ico_col = "#E5E7EE" if theme.is_dark else "#141821"
+        for mid, (ico_lbl, ico_name) in self._module_icons.items():
+            ico_lbl.setPixmap(get_icon(ico_name, 15, ico_col).pixmap(15, 15))
+        self.nav_capsule.set_indicator_style("pill" if theme.is_translucent else "dot")
+        self.nav_capsule.set_colors(
+            theme.accent,
+            is_dark=theme.is_dark,
+            radius=12.0,
+            dot_color="#FFFFFF" if theme.is_dark else "#141821",
+        )
+        pad = "2px 11px 3px 11px" if theme.is_translucent else "2px 4px 8px 4px"
+        for btn in self._nav_btns.values():
+            btn.setStyleSheet(f"padding: {pad};")
+        self.nav_capsule.set_active_button(self._nav_btns.get(self._current_section), animate=False)
         for tid, btn in self._theme_cards.items():
             btn.setProperty("active", tid == target_id)
             btn.style().unpolish(btn)

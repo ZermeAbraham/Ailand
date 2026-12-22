@@ -1,10 +1,10 @@
-"""Pestaña de Música y Letras con superficie unificada, resplandor difuso y sin franjas de fondo."""
+"""Pestaña Música + Letras en un único canvas unificado (OLED / Glass Adaptado), sin franjas ni bordes."""
 
 from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QEvent, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -20,18 +20,16 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QSizePolicy,
     QSlider,
     QVBoxLayout,
     QWidget,
 )
 
-from app.glass import extract_album_palette_and_wash, make_radial_glow_pixmap
 from app.icons import get_icon
 from app.services.lyrics_service import LyricLine
 from app.services.media_service import MediaSnapshot
-from app.theme_tokens import resolve_tokens
-from app.themes import ThemeSpec
+from app.themes import ThemeSpec, accent_foreground_color
+from app.ui.design_widgets import AuraCoverWidget, ElidedLabel
 
 
 def _fmt_ms(ms: int) -> str:
@@ -40,7 +38,7 @@ def _fmt_ms(ms: int) -> str:
     return f"{m}:{s:02d}"
 
 
-def _round_cover_pixmap(img: QImage, size: int, radius: int = 12) -> QPixmap:
+def _round_cover_pixmap(img: QImage, size: int, radius: int = 16) -> QPixmap:
     px = QPixmap.fromImage(img).scaled(
         size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
     )
@@ -57,23 +55,22 @@ def _round_cover_pixmap(img: QImage, size: int, radius: int = 12) -> QPixmap:
 
 
 class SyncedLyricsWidget(QWidget):
-    """Lienzo fluido QPainter para letras centradas con halo difuso en verso activo."""
+    """Lienzo fluido QPainter para letras centradas con degradado vertical y halo sutil tras el verso activo."""
 
-    seek_requested = Signal(int)  # time_ms
+    seek_requested = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self.setAutoFillBackground(False)
+        self.setStyleSheet("background: transparent; border: none;")
         self._lines: list[LyricLine] = []
         self._plain_lines: list[str] = []
         self._status_msg = "Sin letras sincronizadas para esta pista."
         self._active_idx = -1
         self._scroll_y = 0.0
-        self._line_height = 40.0
+        self._line_height = 42.0
         self._theme: Optional[ThemeSpec] = None
-        self._glow_color: QColor = QColor("#FFFFFF")
-        self._glow_alpha: float = 0.20
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAutoFillBackground(False)
+        self._aura_primary = QColor("#C084FC")
         self.setMinimumHeight(240)
         self.setMouseTracking(True)
 
@@ -88,21 +85,16 @@ class SyncedLyricsWidget(QWidget):
 
     def _center_scroll_for_index(self, idx: int) -> float:
         h = max(1.0, float(self.height()))
-        lh = self._line_height
-        return idx * lh + lh * 0.5 - h * 0.5
+        return idx * self._line_height + self._line_height * 0.5 - h * 0.5
 
     def set_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
-        self._glow_alpha = float(tk.get("accent_glow_alpha", 0.20))
         self.update()
 
-    def set_album_color(self, color: Optional[QColor]) -> None:
-        if color is not None and color.isValid():
-            self._glow_color = QColor(color)
-        else:
-            self._glow_color = QColor("#FFFFFF")
-        self.update()
+    def set_aura_color(self, color: QColor) -> None:
+        if color.isValid():
+            self._aura_primary = QColor(color)
+            self.update()
 
     def set_lyrics(self, lines: list[LyricLine], plain_lyrics: str = "", status_msg: str = "") -> None:
         self._lines = list(lines)
@@ -172,9 +164,10 @@ class SyncedLyricsWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        tk = resolve_tokens(self._theme) if self._theme else resolve_tokens("dynamic_oled")
-        text_sec = QColor(tk["text_secondary"])
-        text_muted = QColor(tk["text_tertiary"])
+        is_dark = self._theme.is_dark if self._theme else True
+        text_primary = QColor("#FFFFFF" if is_dark else "#141821")
+        text_sec = QColor(255, 255, 255, 165) if is_dark else QColor(20, 24, 33, 165)
+        text_muted = QColor(255, 255, 255, 96) if is_dark else QColor(20, 24, 33, 98)
 
         if not self._lines and not self._plain_lines:
             f = QFont("Segoe UI Variable", 13)
@@ -185,7 +178,7 @@ class SyncedLyricsWidget(QWidget):
             p.end()
             return
 
-        display_list = [ln.text for ln in self._lines] if self._lines else self._plain_lines
+        display_list = [l.text for l in self._lines] if self._lines else self._plain_lines
         h = max(1.0, float(self.height()))
         lh = self._line_height
         y_start = -self._scroll_y
@@ -197,28 +190,37 @@ class SyncedLyricsWidget(QWidget):
 
             row_rect = QRectF(8.0, y, self.width() - 16.0, lh)
             line_center = y + lh * 0.5
-            fade = max(0.14, min(1.0, 1.0 - abs(line_center - h * 0.5) / (h * 0.52)))
+            dist_norm = abs(line_center - h * 0.5) / (h * 0.52)
+            fade = max(0.08, min(1.0, (1.0 - dist_norm) ** 1.35))
 
             is_active = bool(self._lines) and (i == self._active_idx)
             is_near = bool(self._lines) and (abs(i - self._active_idx) == 1)
 
             if is_active:
-                # Halo difuso sutil del color del álbum detrás del verso activo
-                halo_alpha = int(255 * self._glow_alpha * 0.72 * fade)
-                if halo_alpha > 2:
-                    halo = QRadialGradient(row_rect.center(), max(80.0, row_rect.width() * 0.44))
-                    gc = self._glow_color
-                    halo.setColorAt(0.0, QColor(gc.red(), gc.green(), gc.blue(), halo_alpha))
-                    halo.setColorAt(0.55, QColor(gc.red(), gc.green(), gc.blue(), int(halo_alpha * 0.35)))
-                    halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-                    p.fillRect(row_rect.adjusted(-20.0, -14.0, 20.0, 14.0), halo)
-
-                f = QFont("Segoe UI Variable", 17)
-                f.setPixelSize(17)
+                f = QFont("Segoe UI Variable", 19)
+                f.setPixelSize(19)
                 f.setBold(True)
                 p.setFont(f)
-                col = QColor("#FFFFFF")
-                col.setAlpha(int(255 * fade))
+
+                # Halo ambiental difuso detrás del verso activo con el color del álbum
+                ac = self._aura_primary
+                if is_dark:
+                    tw = float(p.fontMetrics().horizontalAdvance(line_txt))
+                    rx = max(120.0, min(row_rect.width() * 0.48, tw * 0.58 + 36.0))
+                    p.save()
+                    p.translate(row_rect.center())
+                    p.scale(1.0, 0.28)
+                    halo = QRadialGradient(QPointF(0.0, 0.0), rx)
+                    halo.setColorAt(0.0, QColor(ac.red(), ac.green(), ac.blue(), int(54 * fade)))
+                    halo.setColorAt(0.60, QColor(ac.red(), ac.green(), ac.blue(), int(20 * fade)))
+                    halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(halo)
+                    p.drawEllipse(QPointF(0.0, 0.0), rx, rx)
+                    p.restore()
+
+                col = QColor(text_primary)
+                col.setAlpha(int(col.alpha() * fade))
                 p.setPen(col)
             else:
                 f = QFont("Segoe UI Variable", 14 if (is_near or not self._lines) else 13)
@@ -229,7 +231,7 @@ class SyncedLyricsWidget(QWidget):
                 p.setPen(col)
 
             elided = p.fontMetrics().elidedText(
-                line_txt, Qt.TextElideMode.ElideRight, max(20, int(row_rect.width() - 24))
+                line_txt, Qt.TextElideMode.ElideRight, max(20, int(row_rect.width() - 20))
             )
             p.drawText(row_rect, Qt.AlignmentFlag.AlignCenter, elided)
 
@@ -237,50 +239,27 @@ class SyncedLyricsWidget(QWidget):
 
 
 class PlayerHeroPanel(QWidget):
-    """Panel transparente del reproductor: solo dibuja el resplandor difuso 64x64 detrás de la portada."""
+    """Columna izquierda completamente transparente sobre el canvas unificado (sin costura ni franja)."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self._theme: Optional[ThemeSpec] = None
-        self._glow_px: Optional[QPixmap] = None
-        self._glow_alpha: float = 0.20
-        self.cover_lbl: Optional[QLabel] = None
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAutoFillBackground(False)
         self.setStyleSheet("background: transparent; border: none;")
+        self._theme: Optional[ThemeSpec] = None
+        self._backdrop: Optional[QPixmap] = None
+        self.cover_lbl: Optional[QWidget] = None
 
     def set_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
-        self._glow_alpha = float(tk.get("accent_glow_alpha", 0.20))
         self.update()
 
-    def set_glow_color(self, color: Optional[QColor]) -> None:
-        if color is not None and color.isValid():
-            self._glow_px = make_radial_glow_pixmap(color, size=64, peak_alpha=0.92)
-        else:
-            self._glow_px = None
+    def set_backdrop(self, backdrop: Optional[QPixmap]) -> None:
+        self._backdrop = backdrop
         self.update()
-
-    def paintEvent(self, _event) -> None:
-        if self._glow_px is None or self._glow_px.isNull() or self.cover_lbl is None:
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        p.setOpacity(self._glow_alpha)
-        cg = self.cover_lbl.mapTo(self, self.cover_lbl.rect().center())
-        r = max(92.0, self.cover_lbl.width() * 0.92)
-        p.drawPixmap(
-            QRectF(cg.x() - r, cg.y() - r, r * 2.0, r * 2.0),
-            self._glow_px,
-            QRectF(self._glow_px.rect()),
-        )
-        p.end()
 
 
 class MusicTab(QWidget):
-    """Vista unificada de Música y Letras sobre una sola superficie continua."""
+    """Vista de reproducción y letras sincronizadas sobre una única superficie continua sin bordes."""
 
     def __init__(
         self,
@@ -298,6 +277,8 @@ class MusicTab(QWidget):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self.setAutoFillBackground(False)
+        self.setStyleSheet("background: transparent; border: none;")
         self._on_seek = on_seek
         self._on_import_lrc = on_import_lrc
         self._on_dialog_state = on_dialog_state
@@ -306,30 +287,30 @@ class MusicTab(QWidget):
         self._duration_ms = 0
         self._seeking = False
         self._show_lyrics = bool(show_lyrics)
-        self._cover_size = 168 if self._show_lyrics else 188
+        self._cover_size = 166 if self._show_lyrics else 192
         self._last_art_key: Optional[int] = None
         self._current_art: Optional[QImage] = None
         self._raw_title = "Sin reproducción"
         self._theme: Optional[ThemeSpec] = None
-
-        self.setAutoFillBackground(False)
-        self.setStyleSheet("background: transparent; border: none;")
+        self._aura_primary = QColor("#C084FC")
+        self._aura_secondary = QColor("#38BDF8")
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(4, 2, 4, 2)
-        root.setSpacing(14)
+        root.setContentsMargins(6, 4, 6, 4)
+        root.setSpacing(12)
 
-        # ── Columna Izquierda (~35%): Reproductor limpio sin caja negra propia ─
+        # ── Columna Izquierda (~36%): Reproductor transparente ───────────────
         self.hero = PlayerHeroPanel()
-        self.hero.setMaximumWidth(315 if self._show_lyrics else 16777215)
+        self.hero.setMaximumWidth(316 if self._show_lyrics else 16777215)
         hl = QVBoxLayout(self.hero)
-        hl.setContentsMargins(8, 6, 8, 6)
+        hl.setContentsMargins(4, 2, 4, 4)
         hl.setSpacing(6)
 
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
         self.source_badge = QLabel("En espera")
         self.source_badge.setObjectName("Badge")
+        self.source_badge.setStyleSheet("padding: 3px 10px; border-radius: 11px;")
         if self._on_focus_media_app is not None:
             self.source_badge.setCursor(Qt.CursorShape.PointingHandCursor)
             self.source_badge.setToolTip("Clic para enfocar app de música")
@@ -337,6 +318,8 @@ class MusicTab(QWidget):
 
         self.btn_open_app = QPushButton("Abrir app")
         self.btn_open_app.setObjectName("ChipBtn")
+        self.btn_open_app.setFixedHeight(26)
+        self.btn_open_app.setStyleSheet("padding: 2px 10px; border-radius: 13px;")
         self.btn_open_app.setCursor(Qt.CursorShape.PointingHandCursor)
         if self._on_focus_media_app is not None:
             self.btn_open_app.clicked.connect(self._on_focus_media_app)
@@ -344,15 +327,18 @@ class MusicTab(QWidget):
             self.btn_open_app.setVisible(False)
 
         self.btn_lyrics_toggle = QPushButton("Letras")
-        self.btn_lyrics_toggle.setObjectName("ChipBtn")
+        self.btn_lyrics_toggle.setObjectName("AccentBtn" if self._show_lyrics else "ChipBtn")
+        self.btn_lyrics_toggle.setFixedHeight(26)
+        self.btn_lyrics_toggle.setStyleSheet("padding: 2px 11px; border-radius: 13px;")
+        self.btn_lyrics_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_lyrics_toggle.setCheckable(True)
         self.btn_lyrics_toggle.setChecked(self._show_lyrics)
         self.btn_lyrics_toggle.setProperty("active", self._show_lyrics)
         self.btn_lyrics_toggle.clicked.connect(self._on_lyrics_btn_clicked)
 
         top_row.addWidget(self.source_badge)
-        top_row.addWidget(self.btn_open_app)
         top_row.addStretch()
+        top_row.addWidget(self.btn_open_app)
         top_row.addWidget(self.btn_lyrics_toggle)
         hl.addLayout(top_row)
 
@@ -362,13 +348,9 @@ class MusicTab(QWidget):
         center_wrap.setStyleSheet("background: transparent; border: none;")
         cl = QVBoxLayout(center_wrap)
         cl.setContentsMargins(0, 0, 0, 0)
-        cl.setSpacing(6)
+        cl.setSpacing(4)
 
-        self.cover_lbl = QLabel()
-        self.cover_lbl.setFixedSize(self._cover_size, self._cover_size)
-        self.cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_lbl.setAutoFillBackground(False)
-        self.cover_lbl.setStyleSheet("background: transparent; border: none; border-radius: 12px;")
+        self.cover_lbl = AuraCoverWidget(cover_size=self._cover_size, glow_pad=16, radius=16)
         if self._on_focus_media_app is not None:
             self.cover_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
             self.cover_lbl.setToolTip("Clic para enfocar app de música")
@@ -376,23 +358,24 @@ class MusicTab(QWidget):
         self.hero.cover_lbl = self.cover_lbl
         cl.addWidget(self.cover_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        self.title_lbl = QLabel("Sin reproducción")
-        self.title_lbl.setObjectName("TitleMd")
+        self.title_lbl = ElidedLabel("Sin reproducción")
         self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_lbl.setAutoFillBackground(False)
-        self.title_lbl.setStyleSheet("font-size: 16px; font-weight: 700; background: transparent; border: none;")
+        self.title_lbl.setStyleSheet("font-size: 17px; font-weight: 700; background: transparent; border: none;")
 
-        self.artist_lbl = QLabel("Abre Spotify, YouTube o tu navegador")
+        self.artist_lbl = ElidedLabel("Abre Spotify, YouTube o tu navegador")
         self.artist_lbl.setObjectName("Subtitle")
         self.artist_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.artist_lbl.setAutoFillBackground(False)
         self.artist_lbl.setStyleSheet("background: transparent; border: none;")
-        self.artist_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         cl.addWidget(self.title_lbl)
         cl.addWidget(self.artist_lbl)
 
+        cl.addSpacing(4)
         self.seek_slider = QSlider(Qt.Orientation.Horizontal)
         self.seek_slider.setRange(0, 1000)
+        self.seek_slider.setFixedHeight(14)
+        self.seek_slider.setCursor(Qt.CursorShape.PointingHandCursor)
         self.seek_slider.sliderPressed.connect(self._on_slider_pressed)
         self.seek_slider.sliderReleased.connect(self._on_slider_released)
         cl.addWidget(self.seek_slider)
@@ -400,11 +383,9 @@ class MusicTab(QWidget):
         time_row = QHBoxLayout()
         self.pos_lbl = QLabel("0:00")
         self.pos_lbl.setObjectName("Muted")
-        self.pos_lbl.setAutoFillBackground(False)
         self.pos_lbl.setStyleSheet("background: transparent; border: none;")
         self.dur_lbl = QLabel("0:00")
         self.dur_lbl.setObjectName("Muted")
-        self.dur_lbl.setAutoFillBackground(False)
         self.dur_lbl.setStyleSheet("background: transparent; border: none;")
         time_row.addWidget(self.pos_lbl)
         time_row.addStretch()
@@ -412,22 +393,27 @@ class MusicTab(QWidget):
         cl.addLayout(time_row)
 
         ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(12)
+        ctrl_row.setSpacing(14)
         ctrl_row.addStretch()
         self.btn_prev = QPushButton()
         self.btn_prev.setObjectName("GhostBtn")
-        self.btn_prev.setFixedSize(36, 36)
+        self.btn_prev.setFixedSize(34, 34)
+        self.btn_prev.setStyleSheet("border-radius: 17px; padding: 0px;")
+        self.btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_prev.clicked.connect(on_prev)
 
         self.btn_play = QPushButton()
         self.btn_play.setObjectName("AccentBtn")
-        self.btn_play.setFixedSize(46, 46)
-        self.btn_play.setStyleSheet("padding: 0px; border-radius: 23px;")
+        self.btn_play.setFixedSize(44, 44)
+        self.btn_play.setStyleSheet("border-radius: 22px; padding: 0px;")
+        self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_play.clicked.connect(on_play_pause)
 
         self.btn_next = QPushButton()
         self.btn_next.setObjectName("GhostBtn")
-        self.btn_next.setFixedSize(36, 36)
+        self.btn_next.setFixedSize(34, 34)
+        self.btn_next.setStyleSheet("border-radius: 17px; padding: 0px;")
+        self.btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_next.clicked.connect(on_next)
 
         ctrl_row.addWidget(self.btn_prev)
@@ -437,23 +423,26 @@ class MusicTab(QWidget):
         cl.addLayout(ctrl_row)
 
         vol_row = QHBoxLayout()
-        vol_row.setSpacing(6)
+        vol_row.setSpacing(8)
         vol_row.addStretch()
         self.btn_vol_down = QPushButton()
         self.btn_vol_down.setObjectName("GhostBtn")
         self.btn_vol_down.setFixedSize(26, 26)
+        self.btn_vol_down.setStyleSheet("border-radius: 13px; padding: 0px;")
         self.btn_vol_down.setToolTip("Bajar volumen del sistema")
         self.btn_vol_down.clicked.connect(lambda: on_volume_action("down"))
 
         self.btn_vol_mute = QPushButton()
         self.btn_vol_mute.setObjectName("GhostBtn")
         self.btn_vol_mute.setFixedSize(26, 26)
+        self.btn_vol_mute.setStyleSheet("border-radius: 13px; padding: 0px;")
         self.btn_vol_mute.setToolTip("Silenciar volumen del sistema")
         self.btn_vol_mute.clicked.connect(lambda: on_volume_action("mute"))
 
         self.btn_vol_up = QPushButton()
         self.btn_vol_up.setObjectName("GhostBtn")
         self.btn_vol_up.setFixedSize(26, 26)
+        self.btn_vol_up.setStyleSheet("border-radius: 13px; padding: 0px;")
         self.btn_vol_up.setToolTip("Subir volumen del sistema")
         self.btn_vol_up.clicked.connect(lambda: on_volume_action("up"))
 
@@ -469,26 +458,28 @@ class MusicTab(QWidget):
 
         root.addWidget(self.hero, 0 if self._show_lyrics else 1)
 
-        # Divisor vertical fino de 1px compartiendo el mismo lienzo continuo
-        self.col_divider = QFrame()
-        self.col_divider.setObjectName("Divider")
-        self.col_divider.setFixedWidth(1)
-        self.col_divider.setVisible(self._show_lyrics)
-        root.addWidget(self.col_divider)
+        # ── Divisor vertical hairline único ──────────────────────────────────
+        self.v_divider = QFrame()
+        self.v_divider.setObjectName("HairlineSep")
+        self.v_divider.setFixedWidth(1)
+        self.v_divider.setVisible(self._show_lyrics)
+        root.addWidget(self.v_divider)
 
-        # ── Columna Derecha (~65%): Letras sobre la misma superficie ────────
-        self.lyrics_card = QWidget()
+        # ── Columna Derecha (~64%): Letras transparentes sobre el mismo fondo ──
+        self.lyrics_card = QFrame()
         self.lyrics_card.setAutoFillBackground(False)
-        self.lyrics_card.setStyleSheet("background: transparent; border: none;")
+        self.lyrics_card.setStyleSheet("QFrame { background: transparent; border: none; }")
         rl = QVBoxLayout(self.lyrics_card)
-        rl.setContentsMargins(6, 6, 8, 6)
+        rl.setContentsMargins(12, 2, 4, 4)
         rl.setSpacing(6)
 
         l_hdr = QHBoxLayout()
         l_title = QLabel("Letras")
         l_title.setObjectName("TitleMd")
-        self.lyrics_status_lbl = QLabel("Sincronizada")
+        l_title.setStyleSheet("background: transparent; border: none;")
+        self.lyrics_status_lbl = QLabel("Listo")
         self.lyrics_status_lbl.setObjectName("Muted")
+        self.lyrics_status_lbl.setStyleSheet("background: transparent; border: none;")
         l_hdr.addWidget(l_title)
         l_hdr.addStretch()
         l_hdr.addWidget(self.lyrics_status_lbl)
@@ -500,16 +491,23 @@ class MusicTab(QWidget):
 
         offset_row = QHBoxLayout()
         offset_row.setSpacing(6)
-        self.offset_lbl = QLabel("Sincronización: +0.0s")
+        self.offset_lbl = QLabel("Sincronización: 0.0s")
         self.offset_lbl.setObjectName("Muted")
+        self.offset_lbl.setStyleSheet("background: transparent; border: none;")
         btn_minus = QPushButton("-0.5s")
         btn_minus.setObjectName("ChipBtn")
+        btn_minus.setFixedHeight(24)
+        btn_minus.setStyleSheet("padding: 2px 10px; border-radius: 12px;")
         btn_minus.clicked.connect(lambda: on_offset_delta(-500))
         btn_plus = QPushButton("+0.5s")
         btn_plus.setObjectName("ChipBtn")
+        btn_plus.setFixedHeight(24)
+        btn_plus.setStyleSheet("padding: 2px 10px; border-radius: 12px;")
         btn_plus.clicked.connect(lambda: on_offset_delta(500))
         btn_lrc = QPushButton("Cargar .lrc")
         btn_lrc.setObjectName("ChipBtn")
+        btn_lrc.setFixedHeight(24)
+        btn_lrc.setStyleSheet("padding: 2px 10px; border-radius: 12px;")
         btn_lrc.clicked.connect(self._pick_lrc_file)
         offset_row.addWidget(self.offset_lbl)
         offset_row.addStretch()
@@ -521,41 +519,49 @@ class MusicTab(QWidget):
         root.addWidget(self.lyrics_card, 1)
         self.lyrics_card.setVisible(self._show_lyrics)
 
+    def set_aura_colors(self, primary: QColor, secondary: Optional[QColor] = None) -> None:
+        if primary.isValid():
+            self._aura_primary = QColor(primary)
+        if secondary is not None and secondary.isValid():
+            self._aura_secondary = QColor(secondary)
+        is_dark = self._theme.is_dark if self._theme is not None else True
+        self.cover_lbl.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=is_dark)
+        self.lyrics_widget.set_aura_color(self._aura_primary)
+
     def _on_lyrics_btn_clicked(self) -> None:
         self._on_toggle_lyrics(not self._show_lyrics)
 
     def set_lyrics_visible(self, visible: bool) -> None:
         self._show_lyrics = bool(visible)
         self.lyrics_card.setVisible(self._show_lyrics)
-        self.col_divider.setVisible(self._show_lyrics)
-        self.hero.setMaximumWidth(315 if self._show_lyrics else 16777215)
+        self.v_divider.setVisible(self._show_lyrics)
+        self.hero.setMaximumWidth(316 if self._show_lyrics else 16777215)
         if isinstance(self.layout(), QHBoxLayout):
             self.layout().setStretchFactor(self.hero, 0 if self._show_lyrics else 1)
 
-        new_size = 168 if self._show_lyrics else 188
+        new_size = 166 if self._show_lyrics else 192
         if new_size != self._cover_size:
             self._cover_size = new_size
-            self.cover_lbl.setFixedSize(new_size, new_size)
+            self.cover_lbl.set_cover_size(new_size, 16)
             self._refresh_cover_pixmap()
 
         self.btn_lyrics_toggle.blockSignals(True)
         self.btn_lyrics_toggle.setChecked(self._show_lyrics)
+        self.btn_lyrics_toggle.setObjectName("AccentBtn" if self._show_lyrics else "ChipBtn")
         self.btn_lyrics_toggle.setProperty("active", self._show_lyrics)
         self.btn_lyrics_toggle.style().unpolish(self.btn_lyrics_toggle)
         self.btn_lyrics_toggle.style().polish(self.btn_lyrics_toggle)
         self.btn_lyrics_toggle.blockSignals(False)
-
-        tk = resolve_tokens(self._theme) if self._theme is not None else resolve_tokens("dynamic_oled")
-        col = str(tk["btn_primary_fg"]) if self._show_lyrics else str(tk["text_secondary"])
-        self.btn_lyrics_toggle.setIcon(get_icon("lyrics", 13, col))
+        if self._theme is not None:
+            col = accent_foreground_color(self._theme) if self._show_lyrics else self._theme.text_secondary
+            self.btn_lyrics_toggle.setIcon(get_icon("lyrics", 13, col))
         self.hero.update()
 
     def _refresh_cover_pixmap(self) -> None:
         if self._current_art is not None and not self._current_art.isNull():
-            self.cover_lbl.setPixmap(_round_cover_pixmap(self._current_art, self._cover_size, 12))
+            self.cover_lbl.setPixmap(_round_cover_pixmap(self._current_art, self._cover_size, 16))
         else:
-            tk = resolve_tokens(self._theme) if self._theme else resolve_tokens("dynamic_oled")
-            self.cover_lbl.setPixmap(get_icon("music", 46, str(tk["text_secondary"])).pixmap(46, 46))
+            self.cover_lbl.setPixmap(None)
 
     def _pick_lrc_file(self) -> None:
         self._on_dialog_state(True)
@@ -591,69 +597,58 @@ class MusicTab(QWidget):
             return True
         return super().eventFilter(obj, event)
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._update_elided_title()
-
-    def _update_elided_title(self) -> None:
-        avail = max(160, min(320, self.hero.width() - 32))
-        elided = self.title_lbl.fontMetrics().elidedText(
-            self._raw_title, Qt.TextElideMode.ElideRight, avail
-        )
-        self.title_lbl.setText(elided)
-
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
-        btn_fg = str(tk["btn_primary_fg"])
-        txt_p = str(tk["text_primary"])
-        txt_s = str(tk["text_secondary"])
-
-        self.btn_prev.setIcon(get_icon("prev", 16, txt_p))
-        self.btn_next.setIcon(get_icon("next", 16, txt_p))
-        self.btn_play.setIcon(get_icon("play", 18, btn_fg))
-        self.btn_open_app.setIcon(get_icon("external_link", 12, txt_s))
-        self.btn_vol_down.setIcon(get_icon("vol_down", 14, txt_s))
-        self.btn_vol_mute.setIcon(get_icon("vol_mute", 14, txt_s))
-        self.btn_vol_up.setIcon(get_icon("vol_up", 14, txt_s))
-        lyr_col = btn_fg if self._show_lyrics else txt_s
+        is_dark = theme.is_dark
+        btn_on_accent = accent_foreground_color(theme)
+        fg_main = "#F5F5F7" if is_dark else "#141821"
+        fg_sec = "rgba(255,255,255,165)" if is_dark else "#4B5563"
+        self.btn_prev.setIcon(get_icon("prev", 16, fg_main))
+        self.btn_next.setIcon(get_icon("next", 16, fg_main))
+        self.btn_play.setIcon(get_icon("play", 19, btn_on_accent))
+        self.btn_vol_down.setIcon(get_icon("vol_down", 14, fg_sec))
+        self.btn_vol_mute.setIcon(get_icon("vol_mute", 14, fg_sec))
+        self.btn_vol_up.setIcon(get_icon("vol_up", 14, fg_sec))
+        self.btn_open_app.setIcon(get_icon("expand_out", 12, fg_main))
+        lyr_col = btn_on_accent if self._show_lyrics else fg_main
         self.btn_lyrics_toggle.setIcon(get_icon("lyrics", 13, lyr_col))
-        self.cover_lbl.setStyleSheet("background: transparent; border: none; border-radius: 12px;")
+
+        if theme.is_album_aura:
+            self.cover_lbl.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=is_dark)
+            self.lyrics_widget.set_aura_color(self._aura_primary)
+        else:
+            acc = QColor(theme.accent)
+            self.cover_lbl.set_aura_colors(acc, acc.darker(135), is_dark=is_dark)
+            self.lyrics_widget.set_aura_color(acc)
         self._refresh_cover_pixmap()
         self.lyrics_widget.set_theme(theme)
         self.hero.set_theme(theme)
 
     def update_state(self, snap: MediaSnapshot, artwork: Optional[QImage], theme: ThemeSpec) -> None:
         self._theme = theme
-        tk = resolve_tokens(theme)
         self._raw_title = snap.title
-        self._update_elided_title()
-        art_txt = snap.artist or "Abre Spotify, YouTube o tu navegador"
-        self.artist_lbl.setText(
-            self.artist_lbl.fontMetrics().elidedText(art_txt, Qt.TextElideMode.ElideRight, 260)
-        )
+        self.title_lbl.setText(snap.title)
+        self.artist_lbl.setText(snap.artist or "Abre Spotify, YouTube o tu navegador")
         src_text = "En espera" if snap.source == "none" else (snap.app_name or "Sistema")
         self.source_badge.setText(src_text)
 
-        self.btn_play.setIcon(get_icon("pause" if snap.is_playing else "play", 18, str(tk["btn_primary_fg"])))
+        btn_on_accent = accent_foreground_color(theme)
+        self.btn_play.setIcon(get_icon("pause" if snap.is_playing else "play", 19, btn_on_accent))
+
+        if theme.is_album_aura:
+            self.cover_lbl.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=theme.is_dark)
+        else:
+            acc = QColor(theme.accent)
+            self.cover_lbl.set_aura_colors(acc, acc.darker(135), is_dark=theme.is_dark)
 
         art_key = artwork.cacheKey() if (artwork is not None and not artwork.isNull()) else None
         if art_key != self._last_art_key:
             self._last_art_key = art_key
             self._current_art = artwork
             self._refresh_cover_pixmap()
-            if art_key is not None and artwork is not None:
-                aura = extract_album_palette_and_wash(artwork)
-                self.hero.set_glow_color(aura.primary)
-                self.lyrics_widget.set_album_color(aura.primary)
-            else:
-                self.hero.set_glow_color(None)
-                self.lyrics_widget.set_album_color(None)
         elif art_key is None and self._current_art is not None:
             self._current_art = None
             self._refresh_cover_pixmap()
-            self.hero.set_glow_color(None)
-            self.lyrics_widget.set_album_color(None)
 
     def update_position(self, pos_ms: int, dur_ms: int) -> None:
         self._duration_ms = max(0, dur_ms)
