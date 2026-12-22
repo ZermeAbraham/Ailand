@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import time
 from datetime import datetime
 from typing import Optional
 
@@ -13,7 +12,6 @@ from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPai
 from app.icons import draw_icon_pixmap, wmo_to_icon_name
 from app.services.media_service import MediaSnapshot
 from app.themes import ThemeSpec, parse_css_color
-from app.ui.mascot import paint_expressive_eyes
 
 
 def resolve_compact_lyric_text(media: MediaSnapshot, active_lyric: str) -> str:
@@ -599,77 +597,64 @@ def paint_compact_pill_content(
         painter.restore()
         return
 
-    # ── Modo Ultra-Compacto en Reposo (ojitos expresivos + hora + clima) ──
+    # ── Modo Ultra-Compacto en Reposo (hora + clima si aplica) ──
     if media.source == "none" and not pomo_running:
         cy = inner.center().y()
-        eyes_box = QRectF(inner.left(), cy - 7.0, 22.0, 14.0)
         cp = max(0.0, min(1.0, float(clip_pulse)))
         if cp > 0.01:
-            ring_pad = (1.0 - cp) * 4.0 + 1.5
-            r_col = QColor(accent)
-            r_col.setAlpha(int(180 * cp))
-            painter.setPen(QPen(r_col, 1.4))
+            ring_col = QColor(accent)
+            ring_col.setAlpha(int(120 * cp))
+            clip = QPainterPath()
+            clip.addRoundedRect(pill_rect, radius, radius)
+            painter.save()
+            painter.setClipPath(clip)
+            painter.setPen(QPen(ring_col, 2.0))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(eyes_box.adjusted(-ring_pad, -ring_pad * 0.5, ring_pad, ring_pad * 0.5), 7.0, 7.0)
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        if gaming_mode:
-            # Sin ojitos animados en juego: indicador OLED estático ultra-tenue en ámbar
-            painter.setBrush(QColor("#C2591A"))
-            painter.drawEllipse(QRectF(inner.left() + 4.0, cy - 2.5, 5.0, 5.0))
-        else:
-            mood = (eye_mood or "normal").lower()
-            if mood == "alert":
-                eye_col = QColor("#F59E0B")
-            elif unread_notifs > 0:
-                eye_col = QColor(theme.warning)
-            else:
-                eye_col = QColor(theme.accent)
-
-            paint_expressive_eyes(
-                painter,
-                eyes_box,
-                theme=theme,
-                now_mono=time.monotonic(),
-                is_hover=(mood == "curious"),
-                mood=mood,
-                accent_color=eye_col,
-                eye_blink=float(eye_blink),
-                eye_gaze=eye_gaze,
-            )
+            painter.drawRoundedRect(pill_rect.adjusted(1.0, 1.0, -1.0, -1.0), radius, radius)
+            painter.restore()
 
         now_str = datetime.now().strftime("%H:%M")
         f_t = QFont("Segoe UI", 12)
         f_t.setPixelSize(_fs(12, font_scale))
         f_t.setBold(True)
         painter.setFont(f_t)
+        fm = painter.fontMetrics()
+        time_w = float(fm.horizontalAdvance(now_str) + 2)
+
+        has_weather = bool(weather and "temp" in weather)
+        dot_offset = 0.0
+        if gaming_mode:
+            dot_x = inner.left() + 3.0 if has_weather else (inner.center().x() - (time_w + 10.0) / 2.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#C2591A"))
+            painter.drawEllipse(QRectF(dot_x, cy - 2.5, 5.0, 5.0))
+            dot_offset = 10.0
+
         painter.setPen(text_primary)
-        time_x = eyes_box.right() + 6.0
-        time_w = float(painter.fontMetrics().horizontalAdvance(now_str) + 4)
-        painter.drawText(
-            QRectF(time_x, inner.top(), time_w, inner.height()),
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            now_str,
-        )
-
-        right_edge = inner.right()
-        if shelf_count > 0:
-            s_px = draw_icon_pixmap("shelf", size=12, color=theme.accent)
-            sx = right_edge - 12.0
-            painter.drawPixmap(int(sx), int(cy - 6), s_px)
-            right_edge = sx - 6.0
-
-        if weather and "temp" in weather:
+        if has_weather:
+            time_x = inner.left() + 2.0 + dot_offset
+            painter.drawText(
+                QRectF(time_x, inner.top(), time_w, inner.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                now_str,
+            )
             temp_str = f"{weather['temp']}°"
-            tw = float(painter.fontMetrics().horizontalAdvance(temp_str) + 2)
+            tw = float(fm.horizontalAdvance(temp_str) + 2)
             icon_name = wmo_to_icon_name(int(weather.get("code", 0)), bool(weather.get("is_day", True)))
             icon_px = draw_icon_pixmap(icon_name, size=15, color=theme.text_primary)
-            rx = right_edge - tw - 18.0
+            rx = inner.right() - tw - 18.0
             painter.drawPixmap(int(rx), int(cy - 7.5), icon_px)
             painter.drawText(
                 QRectF(rx + 18.0, inner.top(), tw, inner.height()),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 temp_str,
+            )
+        else:
+            tx = inner.center().x() - time_w / 2.0 + (dot_offset * 0.5)
+            painter.drawText(
+                QRectF(tx, inner.top(), time_w, inner.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter,
+                now_str,
             )
 
         painter.restore()

@@ -32,7 +32,6 @@ from app.services.shelf_ocr_service import ShelfItem, ShelfOcrService
 from app.storage import StorageManager
 from app.themes import (
     SEMANTIC_PROGRESS,
-    THEMES,
     ThemeSpec,
     accent_foreground_color,
     blend_high_contrast_icon_color,
@@ -45,7 +44,6 @@ from app.ui.design_widgets import (
     MinimalCheckBox,
     make_hairline_sep,
 )
-from app.ui.mascot import MascotWidget
 from app.ui.motion import SlidingNavCapsule, fade_widget, spring_drop_pop
 from app.ui.shelf_tab import _DraggableShelfCard, _fmt_size
 from app.ui.thumbs import load_thumb
@@ -377,7 +375,6 @@ class MinimalHubWidget(QWidget):
         self._on_clip_to_shelf = on_clip_to_shelf
         self._on_focus_media_app = on_focus_media_app
         self._on_toast = on_toast
-        self._robot_name = "Ailo"
         self._theme: Optional[ThemeSpec] = None
         self._current_subtab = "home"
         self._duration_ms = 0
@@ -670,14 +667,7 @@ class MinimalHubWidget(QWidget):
         self.i_tasks_lbl = QLabel("0 tareas pendientes")
         self.i_tasks_lbl.setObjectName("HomeSongArtist")
 
-        idle_mid = QHBoxLayout()
-        idle_mid.setContentsMargins(0, 0, 0, 0)
-        idle_mid.setSpacing(8)
-        self.mascot = MascotWidget(next(iter(THEMES.values())), size=48, robot_name=self._robot_name, parent=c_pane)
-        self.mascot.clicked.connect(self._on_mascot_clicked)
-        idle_mid.addWidget(self.mascot)
-        idle_mid.addWidget(self.i_tasks_lbl, 1)
-        cl.addLayout(idle_mid)
+        cl.addWidget(self.i_tasks_lbl)
 
         # Banner efímero de Portapapeles Reciente en Inicio minimalista (5 min)
         self.i_clip_bar = QFrame()
@@ -924,11 +914,6 @@ class MinimalHubWidget(QWidget):
             return self.SUBTABS
         return ("home", "music", "todos")
 
-    def set_robot_name(self, name: str) -> None:
-        clean = (name or "").strip()[:24] or "Ailo"
-        self._robot_name = clean
-        self.mascot.set_name(clean)
-
     def set_aura_colors(self, primary: QColor, secondary: Optional[QColor] = None) -> None:
         if primary.isValid():
             self._aura_primary = QColor(primary)
@@ -938,10 +923,6 @@ class MinimalHubWidget(QWidget):
         self.h_cover.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=is_dark)
         if hasattr(self, 'm_cover') and isinstance(self.m_cover, _AuraCoverWidget):
             self.m_cover.set_aura_colors(self._aura_primary, self._aura_secondary, is_dark=is_dark)
-
-    def _on_mascot_clicked(self) -> None:
-        if self._on_toast is not None:
-            self._on_toast(self._robot_name, "¡Listo para ayudarte!")
 
     def set_modules_state(self, gemini: bool, pomodoro: bool, shelf: bool, weather: bool) -> None:
         self._gemini_enabled = bool(gemini)
@@ -1440,7 +1421,6 @@ class MinimalHubWidget(QWidget):
         dot_col = "#FFFFFF" if theme.is_dark else "#141821"
         self.nav_capsule.set_indicator_style("pill" if theme.is_translucent else "dot")
         self.nav_capsule.set_colors(theme.accent, is_dark=theme.is_dark, radius=12.0, dot_color=dot_col)
-        self.mascot.set_theme(theme)
         for b in self._nav_btns.values():
             b.style().unpolish(b)
             b.style().polish(b)
@@ -1451,7 +1431,6 @@ class MinimalHubWidget(QWidget):
     def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], _lyric: str, theme: ThemeSpec) -> None:
         self._theme = theme
         has_media = snap.source != "none"
-        self.mascot.set_playing(bool(has_media and snap.is_playing), theme.accent)
         self.home_stack.setCurrentIndex(0 if has_media else 1)
         self.i_clock.setText(datetime.now().strftime("%H:%M"))
 

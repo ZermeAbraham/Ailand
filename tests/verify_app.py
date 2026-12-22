@@ -456,13 +456,13 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
     saved_weather = dict(island.weather.current_weather or {})
     island.weather._current_weather = {}
     island._refresh_compact_geometry()
-    assert island._compact_pill_width() == 110
+    assert island._compact_pill_width() == 84
     island.weather._current_weather = saved_weather
     island._on_weather_updated(saved_weather)
     for _ in range(18):
         QApplication.processEvents()
         time.sleep(0.02)
-    assert island._compact_pill_width() == 148
+    assert island._compact_pill_width() == 124
     assert island.geometry() == full_stage_geom
 
     # Hit-test alfa por píxel (Win32): las alas transparentes no deben bloquear clics ni hover debajo
@@ -1097,15 +1097,11 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
 
         stage_geom = island.geometry()
 
-        # 2) Fluidez hover, QPropertyAnimation OutCubic ~200ms, fade-in al 35% y ojitos intermitentes
+        # 2) Fluidez hover, QPropertyAnimation OutCubic ~200ms, fade-in al 35% y sin ojitos animados
         assert island._hover_timer.interval() <= 20, f"Hover delay excesivo: {island._hover_timer.interval()}"
         assert isinstance(island._morph_anim, QPropertyAnimation)
         assert island._morph_anim.easingCurve().type() == QEasingCurve.Type.OutCubic
-        assert 33 <= island._eyes_timer.interval() <= 250
-        assert island._eyes_timer.isActive(), "Monitor bajo demanda de ojitos debe estar activo en escritorio"
-        island._eye_phase_until = 0.0
-        island._on_eyes_tick()
-        assert island._eye_mood in ("normal", "curious", "alert", "sleep")
+        assert not hasattr(island, "_eyes_timer"), "El timer de ojitos de Ailo debió eliminarse"
 
         saw_overlap = False
         orig_maybe_overlap = island._maybe_start_overlap_fade
@@ -1192,7 +1188,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert island._manual_desktop_override
         island.switch_tab("music", animate=False)
         assert island._current_tab_id == "music"
-        assert island.home_tab is not None and hasattr(island.home_tab, "mascot")
+        assert island.home_tab is not None and not hasattr(island.home_tab, "mascot")
         island.collapse()
         _wait_morph(island)
 
@@ -1204,12 +1200,11 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         island.collapse()
         _wait_morph(island)
 
-        # 3) Gaming Mode + OLED (detiene ojitos, activa vram_guard, opacidad 0.30, pixel shift, acento ámbar)
+        # 3) Gaming Mode + OLED (activa vram_guard, opacidad 0.30, pixel shift, acento ámbar)
         island.game_tracker.gaming_mode_changed.emit(True, "PCSX2")
         _wait_morph(island)
         assert island._gaming_mode_active
-        assert not island._eyes_timer.isActive(), "Ojitos deben detenerse completamente en gaming mode"
-        assert not island._eyes_tracking_enabled
+        assert not hasattr(island, "_eyes_timer")
         assert island.vram_guard.is_active
         assert island._pixel_shift_timer.isActive()
         assert "oled_gaming" in island._effective_theme().id
@@ -1334,9 +1329,9 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert not island.vram_guard.is_active
         assert island.vram_guard._poll_timer.isActive()
         assert island._pixel_shift_timer.isActive() == island._oled_care_active
-        exp_op = 0.72 if (island._oled_care_active and island._eye_mood == "sleep") else 1.0
+        exp_op = 0.72 if (island._oled_care_active and island._oled_idle_sleep) else 1.0
         assert abs(float(island._opacity_anim.endValue() or exp_op) - exp_op) < 0.02 or abs(island.windowOpacity() - exp_op) < 0.02
-        assert island._eyes_timer.isActive(), "Ojitos deben reanudarse al salir de juego"
+        assert island.vram_guard._poll_timer.isActive(), "Agente VramGuard debe permanecer activo en escritorio"
 
         # 5b) Desactivar gaming_hub y monitors -> 0% consumo de background timers/workers
         island.set_module_enabled("gaming_hub", False)
@@ -1366,7 +1361,6 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         )
         QApplication.processEvents()
         assert island.media.cached_source_aumid == "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
-        assert not island._eyes_timer.isActive()
         island._trigger_click_pulse()
         assert island._click_pulse_anim.duration() == 120
         assert island._click_pulse_anim.state() == QPropertyAnimation.State.Running
@@ -1761,7 +1755,7 @@ def test_v341_fixes(tmp_dir: Path) -> None:
 
         island.media.inject_preview(MediaSnapshot(source="none"), None)
         island._oled_care_active = True
-        island._eye_mood = "sleep"
+        island._oled_idle_sleep = True
         island.set_theme("oled_dynamic")
         assert not island._is_oled_music_compact()
         assert abs(island.windowOpacity() - 1.0) <= 0.02
@@ -1891,13 +1885,9 @@ def test_v35_final_touches(tmp_dir: Path) -> None:
     island.show()
     QApplication.processEvents()
     try:
-        island.set_robot_name("Nus")
-        assert island._robot_name == "Nus"
-        assert st.get_setting("robot_name", "") == "Nus"
         island.expand("home")
         _wait_morph(island)
-        assert island.home_tab.mascot.robot_name == "Nus"
-        assert "Nus" in island.home_tab.mascot.toolTip()
+        assert not hasattr(island.home_tab, "mascot")
         island.collapse()
         _wait_morph(island)
 
@@ -1925,7 +1915,8 @@ def test_v35_final_touches(tmp_dir: Path) -> None:
         assert hasattr(sw.settings_tab, "otp_win_badge")
         assert hasattr(sw.settings_tab, "_haptics_sw")
         assert hasattr(sw.settings_tab, "_launchers_sw")
-        assert hasattr(sw.settings_tab, "robot_name_in")
+        assert not hasattr(sw.settings_tab, "robot_name_in")
+        assert not hasattr(sw.settings_tab, "_mascot_anim_sw")
         sw.close()
         QApplication.processEvents()
     finally:
@@ -2848,13 +2839,13 @@ def test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir: Path) -> None:
 
 
 def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
+    from app.services.media_service import MediaSnapshot
     from app.themes import get_theme
+    from app.ui import island_window as iw_mod
     from app.ui import mascot as mascot_mod
     from app.ui.mascot import MascotWidget
 
-    # 1) MascotWidget: en reposo con cursor quieto no redibuja a 25 FPS y se detiene al desactivar
-    from app.ui import island_window as iw_mod
-
+    # 1) MascotWidget (módulo legacy) sigue estable si se importa directamente
     orig_blink = mascot_mod._blink_openness
     orig_idle_m = mascot_mod.get_idle_seconds
     orig_idle_iw = iw_mod.get_idle_seconds
@@ -2888,9 +2879,7 @@ def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
         mascot_mod.get_idle_seconds = orig_idle_m
         m.close()
 
-    # 2) IslandWindow + SettingsTab interruptor "Animación de mascota y ojos"
-    from app.services.media_service import MediaSnapshot
-
+    # 2) IslandWindow sin Ailo (ojos/avatar), con VramGuard activo y aura homogénea en TODAS las pestañas
     st = StorageManager(tmp_dir / "fase4_mascot.db")
     island = IslandWindow(st)
     island.media.inject_preview(MediaSnapshot(), None)
@@ -2899,35 +2888,27 @@ def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
     island._active_download = None
     island.show()
     QApplication.processEvents()
-    island._update_eyes_timer_state()
     try:
-        assert island._eyes_timer.isActive()
-        island._next_blink_mono = time.monotonic() + 30.0
-        island._blink_start_mono = 0.0
-        island._eye_idle_cooldown_until = 0.0
-        island._eye_gaze = (0.0, 0.0)
-        island._eye_mood = "normal"
-        island_updates = [0]
-        orig_island_update = island.update
-        island.update = lambda *a, **kw: (island_updates.__setitem__(0, island_updates[0] + 1), orig_island_update(*a, **kw))[1]
-        island._on_eyes_tick()
-        island._on_eyes_tick()
-        assert island._eyes_timer.interval() >= 200
-        assert island_updates[0] == 0, f"IslandWindow redibujó ojitos en reposo sin cambios: {island_updates[0]}"
-        island.update = orig_island_update
+        assert not hasattr(island, "_eyes_timer")
+        assert island.vram_guard is not None
+        assert island.vram_guard._poll_timer.isActive()
+
+        # Aura homogénea en todas las pestañas para album_aura y oled_dynamic
+        for tid in ("album_aura", "oled_dynamic"):
+            island.set_theme(tid)
+            island._update_album_aura_from_art(_generate_demo_artwork())
+            dyn_acc = island._dynamic_accent
+            for tab_id in ("home", "music", "todos", "clipboard", "gemini", "shelf", "weather", "pomodoro", "notifications"):
+                island._current_tab_id = tab_id
+                assert island._target_aura_strength() == 1.0, f"{tid}/{tab_id} no mantuvo aura_strength=1.0"
+                assert island._active_brand_accent() == dyn_acc, f"{tid}/{tab_id} no usó acento del álbum"
+            assert island._theme.id == tid
+            assert island._theme.accent == dyn_acc
 
         sw = island.open_settings_window(open_integrations=False)
         QApplication.processEvents()
-        assert hasattr(sw.settings_tab, "_mascot_anim_sw")
-        assert sw.settings_tab._mascot_anim_sw.isChecked() is True
-        sw.settings_tab._mascot_anim_sw.setChecked(False)
-        QApplication.processEvents()
-        assert st.get_setting("mascot_animations_enabled", True) is False
-        assert not island._eyes_timer.isActive()
-        sw.settings_tab._mascot_anim_sw.setChecked(True)
-        QApplication.processEvents()
-        assert st.get_setting("mascot_animations_enabled", False) is True
-        assert island._eyes_timer.isActive()
+        assert not hasattr(sw.settings_tab, "_mascot_anim_sw")
+        assert not hasattr(sw.settings_tab, "robot_name_in")
         sw.close()
         QApplication.processEvents()
     finally:
@@ -2944,7 +2925,7 @@ def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
     assert "IMAP IDLE" in readme_txt
     assert "BODY.PEEK" in readme_txt
     assert "DPAPI" in readme_txt
-    print("[PASS] Fase 4 Pendientes: Mascota eficiente en reposo, interruptor en Ajustes y README")
+    print("[PASS] Fase 4: Idle limpio sin Ailo, VramGuard activo, aura homogénea en todas las pestañas y README")
 
 
 def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:

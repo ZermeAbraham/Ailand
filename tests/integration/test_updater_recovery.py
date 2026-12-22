@@ -197,8 +197,14 @@ class UpdaterRecoveryIntegrationTests(unittest.TestCase):
             text=True,
             timeout=30,
         )
-        self.assertNotEqual(r_rb.returncode, 0)
+        self.assertNotEqual(
+            r_rb.returncode,
+            0,
+            f"stdout={r_rb.stdout!r} stderr={r_rb.stderr!r}",
+        )
         self.assertEqual((app_rb / "Ailand.exe").read_bytes(), b"GOOD_PREV")
+        self.assertTrue((upd_rb / "update_error.log").exists())
+        self.assertFalse((upd_rb / "stage_unzip").exists())
 
     @unittest.skipUnless(os.name == "nt", "Scripts PowerShell solo en Windows")
     def test_ps1_exe_update_success_and_missing_source_rollback(self) -> None:

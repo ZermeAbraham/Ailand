@@ -36,7 +36,7 @@ else:
 # Dimensiones del Dynamic Island (píxeles lógicos)
 COMPACT_HWND_W = 172
 COMPACT_HWND_H = 58
-COMPACT_IDLE_W = 148
+COMPACT_IDLE_W = 124
 COMPACT_IDLE_H = 34
 COMPACT_PILL_W = 328
 COMPACT_PILL_H = 38

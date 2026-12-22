@@ -23,9 +23,8 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon, wmo_to_icon_name
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.media_service import MediaSnapshot
-from app.themes import THEMES, ThemeSpec, accent_foreground_color
+from app.themes import ThemeSpec, accent_foreground_color
 from app.ui.design_widgets import AuraCoverWidget, ElidedLabel
-from app.ui.mascot import MascotWidget
 from app.ui.motion import fade_widget
 from app.ui.thumbs import load_thumb
 
@@ -204,8 +203,6 @@ class HomeTab(QWidget):
         self._recent_clip: Optional[dict] = None
         self._clip_anim: Optional[QVariantAnimation] = None
         self._hero_fade_anim: Optional[QVariantAnimation] = None
-        self._robot_name = "Ailo"
-        self._greet_idx = 0
         self._gemini_enabled = True
         self._pomodoro_enabled = True
         self._shelf_enabled = True
@@ -354,12 +351,8 @@ class HomeTab(QWidget):
         self.btn_idle_music.setStyleSheet("padding: 2px 12px; border-radius: 13px;")
         self.btn_idle_music.clicked.connect(lambda: on_switch_tab("music"))
 
-        self.mascot = MascotWidget(next(iter(THEMES.values())), size=70, robot_name=self._robot_name, parent=self.idle_hero_card)
-        self.mascot.clicked.connect(self._on_mascot_clicked)
-
         top_idle.addWidget(self.idle_clock_lbl)
         top_idle.addLayout(date_col, 1)
-        top_idle.addWidget(self.mascot)
         top_idle.addWidget(self.btn_idle_music)
         il.addLayout(top_idle)
 
@@ -841,25 +834,6 @@ class HomeTab(QWidget):
         arc_col = self._aura_primary.name() if theme.is_album_aura else ("#E57373" if is_dark else theme.accent)
         track = "rgba(255,255,255,26)" if is_dark else "rgba(20,24,33,26)"
         self.mini_arc.set_data(self.mini_arc._prog, arc_col, track, text_color=fg_main)
-        self.mascot.set_theme(theme)
-
-    def set_robot_name(self, name: str) -> None:
-        clean = (name or "").strip()[:24] or "Ailo"
-        self._robot_name = clean
-        self.mascot.set_name(clean)
-
-    def _on_mascot_clicked(self) -> None:
-        phrases = (
-            "¡Listo para ayudarte!",
-            "Todo en orden por aquí.",
-            "¿Abrimos música o revisamos pendientes?",
-        )
-        msg = phrases[self._greet_idx % len(phrases)]
-        self._greet_idx += 1
-        self._on_toast(self._robot_name, msg)
-
-    def set_mascot_paused(self, paused: bool) -> None:
-        self.mascot.set_paused(paused)
 
     def update_position(self, pos_ms: int, dur_ms: int) -> None:
         if dur_ms > 0:
@@ -872,7 +846,6 @@ class HomeTab(QWidget):
         self, snap: MediaSnapshot, artwork: Optional[QImage], active_lyric: str, theme: ThemeSpec
     ) -> None:
         has_media = snap.source != "none"
-        self.mascot.set_playing(bool(has_media and snap.is_playing), theme.accent)
         target_idx = 0 if has_media else 1
         changed = self.hero_stack.currentIndex() != target_idx
         self.hero_stack.setCurrentIndex(target_idx)

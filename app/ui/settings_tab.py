@@ -780,16 +780,6 @@ class SettingsTab(QWidget):
         self._snow_sw = self._make_switch(snow_effect, on_snow_effect)
         g_fx.add_row("Efecto nieve en panel abierto", self._snow_sw, "Desactivado = 0% CPU extra")
 
-        self._mascot_anim_sw = self._make_switch(
-            self._mascot_animations_enabled,
-            self._handle_mascot_animations_toggle,
-        )
-        g_fx.add_row(
-            "Animación de mascota y ojos",
-            self._mascot_anim_sw,
-            "Redibuja solo al mover el cursor o parpadear; desactivado = 0 FPS en reposo",
-        )
-
         op_box = QWidget()
         op_lay = QHBoxLayout(op_box)
         op_lay.setContentsMargins(0, 0, 0, 0)
@@ -808,22 +798,6 @@ class SettingsTab(QWidget):
         op_lay.addWidget(self.glass_slider)
         op_lay.addWidget(self.glass_val_lbl)
         g_fx.add_row("Opacidad del cristal", op_box)
-
-        robot_box = QWidget()
-        rbl = QHBoxLayout(robot_box)
-        rbl.setContentsMargins(0, 0, 0, 0)
-        rbl.setSpacing(6)
-        self.robot_name_in = QLineEdit()
-        self.robot_name_in.setPlaceholderText("Ej. Ailo, Nova, Bit...")
-        self.robot_name_in.setText(self._robot_name)
-        self.robot_name_in.setFixedWidth(140)
-        self.robot_name_in.returnPressed.connect(self._save_robot_name)
-        btn_save_robot = QPushButton("Guardar")
-        btn_save_robot.setObjectName("AccentBtn")
-        btn_save_robot.clicked.connect(self._save_robot_name)
-        rbl.addWidget(self.robot_name_in)
-        rbl.addWidget(btn_save_robot)
-        g_fx.add_row("Nombre del robot", robot_box, "Compañero animado en Inicio")
         vl.addWidget(g_fx)
 
         vl.addStretch()
@@ -1584,18 +1558,6 @@ class SettingsTab(QWidget):
             self.gemini.refresh_available_models(force=True)
         self._update_integrations_summary()
         self._on_toast("Gemini API", "Clave guardada localmente.")
-
-    def _save_robot_name(self) -> None:
-        clean = self.robot_name_in.text().strip()[:24] or "Ailo"
-        self.robot_name_in.setText(clean)
-        self._robot_name = clean
-        if self._on_robot_name is not None:
-            self._on_robot_name(clean)
-
-    def _handle_mascot_animations_toggle(self, enabled: bool) -> None:
-        self._mascot_animations_enabled = bool(enabled)
-        if self._on_mascot_animations_enabled is not None:
-            self._on_mascot_animations_enabled(self._mascot_animations_enabled)
 
     def _handle_home_diagnostics_toggle(self, enabled: bool) -> None:
         self._show_home_diagnostics = bool(enabled)
