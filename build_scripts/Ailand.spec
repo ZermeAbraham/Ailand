@@ -30,6 +30,7 @@ hidden_imports = sorted(
             "app.ui.hotkey_filter",
             "app.ui.controllers",
             "app.ui.controllers.gaming_controller",
+            "app.ui.controllers.contextual_actions_controller",
             "app.version",
             "app.crypto",
             "app.services.archive_utils",

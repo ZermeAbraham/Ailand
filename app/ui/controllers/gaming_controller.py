@@ -23,7 +23,6 @@ from app.services.win32_windows import (
     launch_or_focus_playnite,
 )
 from app.themes import build_stylesheet
-from app.ui.compact_pill import ToastAction
 from app.ui.perf_overlay import PerfOverlayWindow
 from modules.display_audio import detect_screen_is_oled
 from modules.game_library import launch_game
@@ -308,34 +307,7 @@ class GamingController(QObject):
                 w.vram_guard.set_active(True)
                 w.context_service.set_suspended(True)
 
-                if w.discord.should_prompt_for_game(exe_name, pretty_name):
-                    target = w.discord.target_display_name()
-                    w._discord_game_pending_name = pretty_name
-                    w._discord_game_hide_timer.start(10_000)
-                    self.sync_gamer_isolation(force_trim=True)
-                    w._apply_theme_everywhere()
-                    w.show()
-
-                    def _join_now() -> None:
-                        w._discord_joined_for_game = True
-                        w._discord_game_hide_timer.stop()
-                        w.discord.join_target_channel_async()
-                        self.finalize_delayed_game_hide()
-
-                    def _skip_now() -> None:
-                        w._discord_game_hide_timer.stop()
-                        self.finalize_delayed_game_hide()
-
-                    w.show_toast(
-                        f"¿Entrar a voz en {target}?",
-                        f"{pretty_name} • Se oculta en 10 s • Ctrl+Alt+D",
-                        duration_ms=10_000,
-                        category="discord",
-                        actions=[
-                            ToastAction("join_discord", "Unirme", True, _join_now),
-                            ToastAction("skip_discord", "Ahora no", False, _skip_now),
-                        ],
-                    )
+                if w.contextual.prompt_discord_on_game_start(exe_name, pretty_name):
                     return
 
                 self.paused_for_game = True
