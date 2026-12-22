@@ -9,6 +9,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -169,54 +170,58 @@ class V45FeaturesTests(unittest.TestCase):
 
     def test_island_discord_10s_prompt_hangup_and_hud_over_paused_game(self) -> None:
         st = StorageManager(self.tmp / "disc_isl.db")
-        isl = IslandWindow(st)
-        isl.show()
-        pump_events(0.05)
-        try:
-            isl.discord.save_config(
-                enabled=True,
-                target_guild_name="pordos",
-                target_channel_id="999888777",
-                target_channel_name="Voz",
-                trigger_games=["cs2.exe"],
-                ask_on_game_start=True,
-                ask_on_game_exit=True,
-            )
-            isl._on_heavy_game_changed(True, "cs2.exe")
-            self.assertTrue(isl._discord_game_hide_timer.isActive())
-            self.assertEqual(isl._toast_category, "discord")
-            self.assertIn("pordos", isl._toast_title)
-            self.assertFalse(isl._paused_for_game)
-
-            # Simular fin del timer de 10s -> oculta y pausa
-            isl._discord_game_hide_timer.stop()
-            isl._finalize_delayed_game_hide()
-            self.assertTrue(isl._paused_for_game)
-            self.assertFalse(isl.isVisible())
-
-            # Ctrl+Alt+D muestra controles de voz sobre juego pausado
-            with isl.discord._lock:
-                isl.discord._last_state = DiscordVoiceState(
-                    connected=True, in_call=True, channel_id="999888777", channel_name="Voz", muted=False
-                )
-            isl.open_discord_voice_hud()
-            self.assertTrue(isl._discord_hud_over_paused_game)
-            self.assertEqual(isl._toast_category, "discord")
-            self.assertEqual([a.id for a in isl._toast_actions], ["mute", "deaf", "leave"])
-            isl._end_toast()
-            self.assertFalse(isl._discord_hud_over_paused_game)
-            self.assertFalse(isl.isVisible())
-
-            # Al cerrar CS2 -> pregunta si colgar
-            isl._discord_joined_for_game = True
-            isl._on_heavy_game_changed(False, "")
-            self.assertEqual(isl._toast_category, "discord")
-            self.assertEqual([a.id for a in isl._toast_actions], ["hangup_discord", "stay_discord"])
-        finally:
-            isl.shutdown()
-            isl.close()
+        with (
+            mock.patch("app.services.lyrics_service.http_get_json", return_value=(404, {})),
+            mock.patch("app.services.weather_service.http_get_json", return_value=(200, {})),
+        ):
+            isl = IslandWindow(st)
+            isl.show()
             pump_events(0.05)
-            st.close()
+            try:
+                isl.discord.save_config(
+                    enabled=True,
+                    target_guild_name="pordos",
+                    target_channel_id="999888777",
+                    target_channel_name="Voz",
+                    trigger_games=["cs2.exe"],
+                    ask_on_game_start=True,
+                    ask_on_game_exit=True,
+                )
+                isl._on_heavy_game_changed(True, "cs2.exe")
+                self.assertTrue(isl._discord_game_hide_timer.isActive())
+                self.assertEqual(isl._toast_category, "discord")
+                self.assertIn("pordos", isl._toast_title)
+                self.assertFalse(isl._paused_for_game)
+
+                # Simular fin del timer de 10s -> oculta y pausa
+                isl._discord_game_hide_timer.stop()
+                isl._finalize_delayed_game_hide()
+                self.assertTrue(isl._paused_for_game)
+                self.assertFalse(isl.isVisible())
+
+                # Ctrl+Alt+D muestra controles de voz sobre juego pausado
+                with isl.discord._lock:
+                    isl.discord._last_state = DiscordVoiceState(
+                        connected=True, in_call=True, channel_id="999888777", channel_name="Voz", muted=False
+                    )
+                isl.open_discord_voice_hud()
+                self.assertTrue(isl._discord_hud_over_paused_game)
+                self.assertEqual(isl._toast_category, "discord")
+                self.assertEqual([a.id for a in isl._toast_actions], ["mute", "deaf", "leave"])
+                isl._end_toast()
+                self.assertFalse(isl._discord_hud_over_paused_game)
+                self.assertFalse(isl.isVisible())
+
+                # Al cerrar CS2 -> pregunta si colgar
+                isl._discord_joined_for_game = True
+                isl._on_heavy_game_changed(False, "")
+                self.assertEqual(isl._toast_category, "discord")
+                self.assertEqual([a.id for a in isl._toast_actions], ["hangup_discord", "stay_discord"])
+            finally:
+                isl.shutdown()
+                isl.close()
+                pump_events(0.05)
+                st.close()
 
         active_timers = [t for t in isl.findChildren(QTimer) if t.isActive()]
         self.assertEqual(active_timers, [], f"Timers activos tras shutdown: {active_timers}")

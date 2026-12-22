@@ -8,6 +8,7 @@ import threading
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -160,45 +161,49 @@ class ContextualFeaturesTests(unittest.TestCase):
 
     def test_island_contextual_actions_and_clean_shutdown(self) -> None:
         st = StorageManager(self.tmp / "ctx_island.db")
-        isl = IslandWindow(st)
-        isl.show()
-        pump_events(0.05)
-        try:
-            # Captura de pantalla -> toast accionable [Editar, Estante]
-            shot = QImage(200, 120, QImage.Format.Format_ARGB32)
-            shot.fill(QColor("#331122"))
-            shot_path = str(self.tmp / "shot.png")
-            shot.save(shot_path, "PNG")
-            isl._on_screenshot_done(shot_path, shot)
-            self.assertEqual(isl._state, "toast")
-            self.assertEqual([a.id for a in isl._toast_actions], ["edit", "shelf"])
-            isl._end_toast()
+        with (
+            mock.patch("app.services.lyrics_service.http_get_json", return_value=(404, {})),
+            mock.patch("app.services.weather_service.http_get_json", return_value=(200, {})),
+        ):
+            isl = IslandWindow(st)
+            isl.show()
             pump_events(0.05)
+            try:
+                # Captura de pantalla -> toast accionable [Editar, Estante]
+                shot = QImage(200, 120, QImage.Format.Format_ARGB32)
+                shot.fill(QColor("#331122"))
+                shot_path = str(self.tmp / "shot.png")
+                shot.save(shot_path, "PNG")
+                isl._on_screenshot_done(shot_path, shot)
+                self.assertEqual(isl._state, "toast")
+                self.assertEqual([a.id for a in isl._toast_actions], ["edit", "shelf"])
+                isl._end_toast()
+                pump_events(0.05)
 
-            # Descarga ZIP -> toast accionable [Extraer, Carpeta]
-            dl_zip = self.tmp / "bundle.zip"
-            with zipfile.ZipFile(dl_zip, "w") as zf:
-                zf.writestr("a.txt", "ok")
-            isl._on_file_downloaded(str(dl_zip))
-            self.assertEqual(isl._state, "toast")
-            self.assertEqual([a.id for a in isl._toast_actions], ["extract", "reveal"])
-            isl._end_toast()
-            pump_events(0.05)
+                # Descarga ZIP -> toast accionable [Extraer, Carpeta]
+                dl_zip = self.tmp / "bundle.zip"
+                with zipfile.ZipFile(dl_zip, "w") as zf:
+                    zf.writestr("a.txt", "ok")
+                isl._on_file_downloaded(str(dl_zip))
+                self.assertEqual(isl._state, "toast")
+                self.assertEqual([a.id for a in isl._toast_actions], ["extract", "reveal"])
+                isl._end_toast()
+                pump_events(0.05)
 
-            # Contexto en reposo sin música no enciende _compact_pulse_timer
-            isl.media.inject_preview(MediaSnapshot(), None)
-            isl.collapse()
-            pump_events(0.05)
-            isl._on_context_changed(classify_foreground_activity("obsidian.exe"))
-            isl._wave_level = 0.0
-            isl._audio_peak = 0.0
-            isl._update_pulse_rate()
-            self.assertEqual(isl._current_context.kind, "study")
-            self.assertFalse(isl._compact_pulse_timer.isActive())
-        finally:
-            isl.shutdown()
-            isl.close()
-            pump_events(0.05)
+                # Contexto en reposo sin música no enciende _compact_pulse_timer
+                isl.media.inject_preview(MediaSnapshot(), None)
+                isl.collapse()
+                pump_events(0.05)
+                isl._on_context_changed(classify_foreground_activity("obsidian.exe"))
+                isl._wave_level = 0.0
+                isl._audio_peak = 0.0
+                isl._update_pulse_rate()
+                self.assertEqual(isl._current_context.kind, "study")
+                self.assertFalse(isl._compact_pulse_timer.isActive())
+            finally:
+                isl.shutdown()
+                isl.close()
+                pump_events(0.05)
 
         active_timers = [t for t in isl.findChildren(QTimer) if t.isActive()]
         self.assertEqual(active_timers, [], f"Timers activos tras shutdown: {active_timers}")
