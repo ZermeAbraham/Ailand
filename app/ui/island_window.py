@@ -8,11 +8,8 @@ import logging
 import math
 import os
 import random
-import shutil
-import subprocess
 import threading
 import time
-import zipfile
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -20,7 +17,6 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import (
     Property,
-    QAbstractNativeEventFilter,
     QEasingCurve,
     QEvent,
     QPointF,
@@ -95,19 +91,7 @@ from app.config import (
     FULLSCREEN_MICRO_W,
     GAME_BAR_H,
     GAME_BAR_W,
-    HOTKEY_ID_DISP_1,
-    HOTKEY_ID_DISP_2,
-    HOTKEY_ID_DISP_3,
-    HOTKEY_ID_DISP_4,
-    HOTKEY_ID_DISP_5,
-    HOTKEY_ID_DISCORD_HUD,
-    HOTKEY_ID_GEMINI_QUICK,
-    HOTKEY_ID_HDR_TOGGLE,
-    HOTKEY_ID_ORB_MODE,
     HOTKEY_ID_OTP_PASTE,
-    HOTKEY_ID_PERF_OVERLAY,
-    HOTKEY_ID_SCREENSHOT,
-    HOTKEY_ID_UI_MODE,
     HOVER_OPEN_DELAY_MS,
     MINIMAL_HUB_H,
     MINIMAL_HUB_W,
@@ -144,6 +128,7 @@ from app.glass import (
     lerp_color,
 )
 from app.icons import get_icon
+from app.services.archive_utils import extract_zip_safely as _extract_zip_safely
 from app.services.audio_meter_service import AudioMeterService
 from app.services.clipboard_service import ClipboardService
 from app.services.context_service import (
@@ -166,6 +151,11 @@ from app.services.system_monitor import SystemMonitorService, prettify_game_name
 from app.services.telemetry_service import ProcessTelemetry
 from app.services.updater_service import UpdateInfo, UpdaterService
 from app.services.weather_service import WeatherService
+from app.services.win32_helpers import (
+    is_screenshot_system_notification as _is_screenshot_system_notification,
+    raise_topmost_noactivate as _raise_topmost_noactivate,
+    reveal_in_explorer as _reveal_in_explorer,
+)
 from app.services.win32_windows import (
     close_launchers_for_game,
     close_process_cleanly,
@@ -192,6 +182,7 @@ from app.ui.compact_pill import (
     resolve_compact_lyric_text,
 )
 from app.ui.home_tab import HomeTab
+from app.ui.hotkey_filter import GlobalHotkeyFilter as GlobalHotkeyFilter
 from app.ui.mascot import IDLE_SLEEP_SEC, get_idle_seconds
 from app.ui.motion import (
     SlidingNavCapsule,
@@ -235,13 +226,6 @@ _NAV_ICONS = {
 }
 
 _FULL_TABS_ORDER = ("home", "music", "todos", "weather", "pomodoro", "clipboard", "gemini", "shelf")
-_HOTKEY_TO_DISPLAY_SLOT: dict[int, int] = {
-    HOTKEY_ID_DISP_1: 0,
-    HOTKEY_ID_DISP_2: 1,
-    HOTKEY_ID_DISP_3: 2,
-    HOTKEY_ID_DISP_4: 3,
-    HOTKEY_ID_DISP_5: 4,
-}
 _PIXEL_SHIFT_OFFSETS: tuple[tuple[int, int], ...] = (
     (0, 0),
     (1, 0),
@@ -256,166 +240,6 @@ _PIXEL_SHIFT_OFFSETS: tuple[tuple[int, int], ...] = (
 _IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
 _ARCHIVE_EXTS: frozenset[str] = frozenset({".rar", ".7z", ".tar", ".gz"})
 _INSTALLER_EXTS: frozenset[str] = frozenset({".exe", ".msi", ".msix"})
-_MAX_ZIP_EXTRACT_FILES = 500
-_MAX_ZIP_EXTRACT_BYTES = 512 * 1024 * 1024
-
-
-_SCREENSHOT_NOTIF_MARKERS: tuple[str, ...] = (
-    "snipping",
-    "recortes",
-    "screenclipping",
-    "screen sketch",
-    "captura guardada",
-    "screenshot saved",
-    "recorte copiado",
-    "copied to clipboard",
-)
-
-
-def _raise_topmost_noactivate(hwnd: int) -> None:
-    """Re-eleva la isla sobre overlays de Windows sin robar foco (HWND_TOPMOST | SWP_NOACTIVATE)."""
-    if not hwnd:
-        return
-    try:
-        ctypes.windll.user32.SetWindowPos(int(hwnd), -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
-    except Exception:
-        pass
-
-
-def _is_screenshot_system_notification(item: NotificationItem) -> bool:
-    blob = f"{item.source_app} {item.title} {item.body}".lower()
-    return any(marker in blob for marker in _SCREENSHOT_NOTIF_MARKERS)
-
-
-def _extract_zip_safely(zip_path: Path, cancel_event: Optional[threading.Event] = None) -> Optional[Path]:
-    """Extrae un archivo ZIP en una subcarpeta segura previniendo Zip Slip, zip-bombs y bloqueos UI."""
-    if not zip_path.exists() or not zip_path.is_file():
-        return None
-    target_dir = zip_path.parent / zip_path.stem
-    idx = 1
-    while target_dir.exists() and any(target_dir.iterdir()):
-        target_dir = zip_path.parent / f"{zip_path.stem}_{idx}"
-        idx += 1
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target_root = target_dir.resolve()
-
-    try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            infos = zf.infolist()
-            if len(infos) > _MAX_ZIP_EXTRACT_FILES:
-                log.warning("ZIP excede límite de archivos (%s)", len(infos))
-                return None
-            total_uncompressed = 0
-            for info in infos:
-                total_uncompressed += max(0, int(info.file_size))
-                if total_uncompressed > _MAX_ZIP_EXTRACT_BYTES:
-                    log.warning("ZIP excede límite de tamaño descomprimido")
-                    return None
-                dest = (target_root / info.filename).resolve()
-                if dest != target_root and target_root not in dest.parents:
-                    log.warning("ZIP rechazado por ruta insegura (Zip Slip): %s", info.filename)
-                    return None
-            for info in infos:
-                if cancel_event is not None and cancel_event.is_set():
-                    shutil.rmtree(target_dir, ignore_errors=True)
-                    return None
-                dest = (target_root / info.filename).resolve()
-                if info.is_dir():
-                    dest.mkdir(parents=True, exist_ok=True)
-                    continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src, open(dest, "wb") as dst:
-                    while True:
-                        if cancel_event is not None and cancel_event.is_set():
-                            dst.close()
-                            shutil.rmtree(target_dir, ignore_errors=True)
-                            return None
-                        chunk = src.read(65536)
-                        if not chunk:
-                            break
-                        dst.write(chunk)
-        return target_dir
-    except Exception as exc:
-        shutil.rmtree(target_dir, ignore_errors=True)
-        log.warning("Error extrayendo ZIP (%s): %s", zip_path, exc)
-        return None
-
-
-def _reveal_in_explorer(file_path: str) -> None:
-    try:
-        norm = os.path.normpath(str(file_path))
-        if os.path.isdir(norm):
-            subprocess.Popen(["explorer.exe", norm])
-        else:
-            subprocess.Popen(["explorer.exe", f"/select,{norm}"])
-    except Exception as exc:
-        log.debug("No se pudo revelar en Explorador (%s): %s", file_path, exc)
-
-
-class GlobalHotkeyFilter(QAbstractNativeEventFilter):
-    """Captura WM_HOTKEY en Windows para Ailand y perfiles de monitores (Ctrl+Alt+Shift+1..5)."""
-
-    def __init__(
-        self,
-        on_screenshot_hotkey,
-        on_gemini_quick=None,
-        on_toggle_ui_mode=None,
-        on_toggle_orb=None,
-        on_switch_display_profile=None,
-        on_toggle_perf_overlay=None,
-        on_toggle_hdr=None,
-        on_power_resume=None,
-        on_paste_otp=None,
-        on_toggle_discord_hud=None,
-    ) -> None:
-        super().__init__()
-        self._on_shot = on_screenshot_hotkey
-        self._on_gemini_quick = on_gemini_quick
-        self._on_toggle_ui_mode = on_toggle_ui_mode
-        self._on_toggle_orb = on_toggle_orb
-        self._on_switch_display_profile = on_switch_display_profile
-        self._on_toggle_perf_overlay = on_toggle_perf_overlay
-        self._on_toggle_hdr = on_toggle_hdr
-        self._on_power_resume = on_power_resume
-        self._on_paste_otp = on_paste_otp
-        self._on_toggle_discord_hud = on_toggle_discord_hud
-
-    def nativeEventFilter(self, eventType, message):
-        if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
-            msg = wintypes.MSG.from_address(int(message))
-            if msg.message == 0x0218 and int(msg.wParam) in (7, 18):  # WM_POWERBROADCAST (Resume)
-                if self._on_power_resume is not None:
-                    QTimer.singleShot(250, self._on_power_resume)
-            if msg.message == 0x0312:  # WM_HOTKEY
-                if msg.wParam == HOTKEY_ID_SCREENSHOT:
-                    QTimer.singleShot(0, self._on_shot)
-                    return True, 0
-                if msg.wParam == HOTKEY_ID_GEMINI_QUICK and self._on_gemini_quick is not None:
-                    QTimer.singleShot(0, self._on_gemini_quick)
-                    return True, 0
-                if msg.wParam == HOTKEY_ID_UI_MODE and self._on_toggle_ui_mode is not None:
-                    QTimer.singleShot(0, self._on_toggle_ui_mode)
-                    return True, 0
-                if msg.wParam == HOTKEY_ID_ORB_MODE and self._on_toggle_orb is not None:
-                    QTimer.singleShot(0, self._on_toggle_orb)
-                    return True, 0
-                if msg.wParam == HOTKEY_ID_PERF_OVERLAY and self._on_toggle_perf_overlay is not None:
-                    QTimer.singleShot(0, self._on_toggle_perf_overlay)
-                    return True, 0
-                if msg.wParam == HOTKEY_ID_HDR_TOGGLE and self._on_toggle_hdr is not None:
-                    QTimer.singleShot(0, lambda: self._on_toggle_hdr(None))
-                    return True, 0
-                if msg.wParam == HOTKEY_ID_OTP_PASTE and self._on_paste_otp is not None:
-                    QTimer.singleShot(0, self._on_paste_otp)
-                    return True, 0
-                if msg.wParam == HOTKEY_ID_DISCORD_HUD and self._on_toggle_discord_hud is not None:
-                    QTimer.singleShot(0, self._on_toggle_discord_hud)
-                    return True, 0
-                slot_idx = _HOTKEY_TO_DISPLAY_SLOT.get(int(msg.wParam))
-                if slot_idx is not None and self._on_switch_display_profile is not None:
-                    QTimer.singleShot(0, lambda idx=slot_idx: self._on_switch_display_profile(idx))
-                    return True, 0
-        return False, 0
 
 
 class IslandWindow(QWidget):
