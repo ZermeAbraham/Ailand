@@ -22,7 +22,9 @@ $AppDist = Join-Path $DistDir "Ailand"
 $DistExe = Join-Path $AppDist "Ailand.exe"
 $ZipPath = Join-Path $ReleaseDir "Ailand-Windows.zip"
 
-Write-Host "[1/4] Verificando icono de marca..."
+Write-Host "[1/4] Verificando consistencia de version e icono de marca..."
+& $Py (Join-Path $Root "build_scripts\sync_version.py") --check
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not (Test-Path (Join-Path $Root "assets\ailand.ico"))) {
     & $Py (Join-Path $Root "build_scripts\make_icon.py")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

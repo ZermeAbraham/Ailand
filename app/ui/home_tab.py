@@ -66,6 +66,32 @@ def _round_pixmap(img: QImage, size: int, radius: int = 12) -> QPixmap:
 class _MiniPomoArc(QWidget):
     """Anillo fino de Pomodoro con el tiempo centrado en su interior."""
 
+    @staticmethod
+    def _make_v_divider(parent: QWidget) -> QWidget:
+        wrap = QWidget(parent)
+        wrap.setFixedWidth(1)
+        vl = QVBoxLayout(wrap)
+        vl.setContentsMargins(0, 12, 0, 12)
+        vl.setSpacing(0)
+        line = QFrame(wrap)
+        line.setObjectName("HomeDivider")
+        line.setFixedWidth(1)
+        vl.addWidget(line, 1)
+        return wrap
+
+    @staticmethod
+    def _make_h_divider(parent: QWidget) -> QWidget:
+        wrap = QWidget(parent)
+        wrap.setFixedHeight(1)
+        hl = QHBoxLayout(wrap)
+        hl.setContentsMargins(8, 0, 8, 0)
+        hl.setSpacing(0)
+        line = QFrame(wrap)
+        line.setObjectName("HomeDivider")
+        line.setFixedHeight(1)
+        hl.addWidget(line, 1)
+        return wrap
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setFixedSize(88, 88)
@@ -119,6 +145,32 @@ class _MiniPomoArc(QWidget):
 class HomeTab(QWidget):
     """Vista resumen Bento limpia sin bordes duros, adaptativa según si hay música activa."""
 
+    @staticmethod
+    def _make_v_divider(parent: QWidget) -> QWidget:
+        wrap = QWidget(parent)
+        wrap.setFixedWidth(1)
+        vl = QVBoxLayout(wrap)
+        vl.setContentsMargins(0, 12, 0, 12)
+        vl.setSpacing(0)
+        line = QFrame(wrap)
+        line.setObjectName("HomeDivider")
+        line.setFixedWidth(1)
+        vl.addWidget(line, 1)
+        return wrap
+
+    @staticmethod
+    def _make_h_divider(parent: QWidget) -> QWidget:
+        wrap = QWidget(parent)
+        wrap.setFixedHeight(1)
+        hl = QHBoxLayout(wrap)
+        hl.setContentsMargins(8, 0, 8, 0)
+        hl.setSpacing(0)
+        line = QFrame(wrap)
+        line.setObjectName("HomeDivider")
+        line.setFixedHeight(1)
+        hl.addWidget(line, 1)
+        return wrap
+
     def __init__(
         self,
         converter: SmartConverterService,
@@ -159,17 +211,20 @@ class HomeTab(QWidget):
         self._shelf_enabled = True
         self._weather_enabled = True
 
+        self.setObjectName("HomeTabRoot")
         root_lay = QVBoxLayout(self)
-        root_lay.setContentsMargins(0, 2, 0, 0)
-        root_lay.setSpacing(12)
+        root_lay.setContentsMargins(2, 2, 2, 0)
+        root_lay.setSpacing(6)
 
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(12)
+        top_row.setSpacing(8)
         bot_row = QHBoxLayout()
         bot_row.setContentsMargins(0, 0, 0, 0)
-        bot_row.setSpacing(12)
+        bot_row.setSpacing(8)
+        self._home_h_divider = self._make_h_divider(self)
         root_lay.addLayout(top_row, 10)
+        root_lay.addWidget(self._home_h_divider)
         root_lay.addLayout(bot_row, 11)
 
         # ── 1) Stack adaptativo (Row 0, Col 0..1): Música activa vs Reposo ──
@@ -177,9 +232,9 @@ class HomeTab(QWidget):
 
         # Index 0: Tarjeta Música + Letra + Progreso
         self.music_card = QFrame()
-        self.music_card.setObjectName("Card")
+        self.music_card.setObjectName("HomeSection")
         ml = QHBoxLayout(self.music_card)
-        ml.setContentsMargins(14, 12, 16, 12)
+        ml.setContentsMargins(10, 8, 12, 8)
         ml.setSpacing(12)
 
         self.art_label = AuraCoverWidget(cover_size=102, glow_pad=12, radius=13)
@@ -220,8 +275,8 @@ class HomeTab(QWidget):
 
         info_col.addSpacing(2)
         self.lyric_preview = ElidedLabel("♪ Letras sincronizadas listas")
-        self.lyric_preview.setObjectName("Badge")
-        self.lyric_preview.setStyleSheet("padding: 3px 10px; border-radius: 10px; font-weight: 500;")
+        self.lyric_preview.setObjectName("HomeLyricLine")
+        self.lyric_preview.setStyleSheet("padding: 2px 0px; font-size: 12px; font-weight: 500; background: transparent; border: none;")
         self.lyric_preview.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lyric_preview.installEventFilter(self)
         info_col.addWidget(self.lyric_preview)
@@ -275,9 +330,9 @@ class HomeTab(QWidget):
 
         # Index 1: Tarjeta útil en reposo (sin música)
         self.idle_hero_card = QFrame()
-        self.idle_hero_card.setObjectName("Card")
+        self.idle_hero_card.setObjectName("HomeSection")
         il = QVBoxLayout(self.idle_hero_card)
-        il.setContentsMargins(18, 14, 18, 14)
+        il.setContentsMargins(10, 8, 12, 8)
         il.setSpacing(10)
 
         top_idle = QHBoxLayout()
@@ -342,12 +397,14 @@ class HomeTab(QWidget):
         self.hero_stack.addWidget(self.idle_hero_card)
         self.hero_stack.setCurrentIndex(1)
         top_row.addWidget(self.hero_stack, 17)
+        self._top_v_divider = self._make_v_divider(self)
+        top_row.addWidget(self._top_v_divider)
 
         # ── 2) Tarjeta Clima (Row 0, Col 2) ──────────────────────────────────
         self.weather_card = QFrame()
-        self.weather_card.setObjectName("Card")
+        self.weather_card.setObjectName("HomeSection")
         wl = QVBoxLayout(self.weather_card)
-        wl.setContentsMargins(16, 14, 16, 14)
+        wl.setContentsMargins(10, 8, 10, 8)
         wl.setSpacing(5)
 
         w_top = QHBoxLayout()
@@ -383,9 +440,9 @@ class HomeTab(QWidget):
 
         # ── 3) Tarjeta Pomodoro Express (Row 1, Col 0) ───────────────────────
         self.pomo_card = QFrame()
-        self.pomo_card.setObjectName("Card")
+        self.pomo_card.setObjectName("HomeSection")
         pl = QVBoxLayout(self.pomo_card)
-        pl.setContentsMargins(16, 13, 16, 14)
+        pl.setContentsMargins(10, 8, 10, 8)
         pl.setSpacing(6)
 
         p_hdr = QHBoxLayout()
@@ -432,12 +489,14 @@ class HomeTab(QWidget):
         p_btns.addWidget(btn_pomo_open)
         pl.addLayout(p_btns)
         bot_row.addWidget(self.pomo_card, 1)
+        self._bot_v_divider_1 = self._make_v_divider(self)
+        bot_row.addWidget(self._bot_v_divider_1)
 
         # ── 4) Tarjeta Tareas de Hoy (Row 1, Col 1) ──────────────────────────
         self.agenda_card = QFrame()
-        self.agenda_card.setObjectName("Card")
+        self.agenda_card.setObjectName("HomeSection")
         al = QVBoxLayout(self.agenda_card)
-        al.setContentsMargins(16, 13, 16, 14)
+        al.setContentsMargins(10, 8, 10, 8)
         al.setSpacing(7)
 
         a_hdr = QHBoxLayout()
@@ -455,9 +514,9 @@ class HomeTab(QWidget):
         al.addLayout(a_hdr)
 
         self.top_task_highlight = QFrame()
-        self.top_task_highlight.setObjectName("CardAlt")
+        self.top_task_highlight.setObjectName("HomeInsetRow")
         thl = QHBoxLayout(self.top_task_highlight)
-        thl.setContentsMargins(10, 7, 10, 7)
+        thl.setContentsMargins(0, 2, 0, 2)
         self.top_task_hl_lbl = ElidedLabel("Todas tus actividades completadas")
         self.top_task_hl_lbl.setObjectName("Subtitle")
         thl.addWidget(self.top_task_hl_lbl, 1)
@@ -481,12 +540,14 @@ class HomeTab(QWidget):
         btn_todos.clicked.connect(lambda: on_switch_tab("todos"))
         al.addWidget(btn_todos)
         bot_row.addWidget(self.agenda_card, 1)
+        self._bot_v_divider_2 = self._make_v_divider(self)
+        bot_row.addWidget(self._bot_v_divider_2)
 
         # ── 5) Tarjeta Centro Rápido: IA, Captura y Clip (Row 1, Col 2) ──────
         self.tools_card = QFrame()
-        self.tools_card.setObjectName("Card")
+        self.tools_card.setObjectName("HomeSection")
         tl = QVBoxLayout(self.tools_card)
-        tl.setContentsMargins(16, 13, 16, 14)
+        tl.setContentsMargins(10, 8, 10, 8)
         tl.setSpacing(7)
 
         t_hdr = QHBoxLayout()
@@ -528,7 +589,7 @@ class HomeTab(QWidget):
 
         # Tarjeta efímera de Portapapeles Reciente (visible 5 min tras copiar)
         self.recent_clip_card = QFrame()
-        self.recent_clip_card.setObjectName("CardAlt")
+        self.recent_clip_card.setObjectName("HomeRecentClip")
         self.recent_clip_card.setMaximumHeight(0)
         self.recent_clip_card.setVisible(False)
         rcl = QHBoxLayout(self.recent_clip_card)
@@ -627,7 +688,9 @@ class HomeTab(QWidget):
         self._weather_enabled = bool(weather)
 
         self.weather_card.setVisible(self._weather_enabled)
+        self._top_v_divider.setVisible(self._weather_enabled)
         self.pomo_card.setVisible(self._pomodoro_enabled)
+        self._bot_v_divider_1.setVisible(self._pomodoro_enabled)
         self.btn_gemini_quick.setVisible(self._gemini_enabled)
         self.btn_rc_shelf.setVisible(self._shelf_enabled)
         self.tools_title_lbl.setText(
@@ -686,6 +749,77 @@ class HomeTab(QWidget):
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
         is_dark = theme.is_dark
+        div_col = "rgba(255, 255, 255, 20)" if is_dark else "rgba(20, 24, 33, 20)"
+        rc_bar = "rgba(255, 255, 255, 42)" if is_dark else "rgba(20, 24, 33, 42)"
+        btn_bg = "rgba(255, 255, 255, 8)" if is_dark else "rgba(20, 24, 33, 6)"
+        btn_bdr = "rgba(255, 255, 255, 18)" if is_dark else "rgba(20, 24, 33, 18)"
+        btn_hv_bg = "rgba(255, 255, 255, 18)" if is_dark else "rgba(20, 24, 33, 14)"
+        btn_hv_bdr = "rgba(255, 255, 255, 34)" if is_dark else "rgba(20, 24, 33, 32)"
+        ghost_hv = "rgba(255, 255, 255, 16)" if is_dark else "rgba(20, 24, 33, 12)"
+        acc_bg = "#FFFFFF" if is_dark else "#141821"
+        acc_fg = "#0A0A0D" if is_dark else "#FFFFFF"
+        acc_hv = "#E5E7EE" if is_dark else "#262C3A"
+        self.setStyleSheet(
+            f"""
+            QWidget#HomeTabRoot QFrame#HomeSection,
+            QWidget#HomeTabRoot QFrame#HomeInsetRow {{
+                background-color: transparent;
+                border: none;
+                border-radius: 0px;
+            }}
+            QWidget#HomeTabRoot QFrame#HomeDivider {{
+                background-color: {div_col};
+                border: none;
+            }}
+            QWidget#HomeTabRoot QLabel#HomeLyricLine {{
+                background-color: transparent;
+                border: none;
+                color: {theme.text_secondary};
+            }}
+            QWidget#HomeTabRoot QFrame#HomeRecentClip {{
+                background-color: transparent;
+                border: none;
+                border-left: 2px solid {rc_bar};
+                border-radius: 0px;
+            }}
+            QWidget#HomeTabRoot QFrame#UnifiedInput {{
+                background-color: {btn_bg};
+                border: 1px solid {btn_bdr};
+                border-radius: 12px;
+            }}
+            QWidget#HomeTabRoot QPushButton,
+            QWidget#HomeTabRoot QPushButton#ChipBtn {{
+                background-color: {btn_bg};
+                border: 1px solid {btn_bdr};
+                color: {theme.text_primary};
+            }}
+            QWidget#HomeTabRoot QPushButton:hover,
+            QWidget#HomeTabRoot QPushButton#ChipBtn:hover {{
+                background-color: {btn_hv_bg};
+                border-color: {btn_hv_bdr};
+                color: {theme.text_primary};
+            }}
+            QWidget#HomeTabRoot QPushButton#AccentBtn {{
+                background-color: {acc_bg};
+                border: none;
+                color: {acc_fg};
+            }}
+            QWidget#HomeTabRoot QPushButton#AccentBtn:hover {{
+                background-color: {acc_hv};
+                border: none;
+                color: {acc_fg};
+            }}
+            QWidget#HomeTabRoot QPushButton#GhostBtn {{
+                background-color: transparent;
+                border: none;
+                color: {theme.text_primary};
+            }}
+            QWidget#HomeTabRoot QPushButton#GhostBtn:hover {{
+                background-color: {ghost_hv};
+                border: none;
+            }}
+            """
+        )
         btn_on_accent = accent_foreground_color(theme)
         fg_main = "#F5F5F7" if is_dark else "#141821"
         self.btn_prev.setIcon(get_icon("prev", 15, fg_main))

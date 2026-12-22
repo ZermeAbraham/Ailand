@@ -70,8 +70,11 @@ class NotificationService(QObject):
         self._last_ac_status: Optional[int] = None
         self._low_battery_alerted = False
         self._stop_flag = False
+        self._shutting_down = False
         self._game_suspended = False
         self._fast_poll = False
+        self._thread_lock = threading.Lock()
+        self._current_stop_event: Optional[threading.Event] = None
         self._listener_loop: Optional[asyncio.AbstractEventLoop] = None
         self._listener_wake: Optional[asyncio.Event] = None
         self._listener_thread: Optional[threading.Thread] = None
@@ -97,25 +100,52 @@ class NotificationService(QObject):
     raw_toast_with_aumid = Signal(str, str, str, str)  # aumid, app_name, title, body
 
     def _start_listener_thread(self) -> None:
-        if self._listener_thread is not None and self._listener_thread.is_alive():
-            self._listener_thread.join(timeout=0.35)
-            if self._listener_thread.is_alive():
-                self._stop_flag = False
+        with self._thread_lock:
+            if self._shutting_down:
                 return
-        self._stop_flag = False
-        self._listener_thread = threading.Thread(target=self._run_winrt_listener, daemon=True)
-        self._listener_thread.start()
+            if self._current_stop_event is not None:
+                self._current_stop_event.set()
+            prev_thread = self._listener_thread
+            prev_loop = self._listener_loop
+            prev_wake = self._listener_wake
+            stop_ev = threading.Event()
+            self._current_stop_event = stop_ev
+            self._stop_flag = False
+            new_thread = threading.Thread(
+                target=self._run_winrt_listener,
+                args=(stop_ev,),
+                name="ailand-winrt-notif",
+                daemon=True,
+            )
+            self._listener_thread = new_thread
+
+        if prev_loop is not None and prev_wake is not None:
+            try:
+                prev_loop.call_soon_threadsafe(prev_wake.set)
+            except RuntimeError:
+                pass
+        if prev_thread is not None and prev_thread.is_alive() and prev_thread is not threading.current_thread():
+            prev_thread.join(timeout=0.35)
+
+        with self._thread_lock:
+            if self._shutting_down or stop_ev.is_set() or self._current_stop_event is not stop_ev:
+                return
+        new_thread.start()
 
     def set_listener_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
         self.listener_enabled = enabled
-        self.storage.set_setting("notif_listener_enabled", enabled)
+        if not self.storage.is_closed:
+            self.storage.set_setting("notif_listener_enabled", enabled)
         if enabled:
             self._on_access_status_ui("Verificando...")
             self._on_listener_status_ui("Iniciando monitor de notificaciones...", False)
             self._start_listener_thread()
         else:
-            self._stop_flag = True
+            with self._thread_lock:
+                self._stop_flag = True
+                if self._current_stop_event is not None:
+                    self._current_stop_event.set()
             self._wake_listener()
             self._on_access_status_ui("Desactivado")
             self._on_listener_status_ui(
@@ -124,9 +154,16 @@ class NotificationService(QObject):
             )
 
     def shutdown(self) -> None:
-        self._stop_flag = True
+        with self._thread_lock:
+            self._shutting_down = True
+            self._stop_flag = True
+            if self._current_stop_event is not None:
+                self._current_stop_event.set()
+            th = self._listener_thread
         self._power_timer.stop()
         self._wake_listener()
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.8)
 
     def set_fast_poll(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -294,6 +331,8 @@ class NotificationService(QObject):
             self.access_status_changed.emit(clean)
 
     def _safe_emit_status(self, access: Optional[str] = None, listener: Optional[tuple[str, bool]] = None) -> None:
+        if self._shutting_down:
+            return
         try:
             if access is not None:
                 self._raw_access_status.emit(access)
@@ -303,28 +342,40 @@ class NotificationService(QObject):
             pass
 
     # ── Hilo secundario WinRT UserNotificationListener ───────────────────────
-    def _run_winrt_listener(self) -> None:
+    def _run_winrt_listener(self, stop_ev: Optional[threading.Event] = None) -> None:
+        ev = stop_ev if stop_ev is not None else threading.Event()
         loop = asyncio.new_event_loop()
+        wake_ev: Optional[asyncio.Event] = None
         try:
             asyncio.set_event_loop(loop)
-            self._listener_loop = loop
-            self._listener_wake = asyncio.Event()
-            loop.run_until_complete(self._winrt_listener_worker())
+            wake_ev = asyncio.Event()
+            with self._thread_lock:
+                if self._current_stop_event is ev:
+                    self._listener_loop = loop
+                    self._listener_wake = wake_ev
+            loop.run_until_complete(self._winrt_listener_worker(ev, wake_ev))
         except Exception as exc:
             log.info("Monitor WinRT de notificaciones no disponible: %s", exc)
-            self._safe_emit_status(
-                access="No disponible",
-                listener=("Alertas internas activas (Bluetooth, Música y Sistema)", False),
-            )
+            if not ev.is_set():
+                self._safe_emit_status(
+                    access="No disponible",
+                    listener=("Alertas internas activas (Bluetooth, Música y Sistema)", False),
+                )
         finally:
-            self._listener_loop = None
-            self._listener_wake = None
+            with self._thread_lock:
+                if self._current_stop_event is ev:
+                    self._listener_loop = None
+                    self._listener_wake = None
             try:
                 loop.close()
             except Exception:
                 pass
 
-    async def _winrt_listener_worker(self) -> None:
+    async def _winrt_listener_worker(
+        self,
+        stop_ev: threading.Event,
+        wake_ev: asyncio.Event,
+    ) -> None:
         try:
             from winrt.windows.ui.notifications import (
                 KnownNotificationBindings,
@@ -361,8 +412,6 @@ class NotificationService(QObject):
             listener=("Conectado al centro de notificaciones de Windows 11", True),
         )
         loop = asyncio.get_running_loop()
-        wake_ev = self._listener_wake or asyncio.Event()
-        self._listener_wake = wake_ev
         pending_ids: asyncio.Queue[int] = asyncio.Queue()
         seen_sigs: dict[int, str] = {}
 
@@ -420,11 +469,16 @@ class NotificationService(QObject):
             return aumid, app_name, title, ui_body, full_body, sig
 
         def _emit_extracted(aumid: str, app_name: str, title: str, ui_body: str, full_body: str) -> None:
+            if stop_ev.is_set() or self._shutting_down:
+                return
             if app_name.lower() != "ailand":
                 # Emitir OTP PRIMERO para que tenga prioridad sobre el toast normal
-                if not self._game_suspended:
-                    self.raw_toast_with_aumid.emit(aumid, app_name, title, full_body)
-                self._raw_system_toast.emit(app_name, title, ui_body)
+                try:
+                    if not self._game_suspended:
+                        self.raw_toast_with_aumid.emit(aumid, app_name, title, full_body)
+                    self._raw_system_toast.emit(app_name, title, ui_body)
+                except RuntimeError:
+                    pass
 
         # Sembrar notificaciones previas una sola vez (sin re-emitirlas)
         try:
@@ -456,9 +510,11 @@ class NotificationService(QObject):
         try:
             if notif_token is not None:
                 # Orientado a eventos (detecta nuevas y reemplazos in-place por firma de contenido)
-                while not self._stop_flag and self.listener_enabled:
+                while not stop_ev.is_set() and not self._stop_flag and self.listener_enabled:
                     wake_ev.clear()
                     while not pending_ids.empty():
+                        if stop_ev.is_set() or self._stop_flag:
+                            break
                         nid = pending_ids.get_nowait()
                         try:
                             n = listener.get_notification(nid)
@@ -474,18 +530,20 @@ class NotificationService(QObject):
                             _emit_extracted(aumid, app_name, title, ui_body, full_body)
                         except Exception as exc:
                             log.debug("Error procesando notificación WinRT id=%s: %s", nid, exc)
-                    if self._stop_flag or not self.listener_enabled:
+                    if stop_ev.is_set() or self._stop_flag or not self.listener_enabled:
                         break
                     await wake_ev.wait()
             else:
                 # Fallback para proceso Win32 sin identidad MSIX: sondeo ligero adaptable
-                while not self._stop_flag and self.listener_enabled:
+                while not stop_ev.is_set() and not self._stop_flag and self.listener_enabled:
                     wake_ev.clear()
                     if not self._game_suspended:
                         try:
                             notifs = await listener.get_notifications_async(NotificationKinds.TOAST)
                             current_sigs: dict[int, str] = {}
                             for n in notifs:
+                                if stop_ev.is_set() or self._stop_flag:
+                                    break
                                 nid = int(n.id)
                                 aumid, app_name, title, ui_body, full_body, sig = _extract_notification_fields(n)
                                 current_sigs[nid] = sig
@@ -498,7 +556,7 @@ class NotificationService(QObject):
                             del notifs
                         except Exception as exc:
                             log.debug("Iteración UserNotificationListener: %s", exc)
-                    if self._stop_flag or not self.listener_enabled:
+                    if stop_ev.is_set() or self._stop_flag or not self.listener_enabled:
                         break
                     interval = 8.0 if self._game_suspended else (0.35 if self._fast_poll else 2.0)
                     try:

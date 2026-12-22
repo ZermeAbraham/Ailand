@@ -989,9 +989,10 @@ class VramGuard(QObject):
             self._high_temp_streak = 0
             return
 
-        self._ensure_backends()
-        if self._adlx is not None:
-            self._adlx.set_tracking(bool(self._active or self._live_hud or self._idle_watch))
+        if self._active or self._live_hud:
+            self._ensure_backends()
+            if self._adlx is not None:
+                self._adlx.set_tracking(True)
         if self._prev_cpu_times is None:
             self._prev_cpu_times = self._sample_cpu_times()
         self._poll_timer.setTimerType(ttype)
@@ -1077,6 +1078,8 @@ class VramGuard(QObject):
     def read_metrics(self) -> dict[str, object]:
         """Lee VRAM (DXGI + ADLX/PDH), RAM y telemetría estilo Adrenalin sin emitir alertas."""
         self._ensure_backends()
+        if self._adlx is not None and (self._active or self._live_hud or self._idle_watch):
+            self._adlx.set_tracking(True)
         assert self._dxgi is not None
 
         proc_vram_mb, budget_mb = self._dxgi.query_memory_info()

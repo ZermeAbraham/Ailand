@@ -1120,6 +1120,16 @@ class SettingsTab(QWidget):
         vl.setContentsMargins(0, 2, 6, 8)
         vl.setSpacing(10)
 
+        self._build_gemini_group(vl)
+        self._build_otp_privacy_group(vl)
+        self._build_otp_imap_group(vl)
+        self._build_otp_diagnostic_group(vl)
+
+        vl.addStretch()
+        self._update_integrations_summary()
+        self._section_indices["integrations"] = self.stack.addWidget(self._wrap_scroll(inner))
+
+    def _build_gemini_group(self, vl: QVBoxLayout) -> None:
         self.gemini_disabled_banner = QFrame()
         self.gemini_disabled_banner.setObjectName("MacBanner")
         bl = QHBoxLayout(self.gemini_disabled_banner)
@@ -1172,6 +1182,7 @@ class SettingsTab(QWidget):
 
         vl.addWidget(gi)
 
+    def _build_otp_privacy_group(self, vl: QVBoxLayout) -> None:
         vl.addWidget(self._section_label("Privacidad: Notificaciones y Códigos OTP (2FA)"))
         go = MacSettingsGroup()
         self._notif_listener_sw = self._make_switch(
@@ -1234,6 +1245,7 @@ class SettingsTab(QWidget):
         )
         vl.addWidget(go)
 
+    def _build_otp_imap_group(self, vl: QVBoxLayout) -> None:
         vl.addWidget(self._section_label("Correo OTP en tiempo real (IMAP IDLE)"))
         gm = MacSettingsGroup()
 
@@ -1369,6 +1381,7 @@ class SettingsTab(QWidget):
         self._on_imap_provider_changed()
         vl.addWidget(gm)
 
+    def _build_otp_diagnostic_group(self, vl: QVBoxLayout) -> None:
         vl.addWidget(self._section_label("Diagnóstico OTP (Enlace Móvil / Web — sin contenido)"))
         gd = MacSettingsGroup()
         self.diag_perm_lbl = QLabel("—")
@@ -1412,10 +1425,6 @@ class SettingsTab(QWidget):
         gd.add_custom_row(diag_btn_wrap)
         vl.addWidget(gd)
         self.update_otp_diagnostic(self._otp_diagnostic)
-
-        vl.addStretch()
-        self._update_integrations_summary()
-        self._section_indices["integrations"] = self.stack.addWidget(self._wrap_scroll(inner))
 
     # ── Página 5: Sistema ────────────────────────────────────────────────────
     def _build_system_page(self) -> None:
@@ -1697,10 +1706,13 @@ class SettingsTab(QWidget):
         self.set_imap_status("Probando conexión IMAP...", False)
 
         def _worker() -> None:
-            if self._on_otp_imap_test is not None:
-                ok, msg = self._on_otp_imap_test(prov, host, port, email_addr, pwd)
-            else:
-                ok, msg = test_imap_connection(host, email_addr, pwd, port=port, provider=prov)
+            try:
+                if self._on_otp_imap_test is not None:
+                    ok, msg = self._on_otp_imap_test(prov, host, port, email_addr, pwd)
+                else:
+                    ok, msg = test_imap_connection(host, email_addr, pwd, port=port, provider=prov)
+            except Exception as exc:
+                ok, msg = False, f"Error probando conexión IMAP: {exc}"
             try:
                 self._imap_test_done.emit(bool(ok), str(msg))
             except RuntimeError:
@@ -1865,7 +1877,7 @@ class SettingsTab(QWidget):
         for seg in self._seg_controls:
             seg.refresh_styles()
         ico_col = "#E5E7EE" if theme.is_dark else "#141821"
-        for mid, (ico_lbl, ico_name) in self._module_icons.items():
+        for ico_lbl, ico_name in self._module_icons.values():
             ico_lbl.setPixmap(get_icon(ico_name, 15, ico_col).pixmap(15, 15))
         self.nav_capsule.set_indicator_style("pill" if theme.is_translucent else "dot")
         self.nav_capsule.set_colors(

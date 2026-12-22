@@ -917,49 +917,11 @@ class _SonyHidDevice:
         return True
 
     def set_vibration(self, left: float, right: float) -> bool:
-        """Envía paquete HID de vibración no bloqueante (USB/Bluetooth) sin frenar la UI."""
-        if not self._can_write or self.disconnected or not _is_valid_handle(self._h_dev):
-            return False
-        if not _is_valid_handle(self._w_event):
-            return False
-        if self.family == "ds4":
-            pkt = build_dualshock4_rumble_report(left, right, self.is_bluetooth)
-        else:
-            pkt = build_dualsense_rumble_report(left, right, self.is_bluetooth)
-        if self._output_len > len(pkt):
-            pkt = pkt + b"\x00" * (self._output_len - len(pkt))
-
-        buf = (ctypes.c_ubyte * len(pkt)).from_buffer_copy(pkt)
-        self._w_ov.Internal = 0
-        self._w_ov.InternalHigh = 0
-        self._w_ov.Offset = 0
-        self._w_ov.OffsetHigh = 0
-        self._w_ov.hEvent = self._w_event
-        written = wintypes.DWORD(0)
-        ctypes.set_last_error(0)
-        ok = _kernel32.WriteFile(
-            self._h_dev,
-            buf,
-            len(pkt),
-            ctypes.byref(written),
-            ctypes.byref(self._w_ov),
-        )
-        if ok:
-            return True
-        if ctypes.get_last_error() != _ERROR_IO_PENDING:
-            return False
-        wait_res = int(_kernel32.WaitForSingleObject(self._w_event, 12))
-        if wait_res == _WAIT_OBJECT_0:
-            return bool(_kernel32.GetOverlappedResult(self._h_dev, ctypes.byref(self._w_ov), ctypes.byref(written), False))
-        _kernel32.CancelIoEx(self._h_dev, ctypes.byref(self._w_ov))
+        """Controladores HID genéricos no exponen reporte estándar de vibración."""
+        _ = (left, right)
         return False
 
     def close(self) -> None:
-        if self._can_write and not self.disconnected and _is_valid_handle(self._h_dev):
-            try:
-                self.set_vibration(0.0, 0.0)
-            except Exception:
-                pass
         if _is_valid_handle(self._h_dev):
             if self._read_pending:
                 _kernel32.CancelIoEx(self._h_dev, ctypes.byref(self._ov))
@@ -971,9 +933,6 @@ class _SonyHidDevice:
         if _is_valid_handle(self._h_event):
             _kernel32.CloseHandle(self._h_event)
             self._h_event = 0
-        if _is_valid_handle(self._w_event):
-            _kernel32.CloseHandle(self._w_event)
-            self._w_event = 0
         self.disconnected = True
 
 
@@ -1097,49 +1056,11 @@ class _GenericHidDevice:
         return self.last_input
 
     def set_vibration(self, left: float, right: float) -> bool:
-        """Envía paquete HID de vibración no bloqueante (USB/Bluetooth) sin frenar la UI."""
-        if not self._can_write or self.disconnected or not _is_valid_handle(self._h_dev):
-            return False
-        if not _is_valid_handle(self._w_event):
-            return False
-        if self.family == "ds4":
-            pkt = build_dualshock4_rumble_report(left, right, self.is_bluetooth)
-        else:
-            pkt = build_dualsense_rumble_report(left, right, self.is_bluetooth)
-        if self._output_len > len(pkt):
-            pkt = pkt + b"\x00" * (self._output_len - len(pkt))
-
-        buf = (ctypes.c_ubyte * len(pkt)).from_buffer_copy(pkt)
-        self._w_ov.Internal = 0
-        self._w_ov.InternalHigh = 0
-        self._w_ov.Offset = 0
-        self._w_ov.OffsetHigh = 0
-        self._w_ov.hEvent = self._w_event
-        written = wintypes.DWORD(0)
-        ctypes.set_last_error(0)
-        ok = _kernel32.WriteFile(
-            self._h_dev,
-            buf,
-            len(pkt),
-            ctypes.byref(written),
-            ctypes.byref(self._w_ov),
-        )
-        if ok:
-            return True
-        if ctypes.get_last_error() != _ERROR_IO_PENDING:
-            return False
-        wait_res = int(_kernel32.WaitForSingleObject(self._w_event, 12))
-        if wait_res == _WAIT_OBJECT_0:
-            return bool(_kernel32.GetOverlappedResult(self._h_dev, ctypes.byref(self._w_ov), ctypes.byref(written), False))
-        _kernel32.CancelIoEx(self._h_dev, ctypes.byref(self._w_ov))
+        """Controladores HID genéricos no exponen reporte estándar de vibración."""
+        _ = (left, right)
         return False
 
     def close(self) -> None:
-        if self._can_write and not self.disconnected and _is_valid_handle(self._h_dev):
-            try:
-                self.set_vibration(0.0, 0.0)
-            except Exception:
-                pass
         if _is_valid_handle(self._h_dev):
             if self._read_pending:
                 _kernel32.CancelIoEx(self._h_dev, ctypes.byref(self._ov))
@@ -1151,9 +1072,6 @@ class _GenericHidDevice:
         if _is_valid_handle(self._h_event):
             _kernel32.CloseHandle(self._h_event)
             self._h_event = 0
-        if _is_valid_handle(self._w_event):
-            _kernel32.CloseHandle(self._w_event)
-            self._w_event = 0
         self.disconnected = True
 
 
@@ -2317,7 +2235,10 @@ class GamepadMonitor(QObject):
         if (now - self._last_guide_trigger_mono) < _GUIDE_DEBOUNCE_SEC:
             return
         self._last_guide_trigger_mono = now
-        QTimer.singleShot(0, self.combo_triggered.emit)
+        try:
+            QTimer.singleShot(0, self, self.combo_triggered.emit)
+        except RuntimeError:
+            pass
 
     @Slot(bool)
     def set_navigation_mode(self, enabled: bool) -> None:

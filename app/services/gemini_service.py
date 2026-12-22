@@ -112,6 +112,7 @@ class GeminiService(QObject):
         super().__init__(parent)
         self.storage = storage
         self._lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._generation_id = 0
         rows = self.storage.list_gemini_messages(limit=80)
         self.history: list[dict[str, str]] = [
@@ -126,6 +127,19 @@ class GeminiService(QObject):
         self._discovered_models: list[tuple[str, str, str]] = []
         self._models_refreshed_once = False
         self._models_refreshing = False
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._generation_id += 1
+
+    def _safe_emit(self, sig, *args) -> None:
+        if self._stop_event.is_set():
+            return
+        try:
+            sig.emit(*args)
+        except RuntimeError:
+            pass
 
     @staticmethod
     def _normalize_model_id(model_id: str) -> str:
@@ -228,6 +242,8 @@ class GeminiService(QObject):
         return merged
 
     def refresh_available_models(self, force: bool = False) -> None:
+        if self._stop_event.is_set():
+            return
         api_key = self.get_api_key()
         if not api_key:
             return
@@ -302,10 +318,12 @@ class GeminiService(QObject):
             )
             parsed = self._filter_models_response(data)
             with self._lock:
+                if self._stop_event.is_set():
+                    return
                 self._discovered_models = parsed
                 self._models_refreshed_once = True
             if parsed:
-                self.models_updated.emit()
+                self._safe_emit(self.models_updated)
         except Exception as exc:
             log.info("No se pudo refrescar catálogo de modelos Gemini: %s", exc)
         finally:
@@ -325,6 +343,8 @@ class GeminiService(QObject):
         system_context: str = "",
         quick_mode: bool = False,
     ) -> None:
+        if self._stop_event.is_set():
+            return
         clean = prompt.strip()
         if not clean:
             return
@@ -353,10 +373,10 @@ class GeminiService(QObject):
         self.ask(prompt, image_path="", system_context=system_context, quick_mode=True)
 
     def _emit_error(self, message: str, quick_mode: bool) -> None:
-        if quick_mode:
-            self.quick_error_occurred.emit(message)
-        else:
-            self.error_occurred.emit(message)
+        self._safe_emit(
+            self.quick_error_occurred if quick_mode else self.error_occurred,
+            message,
+        )
 
     @staticmethod
     def _strip_thinking_config(payload: dict[str, Any]) -> dict[str, Any]:
@@ -408,9 +428,15 @@ class GeminiService(QObject):
             acc_parts: list[str] = []
             last_emit_mono = 0.0
             first_emitted = False
-            for chunk in http_post_sse(url, req_payload, headers=headers, timeout=timeout):
+            for chunk in http_post_sse(
+                url,
+                req_payload,
+                headers=headers,
+                timeout=timeout,
+                should_stop=lambda: self._stop_event.is_set() or gen_id != self._generation_id,
+            ):
                 with self._lock:
-                    if gen_id != self._generation_id:
+                    if self._stop_event.is_set() or gen_id != self._generation_id:
                         return ""
                 candidates = chunk.get("candidates") or []
                 if not candidates:
@@ -428,10 +454,14 @@ class GeminiService(QObject):
                     last_emit_mono = now
                     acc_str = "".join(acc_parts).strip()
                     if acc_str:
-                        if quick_mode:
-                            self.quick_stream_chunk.emit(acc_str, clean)
-                        else:
-                            self.stream_chunk.emit(acc_str, clean)
+                        self._safe_emit(
+                            self.quick_stream_chunk if quick_mode else self.stream_chunk,
+                            acc_str,
+                            clean,
+                        )
+            with self._lock:
+                if self._stop_event.is_set() or gen_id != self._generation_id:
+                    return ""
             return "".join(acc_parts).strip()
 
         try:
@@ -584,11 +614,15 @@ class GeminiService(QObject):
                     api_key, fallback_model, fb_payload, timeout, gen_id, quick_mode
                 )
                 active_model = fallback_model
-                self.storage.set_setting("gemini_model", fallback_model)
-                self.model_changed.emit(fallback_model)
+                if not self._stop_event.is_set() and not self.storage.is_closed:
+                    try:
+                        self.storage.set_setting("gemini_model", fallback_model)
+                    except Exception:
+                        pass
+                self._safe_emit(self.model_changed, fallback_model)
 
             with self._lock:
-                if gen_id != self._generation_id:
+                if self._stop_event.is_set() or gen_id != self._generation_id:
                     return
 
             if not reply:
@@ -597,15 +631,20 @@ class GeminiService(QObject):
                 return
 
             with self._lock:
-                if gen_id != self._generation_id:
+                if self._stop_event.is_set() or gen_id != self._generation_id:
                     return
                 self.history.append({"role": "model", "text": reply, "model": active_model})
-            self.storage.add_gemini_message("user", prompt)
-            self.storage.add_gemini_message("model", reply, active_model)
-            if quick_mode:
-                self.quick_response_ready.emit(reply, active_model)
-            else:
-                self.response_ready.emit(reply, active_model)
+            if not self._stop_event.is_set() and not self.storage.is_closed:
+                try:
+                    self.storage.add_gemini_message("user", prompt)
+                    self.storage.add_gemini_message("model", reply, active_model)
+                except Exception as exc:
+                    log.debug("No se pudo persistir mensaje Gemini: %s", exc)
+            self._safe_emit(
+                self.quick_response_ready if quick_mode else self.response_ready,
+                reply,
+                active_model,
+            )
         except HttpClientError as exc:
             self._rollback_failed_user_turn(gen_id, prompt)
             with self._lock:

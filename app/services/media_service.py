@@ -161,6 +161,17 @@ class MediaService(QObject):
         self._stop_flag = True
         self._ui_tick.stop()
         self._wake_smtc_loop()
+        th = self._smtc_thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=0.8)
+
+    def _safe_emit_smtc_updated(self) -> None:
+        if self._stop_flag:
+            return
+        try:
+            self._smtc_updated.emit()
+        except RuntimeError:
+            pass
 
     def set_game_suspended(self, suspended: bool) -> None:
         self._game_suspended = bool(suspended)
@@ -478,7 +489,7 @@ class MediaService(QObject):
                             last_emitted_sig = sig
                             with self._smtc_lock:
                                 self._smtc_data = {"available": False}
-                            self._smtc_updated.emit()
+                            self._safe_emit_smtc_updated()
                     else:
                         media_props = await session.try_get_media_properties_async()
                         playback_info = session.get_playback_info()
@@ -500,7 +511,7 @@ class MediaService(QObject):
                                 last_emitted_sig = sig
                                 with self._smtc_lock:
                                     self._smtc_data = {"available": False}
-                                self._smtc_updated.emit()
+                                self._safe_emit_smtc_updated()
                         else:
                             artist = (media_props.artist or "").strip() if media_props else ""
                             album = (media_props.album_title or "").strip() if media_props else ""
@@ -604,7 +615,7 @@ class MediaService(QObject):
                                 self._smtc_data = new_data
                             if sig != last_emitted_sig:
                                 last_emitted_sig = sig
-                                self._smtc_updated.emit()
+                                self._safe_emit_smtc_updated()
                 except Exception as exc:
                     log.debug("Iteración SMTC: %s", exc)
                     _unbind_session()

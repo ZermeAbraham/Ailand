@@ -990,7 +990,7 @@ class MinimalHubWidget(QWidget):
         if btn is not None:
             btn.setText(f"Estante · {count}" if count > 0 else "Estante")
             btn.setVisible(show)
-        QTimer.singleShot(0, self.nav_capsule.sync_to_active)
+        QTimer.singleShot(0, self.nav_capsule, self.nav_capsule.sync_to_active)
 
     def refresh_shelf(self) -> None:
         while self.s_lay.count() > 1:
@@ -1098,7 +1098,7 @@ class MinimalHubWidget(QWidget):
             self.refresh_shelf()
         self._update_shelf_nav_visibility()
         self.nav_capsule.set_active_button(self._nav_btns.get(tid), animate=animate)
-        QTimer.singleShot(0, self.nav_capsule.sync_to_active)
+        QTimer.singleShot(0, self.nav_capsule, self.nav_capsule.sync_to_active)
         if animate and changed and self.isVisible():
             if self._tab_fade_anim is not None:
                 try:
@@ -1446,7 +1446,7 @@ class MinimalHubWidget(QWidget):
             b.style().polish(b)
         self.refresh_todos()
         self.refresh_shelf()
-        QTimer.singleShot(0, self.nav_capsule.sync_to_active)
+        QTimer.singleShot(0, self.nav_capsule, self.nav_capsule.sync_to_active)
 
     def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], _lyric: str, theme: ThemeSpec) -> None:
         self._theme = theme

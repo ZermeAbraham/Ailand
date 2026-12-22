@@ -75,7 +75,7 @@ class NotificationsTab(QWidget):
         cl.addWidget(btn_clear)
         root.addWidget(ctrl_card)
 
-        self.perm_guide_banner = QFrame()
+        self.perm_guide_banner = QFrame(self)
         self.perm_guide_banner.setObjectName("CardAlt")
         pgl = QHBoxLayout(self.perm_guide_banner)
         pgl.setContentsMargins(10, 7, 10, 7)
@@ -96,8 +96,8 @@ class NotificationsTab(QWidget):
         btn_win_perm.setObjectName("ChipBtn")
         btn_win_perm.clicked.connect(self._open_win_notif_settings)
         pgl.addWidget(btn_win_perm)
-        self.perm_guide_banner.setVisible(not self.notifs.listener_connected)
         root.addWidget(self.perm_guide_banner)
+        self.perm_guide_banner.setVisible(not self.notifs.listener_connected)
 
         self.status_lbl = QLabel(self.notifs.listener_status_text)
         self.status_lbl.setObjectName("Muted")

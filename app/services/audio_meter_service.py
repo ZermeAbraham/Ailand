@@ -192,6 +192,7 @@ class AudioMeterService:
         self._stop_client_fn = None
 
         self._com_inited = False
+        self._com_should_uninit = False
         self._last_init_try = 0.0
         self._last_loopback_try = 0.0
         self._last_endpoint_check = 0.0
@@ -222,8 +223,17 @@ class AudioMeterService:
         try:
             ole32 = ctypes.windll.ole32
             if not self._com_inited:
-                ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
-                self._com_inited = True
+                hr = int(ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED))
+                # S_OK (0) / S_FALSE (1): este servicio debe balancear con CoUninitialize() en shutdown().
+                # RPC_E_CHANGED_MODE (-2147417850 / 0x80010106): COM ya está inicializado en otro modo.
+                if hr in (0, 1):
+                    self._com_should_uninit = True
+                    self._com_inited = True
+                elif (hr & 0xFFFFFFFF) == 0x80010106:
+                    self._com_should_uninit = False
+                    self._com_inited = True
+                else:
+                    return None
             return ole32
         except Exception:
             return None
@@ -566,3 +576,13 @@ class AudioMeterService:
         self._get_peak_fn = None
         _release_com(self._meter)
         self._endpoint_id = ""
+
+    def shutdown(self) -> None:
+        self.release()
+        if self._com_should_uninit:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+        self._com_should_uninit = False
+        self._com_inited = False

@@ -213,17 +213,48 @@ _SPECIAL_WS_RE = re.compile(r"[\u00a0\u2009\u202f\u2007]")
 _GOOGLE_G_CODE_RE = re.compile(r"(?<![A-Za-z0-9])G-(\d{6})(?!\d)")
 
 _OTP_ANCHORS_RE = re.compile(
-    r"(c[oó]digo(?!\s+(?:postal|de\s+descuento|promocional|de\s+error|de\s+barras|qr|fuente))"
-    r"|(?<!zip\s)(?<!postal\s)(?<!promo\s)(?<!discount\s)(?<!coupon\s)(?<!error\s)(?<!status\s)(?<!area\s)(?<!bar\s)(?<!qr\s)(?<!source\s)\bcode\b"
+    r"(c[oó]digo(?!\s+(?:postal|de\s+descuento|promocional|de\s+error|de\s+barras|qr|fuente"
+    r"|de\s+(?:rastreo|operaci[oó]n|transacci[oó]n|movimiento|comprobante|referencia|transferencia|autorizaci[oó]n|seguimiento)"
+    r"|interbancario|bancario|swift|bic|iban))"
+    r"|(?<!zip\s)(?<!postal\s)(?<!promo\s)(?<!discount\s)(?<!coupon\s)(?<!error\s)(?<!status\s)"
+    r"(?<!area\s)(?<!bar\s)(?<!qr\s)(?<!source\s)(?<!tracking\s)(?<!transaction\s)(?<!operation\s)"
+    r"(?<!reference\s)(?<!transfer\s)(?<!authorization\s)(?<!auth\s)(?<!approval\s)(?<!swift\s)"
+    r"(?<!bic\s)(?<!iban\s)(?<!routing\s)(?<!sort\s)\bcode\b"
     r"|verificaci[oó]n|verificar|verification|\bverify\b"
-    r"|confirmaci[oó]n|confirmar|confirmation|\bconfirm\b"
+    r"|(?<!n[uú]mero\sde\s)(?<!no\.\sde\s)(?<!no\sde\s)(?<!folio\sde\s)(?<!clave\sde\s)"
+    r"(?<!c[oó]digo\sde\s)(?<!comprobante\sde\s)(?<!recibo\sde\s)"
+    r"confirmaci[oó]n(?!\s+de\s+(?:transferencia|pago|compra|dep[oó]sito|abono|retiro|operaci[oó]n|movimiento|pedido|orden))"
+    r"|confirmar|confirmation(?!\s+(?:number|no\.?|id|#))|\bconfirm\b"
     r"|security|seguridad|one[-\s]?time|single[-\s]?use|un\s+solo\s+uso"
     r"|\botp\b|\b2fa\b|\bmfa\b|two[-\s]?factor|doble\s+factor|dos\s+pasos"
-    r"|acceso|clave|passcode|\btoken\b|temporal|desbloqueo|recuperaci[oó]n|recovery"
+    r"|acceso|clave(?!\s+(?:de\s+)?(?:rastreo|interbancaria|spei|operaci[oó]n|transacci[oó]n|transferencia|elector|fiscal|catastral))"
+    r"|passcode|\btoken\b|temporal|desbloqueo|recuperaci[oó]n|recovery"
     r"|autenticaci[oó]n|autenticar|authentication|authenticate"
     r"|ingresar|ingresa|introduce|inicio\s+de\s+sesi[oó]n|iniciar\s+sesi[oó]n"
     r"|sign[-\s]?in|signin|log[-\s]?in|login|validar|validaci[oó]n"
-    r"|autorizar|autorizaci[oó]n|\bnip\b|\bpin\b|\bG-\d{6}\b)",
+    r"|autorizar"
+    r"|(?<!n[uú]mero\sde\s)(?<!no\.\sde\s)(?<!no\sde\s)(?<!folio\sde\s)(?<!clave\sde\s)(?<!c[oó]digo\sde\s)"
+    r"autorizaci[oó]n(?!\s+de\s+(?:transferencia|pago|compra|dep[oó]sito|abono|retiro|operaci[oó]n|movimiento|pedido|orden))"
+    r"|\bnip\b|\bpin\b|\bG-\d{6}\b)",
+    re.IGNORECASE,
+)
+_STRONG_OTP_ANCHOR_RE = re.compile(
+    r"(\botp\b|\b2fa\b|\bmfa\b|one[-\s]?time|single[-\s]?use|un\s+solo\s+uso"
+    r"|c[oó]digo\s+(?:de\s+)?(?:verificaci[oó]n|seguridad|acceso|temporal|din[aá]mico|confirmaci[oó]n|pago|un\s+solo\s+uso)"
+    r"|(?:verification|security|login|pass|one[-\s]?time|single[-\s]?use)\s*code"
+    r"|passcode|\bnip\b|\bpin\b\s+(?:din[aá]mico|temporal|de\s+seguridad)|\btoken\b|\bG-\d{6}\b)",
+    re.IGNORECASE,
+)
+_BANK_RECEIPT_CONTEXT_RE = re.compile(
+    r"(transferencia\s+(?:realizada|exitosa|enviada|recibida|aplicada|completada|spei|interbancaria)"
+    r"|(?:enviaste|recibiste|realizaste)\s+(?:una?\s+)?(?:transferencia|pago|dep[oó]sito|env[ií]o)"
+    r"|comprobante\s+de\s+(?:transferencia|operaci[oó]n|pago|movimiento|spei)"
+    r"|aviso\s+de\s+(?:transferencia|movimiento|cargo|abono|dep[oó]sito)"
+    r"|(?:abono|dep[oó]sito|retiro|pago)\s+(?:recibido|realizado|aplicado|exitoso)"
+    r"|clave\s+de\s+rastreo"
+    r"|(?:wire\s+)?transfer\s+(?:completed|sent|received|successful|receipt)"
+    r"|payment\s+(?:received|completed|receipt|successful)"
+    r"|transaction\s+receipt)",
     re.IGNORECASE,
 )
 _OTP_TOKEN_RE = re.compile(
@@ -235,12 +266,22 @@ _CURRENCY_AFTER_RE = re.compile(
     re.IGNORECASE,
 )
 _FALSE_POSITIVE_BEFORE_RE = re.compile(
-    r"(?:pedido|orden|order|factura|invoice|ticket|folio|gu[ií]a|tracking|"
-    r"ref(?:erencia)?|total|importe|monto|precio|tel[eé]fono|\btel\b|llama\s+al|call|"
+    r"(?:pedido|orden|order|factura|invoice|ticket|folio(?:\s+de\s+(?:operaci[oó]n|transacci[oó]n|transferencia|movimiento|pago|rastreo))?|gu[ií]a|tracking|"
+    r"ref(?:erencia)?(?:\s+num[eé]rica|\s+de\s+(?:pago|transferencia|operaci[oó]n))?|total|importe|monto|precio|tel[eé]fono|\btel\b|llama\s+al|call|"
     r"color|background|terminada\s+en|terminaci[oó]n|ending\s+in|last\s+4|[uú]ltimos\s+4|"
-    r"tarjeta|card|cuenta|account|puerto|port|ext\.?|c\.?p\.?|zip)\s*[#:\-Nn°º.\s]*$",
+    r"tarjeta|card|cuenta(?:\s+(?:destino|origen|beneficiari[ao]|emisora|clabe))?|account|clabe|"
+    r"rastreo|clave\s+de\s+rastreo|spei|operaci[oó]n|transacci[oó]n|transaction(?:\s+id)?|movimiento|"
+    r"comprobante|recibo|receipt|transferencia|transfer|"
+    r"(?:n[uú]mero|no\.?|id)\s+de\s+(?:autorizaci[oó]n|confirmaci[oó]n|operaci[oó]n|transacci[oó]n|transferencia|pago|movimiento|referencia|rastreo)|"
+    r"autorizaci[oó]n|authorization|approval|aprobaci[oó]n|"
+    r"confirmation\s+(?:number|no\.?|id|#)|"
+    r"sucursal|convenio|concepto|lote|batch|terminal|afiliaci[oó]n|beneficiario|emisor|destino|origen|"
+    r"puerto|port|ext\.?|c\.?p\.?|zip)\s*[#:\-Nn°º.*•xX\s]*$",
     re.IGNORECASE,
 )
+_MASK_BEFORE_RE = re.compile(r"(?:\*{2,}|•{2,}|[xX]{2,})\s*$")
+_COMPOUND_HYPHEN_BEFORE_RE = re.compile(r"[A-Za-z0-9]{2,}-\s*$")
+_COMPOUND_HYPHEN_AFTER_RE = re.compile(r"^\s*-[A-Za-z0-9]{2,}")
 _EXPLICIT_PIN_COLON_RE = re.compile(
     r"(?:c[oó]digo|code|otp|pin|nip|passcode|clave|token)\s*(?::|es|is|[-—])\s*$",
     re.IGNORECASE,
@@ -360,6 +401,10 @@ def diagnose_otp_extraction(title: str, body: str) -> tuple[Optional[str], str]:
     anchors = [m for m in _OTP_ANCHORS_RE.finditer(text)]
     if not anchors:
         return None, "Sin palabra ancla OTP (código, verificación, 2FA, PIN...)"
+    is_bank_receipt = bool(_BANK_RECEIPT_CONTEXT_RE.search(text))
+    strong_anchors = [m for m in _STRONG_OTP_ANCHOR_RE.finditer(text)] if is_bank_receipt else []
+    if is_bank_receipt and not strong_anchors:
+        return None, "Comprobante bancario/transferencia sin ancla OTP fuerte"
 
     candidates: list[tuple[int, int, str]] = []  # (score, -start, token)
     saw_candidate = False
@@ -404,11 +449,17 @@ def diagnose_otp_extraction(title: str, body: str) -> tuple[Optional[str], str]:
             continue
         if before and before[-1].isdigit() and after_short and after_short[0] == ":":
             continue
+        # Descartar fragmentos de cuentas enmascaradas (****4829) e IDs compuestos (20261222-482910-BBVA)
+        if _MASK_BEFORE_RE.search(before):
+            continue
+        if _COMPOUND_HYPHEN_BEFORE_RE.search(before) or _COMPOUND_HYPHEN_AFTER_RE.search(after_short):
+            continue
         if _FALSE_POSITIVE_BEFORE_RE.search(before_wide):
             continue
 
         # Cercanía con palabra ancla OTP (hasta 140 chars para notificaciones largas)
-        min_dist = min(min(abs(start - a.end()), abs(a.start() - end)) for a in anchors)
+        active_anchors = strong_anchors if is_bank_receipt else anchors
+        min_dist = min(min(abs(start - a.end()), abs(a.start() - end)) for a in active_anchors)
         if min_dist > _MAX_OTP_ANCHOR_DIST:
             continue
         # Descartar años calendarios comunes salvo si llevan etiqueta explícita antes
@@ -651,6 +702,14 @@ class OtpReader(QObject):
         self._ttl_timer.setInterval(OTP_TTL_MS)
         self._ttl_timer.timeout.connect(self.expire_and_wipe)
 
+        self._paste_timer = QTimer(self)
+        self._paste_timer.setSingleShot(True)
+        self._paste_timer.timeout.connect(self._dispatch_paste)
+
+        self._wipe_after_paste_timer = QTimer(self)
+        self._wipe_after_paste_timer.setSingleShot(True)
+        self._wipe_after_paste_timer.timeout.connect(self.expire_and_wipe)
+
         self.imap_watcher = ImapOtpWatcher(parent=self)
         self.imap_watcher.otp_email_arrived.connect(self._on_imap_email_arrived)
 
@@ -826,12 +885,19 @@ class OtpReader(QObject):
             except Exception as exc:
                 log.debug("SetForegroundWindow falló al pegar OTP: %s", exc)
 
-        QTimer.singleShot(60, send_ctrl_v_win32)
-        QTimer.singleShot(450, self.expire_and_wipe)
+        self._paste_timer.start(60)
+        self._wipe_after_paste_timer.start(450)
         return True
+
+    def _dispatch_paste(self) -> None:
+        if self._suspended or not self._paste_in_progress:
+            return
+        send_ctrl_v_win32()
 
     def expire_and_wipe(self) -> None:
         self._ttl_timer.stop()
+        self._paste_timer.stop()
+        self._wipe_after_paste_timer.stop()
         self._paste_in_progress = False
         self._prune_recent_codes()
         if self._clipboard_dirty:
@@ -866,6 +932,8 @@ class OtpReader(QObject):
             )
 
     def shutdown(self) -> None:
+        self._paste_timer.stop()
+        self._wipe_after_paste_timer.stop()
         if self.imap_watcher is not None:
             self.imap_watcher.stop()
         self._recent_codes.clear()

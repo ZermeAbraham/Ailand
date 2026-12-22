@@ -299,7 +299,7 @@ def test_clipboard_and_pomo(tmp_dir: Path) -> None:
     assert len(stored_texts[0]["content_text"]) == MAX_CLIPBOARD_TEXT_CHARS
 
     created_paths = []
-    for idx_c, col_hex in enumerate(("#EF4444", "#3B82F6", "#10B981", "#F59E0B")):
+    for col_hex in ("#EF4444", "#3B82F6", "#10B981", "#F59E0B"):
         im = QImage(64, 64, QImage.Format.Format_RGBA8888)
         im.fill(QColor(col_hex))
         clip.record_image(im)
@@ -3411,6 +3411,709 @@ def test_v433_instant_otp_and_smooth_ui(tmp_dir: Path) -> None:
     print("[PASS] v4.3.3 OTP instantáneo (puente notif->IMAP), lyrics sin crash, dot centrado y morph fluido")
 
 
+def test_p0_reliability_security_and_otp_bank_filter(tmp_dir: Path) -> None:
+    """Pruebas de regresión P0-A/B/C/D y filtro OTP contra comprobantes bancarios."""
+    import io
+    import subprocess
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    import zipfile
+    from unittest import mock
+
+    from app import http_client as hc
+    from app.services import updater_service as upd_mod
+    from app.services.audio_meter_service import AudioMeterService
+    from app.services.converter_service import SmartConverterService
+    from app.services.gemini_service import GeminiService
+    from app.services.lyrics_service import LyricsService
+    from app.services.notification_service import NotificationService
+    from app.services.weather_service import WeatherService
+    from modules.gamepad_monitor import _GenericHidDevice
+    from modules.otp_reader import OtpReader, diagnose_otp_extraction, extract_otp_code
+
+    # --- P0-A: Idempotencia de Storage, IslandWindow, _GenericHidDevice y COM balanceado ---
+    st_id = StorageManager(tmp_dir / "p0_idempotent.db")
+    assert st_id.is_closed is False
+    st_id.close()
+    assert st_id.is_closed is True
+    st_id.close()  # idempotente
+    assert st_id.is_closed is True
+
+    st_win = StorageManager(tmp_dir / "p0_win.db")
+    island = IslandWindow(st_win)
+    island.show()
+    QApplication.processEvents()
+    try:
+        island.shutdown()
+        assert island._shutdown_done is True
+        island.shutdown()  # segunda llamada idempotente
+        for attr in (
+            "_toast_timer",
+            "_hover_timer",
+            "_drag_hover_timer",
+            "_collapse_timer",
+            "_hud_timer",
+        ):
+            t = getattr(island, attr, None)
+            if t is not None:
+                assert not t.isActive(), f"Timer {attr} sigue activo tras shutdown()"
+        assert island.test_otp_imap_connection("gmail", "imap.gmail.com", 993, "a@b.com", "") == (
+            False,
+            "Almacenamiento cerrado",
+        )
+    finally:
+        island.close()
+        QApplication.processEvents()
+        st_win.close()
+
+    # _GenericHidDevice no debe lanzar AttributeError en set_vibration()/close()
+    gen = object.__new__(_GenericHidDevice)
+    gen._h_dev = 0
+    gen._h_event = 0
+    gen._read_pending = False
+    gen.disconnected = False
+    assert gen.set_vibration(100, 100) is False
+    gen.close()
+    assert gen.disconnected is True
+
+    # AudioMeterService: CoInitializeEx HRESULT=0/1 -> CoUninitialize, 0x80010106 -> no CoUninitialize
+    import ctypes as _ctypes
+
+    for hr, expect_uninit in ((0, True), (1, True), (0x80010106, False)):
+        am = AudioMeterService()
+        uninit_calls: list[int] = []
+        fake_ole = mock.Mock()
+        fake_ole.CoInitializeEx.return_value = hr
+        fake_ole.CoUninitialize.side_effect = lambda _calls=uninit_calls: _calls.append(1)
+        with mock.patch.object(_ctypes.windll, "ole32", fake_ole):
+            am._ensure_com()
+            assert am._com_inited is True
+            assert am._com_should_uninit is expect_uninit
+            am.shutdown()
+        assert (len(uninit_calls) == 1) is expect_uninit
+
+    # --- P0-B: Hilos, generaciones anti-carrera y shutdown en servicios ---
+    st_svc = StorageManager(tmp_dir / "p0_svc.db")
+    try:
+        # WeatherService: respuesta de generación obsoleta no debe sobrescribir weather_city
+        ws = WeatherService(st_svc)
+        ws._refresh_gen = 2
+        with mock.patch.object(
+            ws,
+            "_detect_city_by_ip",
+            return_value={"name": "Vieja", "region": "X", "latitude": 19.4, "longitude": -99.1},
+        ):
+            ws._refresh_worker(req_gen=1)
+        assert st_svc.get_setting("weather_city") is None
+        ws.shutdown()
+        assert ws._stop_event.is_set()
+
+        ls = LyricsService(st_svc)
+        ls.shutdown()
+        assert ls._stop_event.is_set()
+
+        cs = SmartConverterService(st_svc)
+        cs.shutdown()
+        assert cs._stop_event.is_set()
+
+        gs = GeminiService(st_svc)
+        old_gen = gs._generation_id
+        gs.shutdown()
+        assert gs._stop_event.is_set()
+        assert gs._generation_id > old_gen
+
+        ns = NotificationService(st_svc)
+        ns.recheck_listener()
+        ns.shutdown()
+        assert ns._shutting_down is True
+
+        reader = OtpReader()
+        reader._paste_timer.start(5000)
+        reader._wipe_after_paste_timer.start(5000)
+        reader.shutdown()
+        assert not reader._paste_timer.isActive()
+        assert not reader._wipe_after_paste_timer.isActive()
+    finally:
+        st_svc.close()
+
+    # --- P0-C: Cliente HTTP (límites de error, URL, Content-Length, redirecciones, SSE, JSON) ---
+    # Rechazar esquemas no HTTP
+    for bad_url in ("file:///etc/passwd", "ftp://example.com/a", "javascript:alert(1)"):
+        try:
+            hc._validate_http_url(bad_url)
+            raise AssertionError(f"Debió rechazar URL insegura: {bad_url}")
+        except hc.HttpClientError:
+            pass
+
+    # HTTPError > 64 KB se trunca y se llama exc.close()
+    big_err_bytes = b"E" * (hc.DEFAULT_MAX_ERROR_BYTES + 4096)
+    closed_flag = {"closed": False}
+
+    class _FakeErrResp(io.BytesIO):
+        def close(self) -> None:
+            closed_flag["closed"] = True
+            super().close()
+
+    err_exc = urllib.error.HTTPError(
+        "https://example.com/api", 500, "Server Error", hdrs={}, fp=_FakeErrResp(big_err_bytes)
+    )
+    err_text = hc._read_error_body(err_exc)
+    assert len(err_text) <= hc.DEFAULT_MAX_ERROR_BYTES
+    assert closed_flag["closed"] is True
+
+    # Content-Length pre-check excedido
+    class _FakeHugeResp:
+        status = 200
+        headers = {"Content-Length": str(2 * 1024 * 1024)}
+
+        def read(self, _n: int = -1) -> bytes:
+            return b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    with mock.patch.object(hc.urllib.request, "urlopen", return_value=_FakeHugeResp()):
+        try:
+            hc.http_get_bytes("https://example.com/huge", max_bytes=1024)
+            raise AssertionError("Debió rechazar Content-Length > max_bytes")
+        except hc.HttpClientError:
+            pass
+
+    # Chunked _read_bounded excedido sin Content-Length
+    class _FakeChunkResp:
+        headers = {}
+
+        def __init__(self) -> None:
+            self._left = 4096
+
+        def read(self, n: int = -1) -> bytes:
+            if self._left <= 0:
+                return b""
+            take = min(self._left, 512 if n < 0 else n)
+            self._left -= take
+            return b"x" * take
+
+    try:
+        hc._read_bounded(_FakeChunkResp(), 1024)
+        raise AssertionError("Debió rechazar stream mayor a max_bytes")
+    except hc.HttpClientError:
+        pass
+
+    # JSON malformado -> HttpClientError
+    try:
+        hc._decode_json_body(200, b"{not-json")
+        raise AssertionError("Debió lanzar HttpClientError por JSON malformado")
+    except hc.HttpClientError:
+        pass
+
+    # _SafeRedirectHandler elimina headers sensibles al cambiar de origen
+    handler = hc._SafeRedirectHandler(max_redirects=2)
+    req_orig = urllib.request.Request(
+        "https://api.origin.example/v1/test",
+        headers={
+            "Authorization": "Bearer secret",
+            "X-Goog-Api-Key": "key123",
+            "Cookie": "sid=abc",
+            "User-Agent": "AilandTest",
+        },
+    )
+    red_req = handler.redirect_request(
+        req_orig, None, 302, "Found", {}, "https://other.example/dest"
+    )
+    hdrs_low = {k.lower() for k in red_req.headers}
+    assert "authorization" not in hdrs_low
+    assert "x-goog-api-key" not in hdrs_low
+    assert "cookie" not in hdrs_low
+    assert "user-agent" in hdrs_low
+
+    # SSE: rechazar text/html, respetar max_line_bytes, max_total_bytes y should_stop
+    class _FakeSseResp:
+        status = 200
+
+        def __init__(self, lines: list[bytes], content_type: str = "text/event-stream") -> None:
+            self._lines = list(lines)
+            self.headers = {"Content-Type": content_type}
+
+        def readline(self, size: int = -1) -> bytes:
+            if not self._lines:
+                return b""
+            ln = self._lines.pop(0)
+            if size >= 0 and len(ln) > size:
+                return ln[:size]
+            return ln
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    with mock.patch.object(
+        hc.urllib.request, "urlopen", return_value=_FakeSseResp([b"<html>nope</html>\n"], "text/html")
+    ):
+        try:
+            list(hc.http_post_sse("https://example.com/sse", {}))
+            raise AssertionError("Debió rechazar Content-Type text/html en SSE")
+        except hc.HttpClientError:
+            pass
+
+    with mock.patch.object(
+        hc.urllib.request, "urlopen", return_value=_FakeSseResp([b"data: " + b"A" * 1200 + b"\n"])
+    ):
+        try:
+            list(hc.http_post_sse("https://example.com/sse", {}, max_line_bytes=1024))
+            raise AssertionError("Debió rechazar línea SSE > max_line_bytes")
+        except hc.HttpClientError:
+            pass
+
+    with mock.patch.object(
+        hc.urllib.request,
+        "urlopen",
+        return_value=_FakeSseResp([b"data: " + b"B" * 600 + b"\n", b"data: " + b"C" * 600 + b"\n"]),
+    ):
+        try:
+            list(hc.http_post_sse("https://example.com/sse", {}, max_line_bytes=1024, max_total_bytes=1024))
+            raise AssertionError("Debió rechazar stream SSE > max_total_bytes")
+        except hc.HttpClientError:
+            pass
+
+    with mock.patch.object(
+        hc.urllib.request,
+        "urlopen",
+        return_value=_FakeSseResp([b"data: one\n", b"data: two\n"]),
+    ):
+        got = list(hc.http_post_sse("https://example.com/sse", {}, should_stop=lambda: True))
+        assert got == []
+
+    # --- P0-D: Validación de URLs, tamaño de descarga, ZIP endurecido, PE y rollback PS1 ---
+    assert not upd_mod._validate_github_https_url(
+        "https://github.com/otheruser/evilrepo/releases/download/v1/A.zip"
+    ), "Debió rechazar repo no autorizado en github.com"
+    assert not upd_mod._validate_github_https_url(
+        "https://evil.example.com/Ailand-Windows.zip"
+    ), "Debió rechazar host no confiable"
+    assert upd_mod._validate_github_https_url(
+        f"https://github.com/{upd_mod.GITHUB_REPO}/releases/download/v9/Ailand-Windows.zip"
+    ), "Debió aceptar URL oficial del repositorio"
+
+    # Validación ZIP: bomba de compresión, path traversal, CON.txt, symlink, encriptado, sin Ailand.exe
+    bad_zip_cases: list[tuple[str, bytes]] = []
+
+    def _make_zip(builder) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            builder(zf)
+        return buf.getvalue()
+
+    bad_zip_cases.append(
+        ("traversal", _make_zip(lambda zf: zf.writestr("../evil.exe", b"x")))
+    )
+    bad_zip_cases.append(
+        ("reserved_con", _make_zip(lambda zf: (zf.writestr("Ailand.exe", b"MZ"), zf.writestr("CON.txt", b"x"))))
+    )
+    bad_zip_cases.append(
+        ("missing_exe", _make_zip(lambda zf: zf.writestr("readme.txt", b"hi")))
+    )
+
+    def _add_symlink(zf: zipfile.ZipFile) -> None:
+        zf.writestr("Ailand.exe", b"MZ")
+        zi = zipfile.ZipInfo("link")
+        zi.create_system = 3
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, "target")
+
+    bad_zip_cases.append(("symlink", _make_zip(_add_symlink)))
+
+    def _make_encrypted_zip_bytes() -> bytes:
+        # zipfile.writestr() limpia flag_bits & 0x1; marcamos el bit cifrado en cabeceras realistas.
+        raw = bytearray(
+            _make_zip(lambda zf: (zf.writestr("Ailand.exe", b"MZ"), zf.writestr("enc.txt", b"secret")))
+        )
+        # Central directory (PK\x01\x02): general-purpose bit flag en offset +8
+        cd_pos = raw.find(b"PK\x01\x02", raw.find(b"enc.txt"))
+        if cd_pos < 0:
+            cd_pos = raw.find(b"PK\x01\x02")
+        raw[cd_pos + 8] |= 0x01
+        return bytes(raw)
+
+    bad_zip_cases.append(("encrypted", _make_encrypted_zip_bytes()))
+
+    # Alta relación de compresión (> 100x para >= 1 MiB)
+    bad_zip_cases.append(
+        ("zip_bomb_ratio", _make_zip(lambda zf: zf.writestr("Ailand.exe", b"0" * (2 * 1024 * 1024))))
+    )
+
+    for label, payload in bad_zip_cases:
+        zp = tmp_dir / f"bad_{label}.zip"
+        zp.write_bytes(payload)
+        ok_zip, reason_zip = upd_mod._validate_zip_archive_safe(zp, require_ailand_exe=True)
+        assert not ok_zip, f"ZIP malicioso no rechazado ({label}): {reason_zip}"
+
+    # Límite de entradas (usando max_entries=2 explícito)
+    zp_many = tmp_dir / "many.zip"
+    zp_many.write_bytes(
+        _make_zip(lambda zf: [zf.writestr("Ailand.exe", b"MZ"), zf.writestr("a.txt", b"1"), zf.writestr("b.txt", b"2")])
+    )
+    ok_many, _ = upd_mod._validate_zip_archive_safe(zp_many, max_entries=2, require_ailand_exe=True)
+    assert not ok_many, "Debió rechazar ZIP con más de max_entries"
+
+    # Comprobar el release real si existe en el repo (solo lectura)
+    real_zip = Path(__file__).resolve().parent.parent / "release" / "Ailand-Windows.zip"
+    if real_zip.exists():
+        ok_real, reason_real = upd_mod._validate_zip_archive_safe(real_zip, require_ailand_exe=True)
+        assert ok_real, f"ZIP real falló validación: {reason_real}"
+
+    # _download_worker: rechaza Content-Length excesivo sin dejar archivo final
+    us = upd_mod.UpdaterService()
+    try:
+        errs: list[str] = []
+        us.download_failed.connect(errs.append)
+        dl_url = f"https://github.com/{upd_mod.GITHUB_REPO}/releases/download/v9/Ailand-Windows.zip"
+        sha_url = f"{dl_url}.sha256"
+
+        class _FakeOversizeDownload:
+            status = 200
+            headers = {"Content-Length": str(upd_mod.MAX_UPDATE_DOWNLOAD_BYTES + 1024)}
+
+            def geturl(self) -> str:
+                return dl_url
+
+            def read(self, _n: int = -1) -> bytes:
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        dl_dir = tmp_dir / "dl_test"
+        dl_dir.mkdir(exist_ok=True)
+        upd_info = upd_mod.UpdateInfo(
+            version="9.9.9",
+            tag_name="v9.9.9",
+            release_notes="",
+            asset_name="Ailand-Windows.zip",
+            download_url=dl_url,
+            sha256_url=sha_url,
+        )
+        with (
+            mock.patch.object(upd_mod, "UPDATES_DIR", dl_dir),
+            mock.patch.object(upd_mod.urllib.request, "urlopen", return_value=_FakeOversizeDownload()),
+        ):
+            us._download_worker(upd_info)
+        assert not (dl_dir / "update_9.9.9_Ailand-Windows.zip").exists()
+        assert len(errs) >= 1
+    finally:
+        us.shutdown()
+
+    # _verify_pe_and_authenticode rechaza binario sin cabecera MZ
+    bad_exe = tmp_dir / "not_pe.exe"
+    bad_exe.write_bytes(b"not-a-real-pe-executable")
+    ok_pe, _ = upd_mod._verify_pe_and_authenticode(bad_exe)
+    assert not ok_pe, "Debió rechazar EXE sin cabecera MZ"
+
+    # Ejecución aislada del script PS1 de actualización ZIP (éxito y rollback) con relaunch=False
+    app_ok = tmp_dir / "ps_app_ok"
+    app_ok.mkdir()
+    (app_ok / "Ailand.exe").write_bytes(b"OLD_EXE")
+    (app_ok / "keep.txt").write_text("old", encoding="utf-8")
+    upd_ok_dir = tmp_dir / "ps_upd_ok"
+    upd_ok_dir.mkdir()
+    upd_zip = upd_ok_dir / "ps_update.zip"
+    upd_zip.write_bytes(
+        _make_zip(lambda zf: (zf.writestr("Ailand.exe", b"NEW_EXE"), zf.writestr("new_file.txt", "ok")))
+    )
+    ps_ok = upd_ok_dir / "run_ok.ps1"
+    ps_ok.write_text(
+        upd_mod._build_zip_update_ps_script(
+            999999999, upd_zip, app_ok / "Ailand.exe", upd_ok_dir, relaunch=False
+        ),
+        encoding="utf-8-sig",
+    )
+    r_ok = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_ok)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_ok.returncode == 0, f"PS1 update ok falló: {r_ok.stderr} {r_ok.stdout}"
+    assert (app_ok / "Ailand.exe").read_bytes() == b"NEW_EXE"
+    assert (app_ok / "new_file.txt").read_text(encoding="utf-8") == "ok"
+
+    # Rollback: ZIP corrupto / fallo al extraer no debe destruir la instalación existente
+    app_rb = tmp_dir / "ps_app_rb"
+    app_rb.mkdir()
+    (app_rb / "Ailand.exe").write_bytes(b"GOOD_EXE")
+    upd_rb_dir = tmp_dir / "ps_upd_rb"
+    upd_rb_dir.mkdir()
+    bad_upd_zip = upd_rb_dir / "ps_bad.zip"
+    bad_upd_zip.write_bytes(b"corrupt-zip-data")
+    ps_rb = upd_rb_dir / "run_rb.ps1"
+    ps_rb.write_text(
+        upd_mod._build_zip_update_ps_script(
+            999999999, bad_upd_zip, app_rb / "Ailand.exe", upd_rb_dir, relaunch=False
+        ),
+        encoding="utf-8-sig",
+    )
+    r_rb = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_rb)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_rb.returncode != 0, "PS1 de rollback debió reportar error ante ZIP corrupto"
+    assert (app_rb / "Ailand.exe").read_bytes() == b"GOOD_EXE"
+
+    # --- Filtro OTP: rechazar comprobantes bancarios/transferencias, conservar OTP reales ---
+    fp_cases = [
+        (
+            "Transferencia realizada",
+            "BBVA — Folio de operación: 839201. Número de autorización: 482910. "
+            "Referencia numérica: 1234567. Cuenta destino ****4829. "
+            "Clave de rastreo: 20261222-482910-BBVA. Por tu seguridad conserva este comprobante.",
+        ),
+        (
+            "Aviso de transferencia",
+            "Recibiste una transferencia de $2,500.00 MXN • Confirmación de movimiento 918273",
+        ),
+        (
+            "Wire transfer completed",
+            "Confirmation number: 739104 • Transaction ID: 551122 • Ending in ****4829",
+        ),
+    ]
+    for title, body in fp_cases:
+        code, reason = diagnose_otp_extraction(title, body)
+        assert code is None, f"Falso positivo OTP detectado ({code}) en '{title}': {reason}"
+
+    tp_cases = [
+        (
+            "BBVA",
+            "Para autorizar tu transferencia, tu código de verificación es 482910. Válido por 5 minutos.",
+            "482910",
+        ),
+        (
+            "Banco",
+            "Cuenta terminada en 4512. Tu código de verificación es 839201.",
+            "839201",
+        ),
+    ]
+    for title, body, expected in tp_cases:
+        got_code = extract_otp_code(title, body)
+        assert got_code == expected, f"OTP real perdido en '{title}': esperado {expected}, obtenido {got_code}"
+
+    # Limpieza de posibles hilos en background creados por pruebas
+    time.sleep(0.05)
+    assert threading.active_count() >= 1
+    print("[PASS] P0-A/B/C/D (lifecycle, concurrencia, HTTP, updater/ZIP/rollback) y filtro OTP bancario")
+
+
+def test_p1_architecture_storage_and_versioning(tmp_dir: Path) -> None:
+    """Pruebas de regresión P1: versionado centralizado, StorageManager transaccional, GamerHub y IslandWindow."""
+    import sqlite3
+    import subprocess
+    from unittest import mock
+
+    import app as app_pkg
+    from app import config as cfg_mod
+    from app import version as ver_mod
+    from app.ui.game_bar_widget import GamerHubWidget
+    from build_scripts.sync_version import check_version_consistency
+
+    # --- P1-D: Fuente única de versión y verificación CLI ---
+    root_dir = Path(__file__).resolve().parent.parent
+    assert app_pkg.__version__ == cfg_mod.APP_VERSION == ver_mod.APP_VERSION
+    assert check_version_consistency(root_dir) == [], f"Inconsistencia de versión: {check_version_consistency(root_dir)}"
+    r_ver = subprocess.run(
+        [sys.executable, str(root_dir / "build_scripts" / "sync_version.py"), "--check"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert r_ver.returncode == 0, f"sync_version.py --check falló: {r_ver.stderr} {r_ver.stdout}"
+
+    # --- P1-C: StorageManager (PRAGMAs, integridad, rollback, unlink diferido, LIKE literal, post-cierre) ---
+    st = StorageManager(tmp_dir / "p1_storage.db")
+    try:
+        busy = int(st._conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+        user_ver = int(st._conn.execute("PRAGMA user_version;").fetchone()[0])
+        assert busy >= 5000, f"busy_timeout inesperado: {busy}"
+        assert user_ver >= 1, f"user_version inesperado: {user_ver}"
+        assert st.check_integrity() == (True, "ok")
+
+        # Rollback atómico en replace_events_for_source ante evento inválido
+        st.replace_events_for_source(
+            "ics",
+            [
+                {"title": "Reunión 1", "start_iso": "2026-12-22T10:00:00+00:00", "end_iso": "2026-12-22T11:00:00+00:00"},
+                {"title": "Reunión 2", "start_iso": "2026-12-22T12:00:00+00:00", "end_iso": "2026-12-22T13:00:00+00:00"},
+            ],
+        )
+        assert len(st.list_events()) == 2
+        try:
+            st.replace_events_for_source("ics", [{"title": "Evento roto"}])
+            raise AssertionError("replace_events_for_source debió fallar sin start_iso")
+        except KeyError:
+            pass
+        assert len(st.list_events()) == 2, "El rollback atómico debió preservar los 2 eventos previos"
+
+        # Borrado diferido de imágenes: no borrar si la transacción falla; sí borrar tras commit
+        img_file = tmp_dir / "clip_p1.png"
+        img_file.write_bytes(b"PNGDATA")
+        cid = st.upsert_clipboard_item("image", "hash_p1_img", image_path=str(img_file), width=10, height=10)
+        assert img_file.exists()
+        with mock.patch("app.storage._safe_unlink_paths") as m_unlink:
+            try:
+                with st._transaction():
+                    raise RuntimeError("Fallo simulado antes de commit")
+            except RuntimeError:
+                pass
+            assert m_unlink.call_count == 0
+            assert img_file.exists()
+        st.delete_clipboard_item(cid)
+        assert not img_file.exists(), "La imagen debió eliminarse tras commit de delete_clipboard_item"
+
+        # Búsqueda LIKE literal con '%' y '_'
+        st.upsert_clipboard_item("text", "h_pct_1", content_text="100% real")
+        st.upsert_clipboard_item("text", "h_pct_2", content_text="1000 real")
+        st.upsert_clipboard_item("text", "h_und_1", content_text="clave_uno")
+        st.upsert_clipboard_item("text", "h_und_2", content_text="clavexuno")
+        pct_hits = [r["content_text"] for r in st.list_clipboard_items(search="100%")]
+        und_hits = [r["content_text"] for r in st.list_clipboard_items(search="clave_uno")]
+        assert pct_hits == ["100% real"], f"LIKE no escapó '%': {pct_hits}"
+        assert und_hits == ["clave_uno"], f"LIKE no escapó '_': {und_hits}"
+
+        # get_weather_cache resistente a JSON válido pero no-dict
+        with st._transaction():
+            st._conn.execute(
+                "INSERT INTO weather_cache(cache_key, payload_json, updated_at) VALUES (?, ?, ?)",
+                ("bad_list", "[1,2,3]", "2026-12-22T12:00:00+00:00"),
+            )
+        assert st.get_weather_cache("bad_list") is None
+    finally:
+        st.close()
+
+    # Post-cierre controlado + segunda llamada close() idempotente
+    st.close()
+    try:
+        st.get_setting("x")
+        raise AssertionError("get_setting() tras close() debió lanzar ProgrammingError")
+    except sqlite3.ProgrammingError:
+        pass
+
+    # --- P1-B: Cache de estilos/iconos en GamerHubWidget ---
+    gb = GamerHubWidget(
+        on_select_profile=lambda _p: None,
+        on_open_playnite=lambda: None,
+        on_close=lambda: None,
+    )
+    sample_metrics = {
+        "cpu_usage_percent": 32.0,
+        "cpu_temp_c": 58.0,
+        "gpu_usage_percent": 61.0,
+        "gpu_temp_c": 66.0,
+        "gpu_hotspot_temp_c": 74.0,
+        "vram_percent": 45.0,
+        "vram_used_mb": 3600.0,
+        "vram_total_mb": 8192.0,
+        "ram_percent": 50.0,
+        "ram_used_mb": 8192.0,
+        "ram_total_mb": 16384.0,
+        "gpu_fan_rpm": 1200,
+        "gpu_clock_mhz": 2100,
+        "gpu_power_w": 110.0,
+        "fps": 120.0,
+        "refresh_rate_hz": 144.0,
+        "gpu_name": "TestGPU",
+    }
+    gb.update_metrics(sample_metrics)
+    gb._refresh_focus_styles()
+
+    bar_widget = gb._metric_rows["gpu"][1]
+    card_widget = gb._temp_cards["gpu"]
+    tab_btn = gb._tab_buttons["perf"]
+    style_calls = {"bar": 0, "card": 0, "tab": 0}
+    orig_bar_ss = bar_widget.setStyleSheet
+    orig_card_ss = card_widget.setStyleSheet
+    orig_tab_ss = tab_btn.setStyleSheet
+    bar_widget.setStyleSheet = lambda q: (style_calls.__setitem__("bar", style_calls["bar"] + 1), orig_bar_ss(q))[1]
+    card_widget.setStyleSheet = lambda q: (style_calls.__setitem__("card", style_calls["card"] + 1), orig_card_ss(q))[1]
+    tab_btn.setStyleSheet = lambda q: (style_calls.__setitem__("tab", style_calls["tab"] + 1), orig_tab_ss(q))[1]
+
+    gb.update_metrics(sample_metrics)
+    gb._refresh_focus_styles()
+    assert style_calls["bar"] == 0, f"setStyleSheet redundante en barra GPU: {style_calls['bar']}"
+    assert style_calls["card"] == 0, f"setStyleSheet redundante en tarjeta térmica GPU: {style_calls['card']}"
+    assert style_calls["tab"] == 0, f"setStyleSheet redundante en tab button: {style_calls['tab']}"
+
+    # Al cambiar GPU a estado crítico (>= 95%), sí debe actualizar el estilo
+    crit_metrics = dict(sample_metrics, gpu_usage_percent=97.0, gpu_temp_c=88.0)
+    gb.update_metrics(crit_metrics)
+    assert style_calls["bar"] == 1, "El cambio de GPU a crítico debió actualizar el estilo de la barra"
+    gb.close()
+
+    # --- P1-B/P1-A: SettingsTab (Integraciones dividida) + transiciones/banners en IslandWindow ---
+    st_ui = StorageManager(tmp_dir / "p1_ui.db")
+    island = IslandWindow(st_ui)
+    island.show()
+    QApplication.processEvents()
+    try:
+        sw = island.open_settings_window(open_integrations=True)
+        QApplication.processEvents()
+        stab = sw.settings_tab
+        for attr in (
+            "gemini_disabled_banner",
+            "key_in",
+            "_notif_listener_sw",
+            "_otp_reader_sw",
+            "_otp_any_app_sw",
+            "otp_hotkey_combo",
+            "imap_provider_combo",
+            "imap_host_in",
+            "imap_port_in",
+            "imap_email_in",
+            "imap_pass_in",
+            "btn_imap_test",
+            "btn_imap_save",
+            "btn_imap_clear",
+            "diag_perm_lbl",
+            "btn_recheck_notif",
+            "btn_test_otp_demo",
+        ):
+            assert hasattr(stab, attr), f"Falta atributo esperado en SettingsTab: {attr}"
+        sw.close()
+        QApplication.processEvents()
+
+        island.expand("home")
+        _wait_morph(island)
+        island.show_toast("Aviso 1", "Sub 1", duration_ms=1500)
+        assert island._toast_banner.isVisible()
+        assert island._toast_banner_timer.isActive()
+        island.show_toast("Aviso 2", "Sub 2", duration_ms=1500)
+        assert "Aviso 2" in island._toast_banner.text()
+        assert island._toast_banner_timer.isActive()
+
+        island.open_game_bar()
+        _wait_morph(island)
+        assert island._state == "game_bar"
+        island.collapse()
+        _wait_morph(island)
+        assert island._state == "compact"
+    finally:
+        island.shutdown()
+        assert not island._toast_banner_timer.isActive()
+        island.close()
+        QApplication.processEvents()
+        st_ui.close()
+
+    print("[PASS] P1-A/B/C/D (versionado centralizado, StorageManager transaccional, cache QSS GamerHub, SettingsTab e IslandWindow)")
+
+
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
@@ -3467,6 +4170,10 @@ def main() -> int:
         test_v432_otp_colors_and_http(tmp_dir)
         gc.collect()
         test_v433_instant_otp_and_smooth_ui(tmp_dir)
+        gc.collect()
+        test_p0_reliability_security_and_otp_bank_filter(tmp_dir)
+        gc.collect()
+        test_p1_architecture_storage_and_versioning(tmp_dir)
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

@@ -9,6 +9,12 @@ from PySide6.QtCore import QEasingCurve, QObject, QPointF, QRectF, Qt, QTimer, Q
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QGraphicsOpacityEffect, QPushButton, QWidget
 
+try:
+    from shiboken6 import isValid as _qt_is_valid
+except Exception:
+    def _qt_is_valid(_obj: object) -> bool:
+        return True
+
 
 def eval_spring(t: float, stiffness: float = 260.0, damping: float = 20.0) -> float:
     """Evalúa un resorte subamortiguado normalizado con fronteras exactas f(0)=0 y f(1)=1."""
@@ -252,7 +258,7 @@ class SlidingNavCapsule(QFrame):
             if g.width() > 4 and g.height() > 4:
                 self._pill_rect = QRectF(g)
                 self._dot_x = self._dot_x_for_button(btn, self._pill_rect)
-            QTimer.singleShot(0, self.sync_to_active)
+            QTimer.singleShot(0, self, self.sync_to_active)
             return
 
         target = QRectF(g)
@@ -283,10 +289,20 @@ class SlidingNavCapsule(QFrame):
         self._slide_anim.start()
 
     def sync_to_active(self) -> None:
-        btn = self._active_btn
-        if btn is None or not btn.isVisible():
+        if not _qt_is_valid(self):
             return
-        g = btn.geometry()
+        btn = self._active_btn
+        if btn is None:
+            return
+        try:
+            if not _qt_is_valid(btn) or not btn.isVisible():
+                if not _qt_is_valid(btn):
+                    self._active_btn = None
+                return
+            g = btn.geometry()
+        except RuntimeError:
+            self._active_btn = None
+            return
         if g.width() <= 4 or g.height() <= 4:
             return
         target = QRectF(g)
@@ -308,17 +324,26 @@ class SlidingNavCapsule(QFrame):
         self.update()
 
     def _on_slide_finished(self) -> None:
-        if self._active_btn is not None and self._active_btn.isVisible():
-            g = self._active_btn.geometry()
-            if g.width() > 4 and g.height() > 4:
-                self._pill_rect = QRectF(g)
-                self._dot_x = self._dot_x_for_button(self._active_btn, self._pill_rect)
+        if not _qt_is_valid(self):
+            return
+        btn = self._active_btn
+        if btn is not None:
+            try:
+                if _qt_is_valid(btn) and btn.isVisible():
+                    g = btn.geometry()
+                    if g.width() > 4 and g.height() > 4:
+                        self._pill_rect = QRectF(g)
+                        self._dot_x = self._dot_x_for_button(btn, self._pill_rect)
+                elif not _qt_is_valid(btn):
+                    self._active_btn = None
+            except RuntimeError:
+                self._active_btn = None
         self.update()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.sync_to_active()
-        QTimer.singleShot(0, self.sync_to_active)
+        QTimer.singleShot(0, self, self.sync_to_active)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

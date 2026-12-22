@@ -80,7 +80,13 @@ class LyricsService(QObject):
         super().__init__(parent)
         self.storage = storage
         self._lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._active_request_id = 0
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._active_request_id += 1
 
     def fetch_lyrics(
         self,
@@ -90,6 +96,8 @@ class LyricsService(QObject):
         local_audio_path: str = "",
         force_refresh: bool = False,
     ) -> None:
+        if self._stop_event.is_set():
+            return
         clean_title, clean_artist = clean_track_query(title, artist)
         with self._lock:
             self._active_request_id += 1
@@ -198,17 +206,22 @@ class LyricsService(QObject):
             log.warning("Error inesperado buscando letras: %s", exc)
 
         with self._lock:
-            if req_id != self._active_request_id:
+            if self._stop_event.is_set() or req_id != self._active_request_id:
                 return
 
-        if synced_lrc or plain_lyrics:
+        if (synced_lrc or plain_lyrics) and not self.storage.is_closed:
             try:
                 self.storage.set_lyrics_cache(cache_key, synced_lrc, plain_lyrics, 0)
             except Exception as exc:
                 log.debug("No se pudo guardar caché de letras: %s", exc)
 
         parsed = parse_lrc(synced_lrc)
-        self.lyrics_ready.emit(cache_key, parsed, plain_lyrics, 0, source)
+        if self._stop_event.is_set():
+            return
+        try:
+            self.lyrics_ready.emit(cache_key, parsed, plain_lyrics, 0, source)
+        except RuntimeError:
+            pass
 
     def import_lrc_file(self, cache_key: str, file_path: str) -> tuple[list[LyricLine], str]:
         raw = Path(file_path).read_text(encoding="utf-8", errors="replace")

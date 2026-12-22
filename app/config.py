@@ -1,4 +1,4 @@
-"""ConfiguraciÃ³n global, rutas locales (fuera de OneDrive) y constantes de Ailand v2.0."""
+"""Configuración global, rutas locales (fuera de OneDrive) y constantes de Ailand."""
 
 from __future__ import annotations
 
@@ -6,13 +6,14 @@ import os
 import sys
 from pathlib import Path
 
+from app.version import APP_VERSION
+
 APP_NAME = "Ailand"
-APP_VERSION = "4.3.3"
 GITHUB_REPO = "ZermeAbraham/Ailand"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 USER_AGENT = f"Ailand-DynamicIsland/{APP_VERSION} (https://github.com/{GITHUB_REPO})"
 
-# Rutas dinÃ¡micas fuera de OneDrive para evitar bloqueos y sincronizaciÃ³n innecesaria
+# Rutas dinámicas fuera de OneDrive para evitar bloqueos y sincronización innecesaria
 _LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
 DATA_DIR = _LOCAL_APPDATA / APP_NAME
 DB_PATH = DATA_DIR / "ailand.db"
@@ -25,7 +26,7 @@ QA_SNAPSHOTS_DIR = DATA_DIR / "qa_snapshots"
 UPDATES_DIR = DATA_DIR / "updates"
 LOCK_FILE = DATA_DIR / "ailand.lock"
 
-# Carpeta de capturas en ImÃ¡genes del usuario (con fallback a LOCALAPPDATA)
+# Carpeta de capturas en Imágenes del usuario (con fallback a LOCALAPPDATA)
 _PICTURES_DIR = Path.home() / "Pictures"
 if _PICTURES_DIR.exists():
     SCREENSHOTS_DIR = _PICTURES_DIR / "Ailand_Capturas"
@@ -230,7 +231,7 @@ def ensure_directories() -> None:
 def resource_path(relative: str) -> Path:
     """Resuelve rutas de recursos tanto en desarrollo como empaquetado con PyInstaller."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        base = Path(getattr(sys, "_MEIPASS"))
+        base = Path(sys._MEIPASS)
     else:
         base = Path(__file__).resolve().parent.parent
     return base / relative

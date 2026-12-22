@@ -26,9 +26,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller ruff
 
-      - name: Lint with Ruff (E9, F)
+      - name: Lint with Ruff
         run: |
           ruff check .
+
+      - name: Check version consistency
+        run: |
+          python build_scripts/sync_version.py --check
+
+      - name: Run unit tests
+        env:
+          AILAND_NO_AUTO_UPDATE: "1"
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m unittest discover -s tests/unit -p "test_*.py" -v
+
+      - name: Run integration tests
+        env:
+          AILAND_NO_AUTO_UPDATE: "1"
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m unittest discover -s tests/integration -p "test_*.py" -v
 
       - name: Run automated verification suite
         env:

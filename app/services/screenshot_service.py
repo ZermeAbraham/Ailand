@@ -170,6 +170,24 @@ class ScreenshotService(QObject):
     def set_accent_color(self, hex_color: str) -> None:
         self._accent_hex = hex_color
 
+    def shutdown(self) -> None:
+        ov = self._overlay
+        self._overlay = None
+        if ov is not None:
+            for sig, slot in (
+                (ov.region_captured, self._on_region_captured),
+                (ov.cancelled, self._on_region_cancelled),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            try:
+                ov.close()
+                ov.deleteLater()
+            except RuntimeError:
+                pass
+
     def capture_fullscreen(self, delay_ms: int = 180) -> None:
         self.prepare_capture.emit()
         QTimer.singleShot(max(150, delay_ms), self._do_fullscreen)

@@ -104,7 +104,7 @@ class GeminiTab(QWidget):
         top_row.addWidget(btn_clear)
         root.addLayout(top_row)
 
-        self.key_missing_banner = QFrame()
+        self.key_missing_banner = QFrame(self)
         self.key_missing_banner.setObjectName("CardAlt")
         kbl = QHBoxLayout(self.key_missing_banner)
         kbl.setContentsMargins(10, 7, 10, 7)
@@ -119,8 +119,8 @@ class GeminiTab(QWidget):
         btn_kb_set.clicked.connect(self._on_open_settings)
         kbl.addWidget(kb_lbl, 1)
         kbl.addWidget(btn_kb_set)
-        self.key_missing_banner.setVisible(not bool(self.gemini.get_api_key()))
         root.addWidget(self.key_missing_banner)
+        self.key_missing_banner.setVisible(not bool(self.gemini.get_api_key()))
 
         # ── Área amplia de conversación ──────────────────────────────────────
         self.scroll = QScrollArea()

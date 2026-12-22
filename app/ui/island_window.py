@@ -11,7 +11,7 @@ import random
 import time
 from ctypes import wintypes
 from datetime import datetime
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from PySide6.QtCore import (
     Property,
@@ -307,6 +307,7 @@ class IslandWindow(QWidget):
     def __init__(self, storage: StorageManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.storage = storage
+        self._shutdown_done = False
         QPixmapCache.setCacheLimit(4096)
         self.setWindowTitle("Ailand")
         self.setWindowFlags(
@@ -393,6 +394,7 @@ class IslandWindow(QWidget):
         # Estado visual del morph, fade solapado y ojitos
         self._state = "compact"  # "compact" | "toast" | "expanded" | "quick_ask" | "orb" | "fullscreen_micro" | "game_bar" | "vram_alert"
         self._current_rect = QRectF()
+        self._last_painted_rect = QRectF()
         self._start_rect = QRectF()
         self._target_rect = QRectF()
         self._collapse_snapshot: Optional[QPixmap] = None
@@ -520,6 +522,9 @@ class IslandWindow(QWidget):
         self._toast_badge: str = ""
         self._toast_started_mono: float = 0.0
         self._toast_duration_ms: int = 2800
+        self._toast_banner_timer = QTimer(self)
+        self._toast_banner_timer.setSingleShot(True)
+        self._toast_banner_timer.timeout.connect(self._hide_toast_banner)
         self._next_event_title: str = ""
         self._anim_phase = 0.0
         self._wave_level = 0.0
@@ -668,7 +673,9 @@ class IslandWindow(QWidget):
         self.notifications.set_fast_poll(self._otp_reader_enabled)
         self.otp_reader.set_notification_permission(self.notifications.access_status_label)
         self._apply_stored_imap_config()
-        QApplication.instance().installEventFilter(self)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.applicationStateChanged.connect(self._on_application_state_changed)
 
         self._apply_theme_everywhere()
         self._position_window_for_state("compact", snap_rect=True)
@@ -678,8 +685,8 @@ class IslandWindow(QWidget):
         self._update_eyes_timer_state()
 
         if self._modules["weather"]:
-            QTimer.singleShot(350, self.weather.refresh)
-        QTimer.singleShot(1800, self._trim_if_compact)
+            QTimer.singleShot(350, self, self.weather.refresh)
+        QTimer.singleShot(1800, self, self._trim_if_compact)
 
     # ── Helpers de Tema y Aura Selectiva ─────────────────────────────────────
     def _oled_gaming_theme(self) -> ThemeSpec:
@@ -971,6 +978,7 @@ class IslandWindow(QWidget):
         self.btn_settings = None
         self.btn_notifs = None
         self.btn_pin = None
+        self.btn_gamer_return = None
         self.btn_collapse = None
         self._tabs.clear()
         self._tab_indices.clear()
@@ -1118,9 +1126,9 @@ class IslandWindow(QWidget):
         va.deleteLater()
         self._vram_alert_widget = None
 
-    def _destroy_quick_ask_widget(self) -> None:
+    def _destroy_quick_ask_widget(self, force: bool = False) -> None:
         qa = self._quick_ask_widget
-        if qa is None or getattr(qa, "_is_loading", False):
+        if qa is None or (not force and getattr(qa, "_is_loading", False)):
             return
         for sig, slot in (
             (self.gemini.quick_response_ready, qa.on_quick_response),
@@ -1265,78 +1273,81 @@ class IslandWindow(QWidget):
         tab.refresh()
         return tab
 
+    def _build_settings_window_kwargs(self) -> dict[str, Any]:
+        return {
+            "gemini": self.gemini,
+            "current_theme_id": self._theme_id,
+            "theme": self._theme,
+            "font_scale": self._font_scale,
+            "ui_mode": self._ui_mode,
+            "font_scale_key": self._font_scale_key,
+            "is_notch_mode": self._is_notch_mode,
+            "hover_to_open": self._hover_to_open,
+            "auto_close_on_leave": self._auto_close_on_leave,
+            "glass_opacity": self._glass_opacity,
+            "show_lyrics": self._show_lyrics,
+            "snow_effect": self._snow_effect,
+            "audio_reactive_waves": self._audio_reactive_waves,
+            "fullscreen_behavior": self._fullscreen_behavior,
+            "game_mode_action": self._game_mode_action,
+            "clipboard_limits": self.clipboard.get_limits(),
+            "modules_state": dict(self._modules),
+            "on_theme_selected": self.set_theme,
+            "on_ui_mode": self.set_ui_mode,
+            "on_font_scale": self.set_font_scale,
+            "on_notch_mode": self.set_notch_mode,
+            "on_hover_mode": self.set_hover_to_open,
+            "on_leave_close_mode": self.set_auto_close_on_leave,
+            "on_glass_opacity": self.set_glass_opacity,
+            "on_show_lyrics": self.set_show_lyrics,
+            "on_snow_effect": self.set_snow_effect,
+            "on_audio_waves": self.set_audio_reactive_waves,
+            "on_fullscreen_behavior": self.set_fullscreen_behavior,
+            "on_game_mode_action": self.set_game_mode_action,
+            "on_clipboard_limits": self.set_clipboard_limits,
+            "on_module_toggled": self.set_module_enabled,
+            "on_toast": self.show_toast,
+            "on_check_updates": lambda: self.check_for_updates(silent=False),
+            "on_install_update": self.install_pending_update,
+            "gamepad_haptics": self._gamepad_haptics,
+            "on_gamepad_haptics": self.set_gamepad_haptics,
+            "auto_close_launchers": self._auto_close_launchers,
+            "on_auto_close_launchers": self.set_auto_close_launchers,
+            "robot_name": self._robot_name,
+            "on_robot_name": self.set_robot_name,
+            "music_aura_intensity": self._music_aura_intensity,
+            "on_music_aura_intensity": self.set_music_aura_intensity,
+            "display_audio": self.display_audio,
+            "on_apply_display_profile": self.switch_display_profile,
+            "default_currency": self.converter.get_default_currency(),
+            "on_default_currency": self.set_default_currency,
+            "notif_listener_enabled": self.notifications.listener_enabled,
+            "on_notif_listener_enabled": self.set_notif_listener_enabled,
+            "otp_reader_enabled": self._otp_reader_enabled,
+            "on_otp_reader_enabled": self.set_otp_reader_enabled,
+            "otp_allow_any_app": self._otp_allow_any_app,
+            "on_otp_allow_any_app": self.set_otp_allow_any_app,
+            "on_recheck_notif_permission": self.notifications.recheck_listener,
+            "on_test_otp_demo": self.test_otp_notification_demo,
+            "otp_imap_config": self.get_otp_imap_config_summary(),
+            "on_otp_imap_changed": self.configure_otp_imap,
+            "on_otp_imap_cleared": self.clear_otp_imap_account,
+            "on_otp_imap_test": self.test_otp_imap_connection,
+            "otp_paste_hotkey": self._otp_paste_hotkey,
+            "on_otp_paste_hotkey_changed": self.set_otp_paste_hotkey,
+            "otp_diagnostic": self.otp_reader.get_diagnostic_snapshot(),
+            "mascot_animations_enabled": self._mascot_animations_enabled,
+            "on_mascot_animations_enabled": self.set_mascot_animations_enabled,
+            "show_home_diagnostics": self._show_home_diagnostics,
+            "on_show_home_diagnostics": self.set_show_home_diagnostics,
+        }
+
     def open_settings_window(self, open_integrations: bool = False):
         """Abre la Configuración como ventana independiente estilo app aparte (0 MB al cerrarla)."""
         from app.ui.settings_window import SettingsWindow
 
         if self._settings_window is None:
-            win = SettingsWindow(
-                gemini=self.gemini,
-                current_theme_id=self._theme_id,
-                theme=self._theme,
-                font_scale=self._font_scale,
-                ui_mode=self._ui_mode,
-                font_scale_key=self._font_scale_key,
-                is_notch_mode=self._is_notch_mode,
-                hover_to_open=self._hover_to_open,
-                auto_close_on_leave=self._auto_close_on_leave,
-                glass_opacity=self._glass_opacity,
-                show_lyrics=self._show_lyrics,
-                snow_effect=self._snow_effect,
-                audio_reactive_waves=self._audio_reactive_waves,
-                fullscreen_behavior=self._fullscreen_behavior,
-                game_mode_action=self._game_mode_action,
-                clipboard_limits=self.clipboard.get_limits(),
-                modules_state=dict(self._modules),
-                on_theme_selected=self.set_theme,
-                on_ui_mode=self.set_ui_mode,
-                on_font_scale=self.set_font_scale,
-                on_notch_mode=self.set_notch_mode,
-                on_hover_mode=self.set_hover_to_open,
-                on_leave_close_mode=self.set_auto_close_on_leave,
-                on_glass_opacity=self.set_glass_opacity,
-                on_show_lyrics=self.set_show_lyrics,
-                on_snow_effect=self.set_snow_effect,
-                on_audio_waves=self.set_audio_reactive_waves,
-                on_fullscreen_behavior=self.set_fullscreen_behavior,
-                on_game_mode_action=self.set_game_mode_action,
-                on_clipboard_limits=self.set_clipboard_limits,
-                on_module_toggled=self.set_module_enabled,
-                on_toast=self.show_toast,
-                on_check_updates=lambda: self.check_for_updates(silent=False),
-                on_install_update=self.install_pending_update,
-                gamepad_haptics=self._gamepad_haptics,
-                on_gamepad_haptics=self.set_gamepad_haptics,
-                auto_close_launchers=self._auto_close_launchers,
-                on_auto_close_launchers=self.set_auto_close_launchers,
-                robot_name=self._robot_name,
-                on_robot_name=self.set_robot_name,
-                music_aura_intensity=self._music_aura_intensity,
-                on_music_aura_intensity=self.set_music_aura_intensity,
-                display_audio=self.display_audio,
-                on_apply_display_profile=self.switch_display_profile,
-                default_currency=self.converter.get_default_currency(),
-                on_default_currency=self.set_default_currency,
-                notif_listener_enabled=self.notifications.listener_enabled,
-                on_notif_listener_enabled=self.set_notif_listener_enabled,
-                otp_reader_enabled=self._otp_reader_enabled,
-                on_otp_reader_enabled=self.set_otp_reader_enabled,
-                otp_allow_any_app=self._otp_allow_any_app,
-                on_otp_allow_any_app=self.set_otp_allow_any_app,
-                on_recheck_notif_permission=self.notifications.recheck_listener,
-                on_test_otp_demo=self.test_otp_notification_demo,
-                otp_imap_config=self.get_otp_imap_config_summary(),
-                on_otp_imap_changed=self.configure_otp_imap,
-                on_otp_imap_cleared=self.clear_otp_imap_account,
-                on_otp_imap_test=self.test_otp_imap_connection,
-                otp_paste_hotkey=self._otp_paste_hotkey,
-                on_otp_paste_hotkey_changed=self.set_otp_paste_hotkey,
-                otp_diagnostic=self.otp_reader.get_diagnostic_snapshot(),
-                mascot_animations_enabled=self._mascot_animations_enabled,
-                on_mascot_animations_enabled=self.set_mascot_animations_enabled,
-                show_home_diagnostics=self._show_home_diagnostics,
-                on_show_home_diagnostics=self.set_show_home_diagnostics,
-            )
+            win = SettingsWindow(**self._build_settings_window_kwargs())
             win.closed.connect(self._on_settings_window_closed)
             self._settings_window = win
             m = self.telemetry.sample()
@@ -1359,7 +1370,7 @@ class IslandWindow(QWidget):
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         QPixmapCache.clear()
         gc.collect()
-        QTimer.singleShot(250, self._trim_if_compact)
+        QTimer.singleShot(250, self, self._trim_if_compact)
 
     def _ask_gemini_from_home(self, prompt_text: str) -> None:
         self.switch_tab("gemini")
@@ -1470,9 +1481,11 @@ class IslandWindow(QWidget):
         self._on_clipboard_changed()
         self._sample_telemetry()
         if os.environ.get("AILAND_NO_AUTO_UPDATE") != "1":
-            QTimer.singleShot(8000, lambda: self.check_for_updates(silent=True))
+            QTimer.singleShot(8000, self, lambda: self.check_for_updates(silent=True))
 
     def check_for_updates(self, silent: bool = False) -> None:
+        if self._shutdown_done:
+            return
         self._updater_silent_check = bool(silent)
         self.updater.check_for_updates(silent=silent)
 
@@ -1567,19 +1580,39 @@ class IslandWindow(QWidget):
             "todos_summary": "\n".join(f"- {t}" for t in pending),
         }
 
+    def _reset_transient_overlay_state(
+        self,
+        *,
+        clear_toast_text: bool = True,
+        stop_hover_and_leave: bool = False,
+        reset_outside_ticks: bool = True,
+    ) -> None:
+        if stop_hover_and_leave:
+            self._hover_timer.stop()
+            self._leave_watch_timer.stop()
+        self._toast_timer.stop()
+        self._toast_banner_timer.stop()
+        self._vram_alert_timer.stop()
+        self._stop_active_fade()
+        self._compact_resizing = False
+        self._collapse_snapshot = None
+        self._collapse_snapshot_rect = QRectF()
+        if clear_toast_text:
+            self._toast_title = ""
+            self._toast_subtitle = ""
+        if reset_outside_ticks:
+            self._outside_ticks = 0
+
+    def _hide_toast_banner(self) -> None:
+        if self._hub_container is not None and hasattr(self, "_toast_banner"):
+            self._toast_banner.setVisible(False)
+
     def open_gemini_quick(self) -> None:
         """Abre la píldora compacta Spotlight de consulta rápida (Ctrl+Alt+Espacio)."""
         if self._paused_for_game:
             return
         self._hotkey_guard = True
-        self._compact_resizing = False
-        self._collapse_snapshot = None
-        self._collapse_snapshot_rect = QRectF()
-        self._stop_active_fade()
-        self._toast_timer.stop()
-        self._toast_title = ""
-        self._toast_subtitle = ""
-        self._outside_ticks = 0
+        self._reset_transient_overlay_state(clear_toast_text=True, reset_outside_ticks=True)
 
         qa = self._ensure_quick_ask_widget()
         qa.apply_theme(self._theme, self._font_scale)
@@ -1610,7 +1643,7 @@ class IslandWindow(QWidget):
         self._morph_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._morph_anim.start()
         self.activateWindow()
-        QTimer.singleShot(210, self._focus_quick_ask)
+        QTimer.singleShot(210, self, self._focus_quick_ask)
 
     def _focus_quick_ask(self) -> None:
         if self._state != "quick_ask":
@@ -1641,7 +1674,7 @@ class IslandWindow(QWidget):
         if self._ui_mode == "minimal":
             self.set_ui_mode("full")
         self.expand("gemini")
-        QTimer.singleShot(ANIM_EXPAND_MS + 60, self._focus_gemini_prompt)
+        QTimer.singleShot(ANIM_EXPAND_MS + 60, self, self._focus_gemini_prompt)
 
     def _open_full_tab_from_minimal(self, tab_id: str) -> None:
         if tab_id == "settings":
@@ -1682,6 +1715,8 @@ class IslandWindow(QWidget):
             )
 
     def _trim_if_compact(self) -> None:
+        if self._shutdown_done:
+            return
         if self._state in ("compact", "orb", "fullscreen_micro") and self._morph_anim.state() != QVariantAnimation.State.Running:
             self._destroy_quick_ask_widget()
             self._destroy_game_bar_widget()
@@ -2195,7 +2230,7 @@ class IslandWindow(QWidget):
                 self._sync_full_hub_state()
 
         if was_expanded:
-            QTimer.singleShot(320, self._deferred_post_switch_cleanup)
+            QTimer.singleShot(320, self, self._deferred_post_switch_cleanup)
         else:
             QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             QPixmapCache.clear()
@@ -2508,6 +2543,8 @@ class IslandWindow(QWidget):
     ) -> tuple[bool, str]:
         pwd = (password or "").strip()
         if not pwd:
+            if self.storage.is_closed:
+                return False, "Almacenamiento cerrado"
             blob = str(self.storage.get_setting("otp_imap_password_dpapi", "") or "")
             pwd = dpapi_decrypt_b64(blob) if blob else ""
         return test_imap_connection(host, email_addr, pwd, port=port, provider=provider)
@@ -3030,7 +3067,7 @@ class IslandWindow(QWidget):
         self.btn_orb.setIcon(get_icon("orb", 15, idle_hex))
         self.btn_pin.setIcon(get_icon("pin", 15, active_hex if self._pinned_open else idle_hex))
         self.btn_collapse.setIcon(get_icon("collapse", 16, idle_hex))
-        if hasattr(self, "btn_gamer_return"):
+        if getattr(self, "btn_gamer_return", None) is not None:
             self.btn_gamer_return.setIcon(get_icon("gamepad", 15, idle_hex))
             self.btn_gamer_return.setVisible(self._connected_controller_count > 0)
         self._update_settings_icon()
@@ -3439,15 +3476,7 @@ class IslandWindow(QWidget):
 
         if self._state == "expanded" and self._morph_anim.state() != QPropertyAnimation.State.Running:
             return
-        self._compact_resizing = False
-        self._collapse_snapshot = None
-        self._collapse_snapshot_rect = QRectF()
-        self._stop_active_fade()
-        self._toast_timer.stop()
-        self._toast_title = ""
-        self._toast_subtitle = ""
-        self._outside_ticks = 0
-        self._vram_alert_timer.stop()
+        self._reset_transient_overlay_state(clear_toast_text=True, reset_outside_ticks=True)
         self.gamepad_monitor.set_navigation_mode(False)
         if self._quick_ask_widget is not None:
             self._quick_ask_widget.setVisible(False)
@@ -3530,7 +3559,12 @@ class IslandWindow(QWidget):
         self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         self._sync_gamer_isolation()
         self._animate_aura_mix()
-        self._animate_oled_mix()
+        if self._is_oled_music_compact():
+            # Evita destello del color del álbum durante el colapso a píldora musical OLED
+            self._oled_mix_anim.stop()
+            self._oled_mix = 1.0
+        else:
+            self._animate_oled_mix()
         self._update_snow_state()
         self._update_pulse_rate()
         self._update_eyes_timer_state()
@@ -3557,7 +3591,7 @@ class IslandWindow(QWidget):
                 msg = f"{title} — {subtitle}" if subtitle else title
                 self._toast_banner.setText(msg)
                 self._toast_banner.setVisible(True)
-                QTimer.singleShot(duration_ms, lambda: self._hub_container and self._toast_banner.setVisible(False))
+                self._toast_banner_timer.start(max(1, int(duration_ms)))
             return
         if cat == "otp" and self._state in ("expanded", "quick_ask", "orb", "fullscreen_micro"):
             self._hide_all_child_widgets()
@@ -3651,9 +3685,9 @@ class IslandWindow(QWidget):
             hub.setVisible(True)
             self._pill_clip_host.show()
             if self._ui_mode == "minimal" and hasattr(hub, "nav_capsule"):
-                QTimer.singleShot(0, hub.nav_capsule.sync_to_active)
+                QTimer.singleShot(0, hub.nav_capsule, hub.nav_capsule.sync_to_active)
             elif self._ui_mode == "full" and getattr(self, "nav_capsule", None) is not None:
-                QTimer.singleShot(0, self.nav_capsule.sync_to_active)
+                QTimer.singleShot(0, self.nav_capsule, self.nav_capsule.sync_to_active)
             self._outside_ticks = 0
             self._leave_watch_timer.start()
         elif self._state == "quick_ask":
@@ -3681,7 +3715,7 @@ class IslandWindow(QWidget):
             self._pill_clip_host.hide()
             if finished_kind == "to_orb":
                 self._trigger_orb_pulse()
-            QTimer.singleShot(600, self._trim_if_compact)
+            QTimer.singleShot(600, self, self._trim_if_compact)
         elif self._state == "compact":
             self._pill_clip_host.hide()
             if self._paused_for_game and self._game_bar_over_paused_game:
@@ -3693,8 +3727,8 @@ class IslandWindow(QWidget):
             self._animate_oled_mix()
             _cur_hwnd, cur_pill = self._window_geometry_for_state("compact")
             if abs(cur_pill.width() - self._current_rect.width()) >= 2.0 or abs(cur_pill.height() - self._current_rect.height()) > 1.5:
-                QTimer.singleShot(0, self._refresh_compact_geometry)
-            QTimer.singleShot(1500, self._trim_if_compact)
+                QTimer.singleShot(0, self, self._refresh_compact_geometry)
+            QTimer.singleShot(1500, self, self._trim_if_compact)
         self._overlap_fade_started = False
         self._update_pulse_rate()
         self._update_eyes_timer_state()
@@ -3761,7 +3795,7 @@ class IslandWindow(QWidget):
 
         self._refresh_nav_icons()
         self.nav_capsule.set_active_button(self._nav_buttons.get(tab_id), animate=animate)
-        QTimer.singleShot(0, self.nav_capsule.sync_to_active)
+        QTimer.singleShot(0, self.nav_capsule, self.nav_capsule.sync_to_active)
 
         if tab_id == "notifications":
             self.notifications.mark_all_read()
@@ -3857,9 +3891,7 @@ class IslandWindow(QWidget):
                 self._compact_pulse_timer.stop()
             return
         desired: Optional[int] = None
-        if self._drag_hover_visual:
-            desired = 33
-        elif self._state == "toast":
+        if self._drag_hover_visual or self._state == "toast":
             desired = 33
         elif self._state == "orb":
             snap = self.media.snapshot
@@ -3973,7 +4005,7 @@ class IslandWindow(QWidget):
 
         self._update_pulse_rate()
         if self._state in ("compact", "toast") or self._drag_hover_visual or orb_spinning:
-            self.update()
+            self._update_pill_region()
 
     # ── Ojitos bajo demanda (0 FPS en reposo sin movimiento, 0% CPU en juego), Gaming OLED, Game Bar y VRAM Guard ──
     def _update_eyes_timer_state(self) -> None:
@@ -4069,7 +4101,7 @@ class IslandWindow(QWidget):
             self._eyes_timer.setInterval(desired_ms)
 
         if changed:
-            self.update()
+            self._update_pill_region()
 
     def _animate_window_opacity(self, target_opacity: float) -> None:
         target = max(0.20, min(1.0, float(target_opacity)))
@@ -4159,7 +4191,7 @@ class IslandWindow(QWidget):
         self._sync_gamer_isolation(force_trim=active_bool)
         self.update()
 
-    def _sync_gamer_isolation(self, force_trim: bool = False) -> None:
+    def _sync_gamer_isolation(self, force_trim: bool = False, defer_trim: bool = False) -> None:
         """Aísla y recorta memoria al entrar en Modo Gamer; restaura servicios en escritorio."""
         want = bool(
             self._gaming_mode_active
@@ -4167,6 +4199,10 @@ class IslandWindow(QWidget):
             or self._gamer_hub_mode
             or self._state == "game_bar"
         )
+        def _do_trim() -> None:
+            if not self._shutdown_done:
+                self.telemetry.trim_memory()
+
         if want and not self._gamer_isolated:
             self._gamer_isolated = True
             self._active_download = None
@@ -4191,7 +4227,10 @@ class IslandWindow(QWidget):
             self.download_monitor.set_game_suspended(True)
             self.clipboard.set_suspended(True)
             self.audio_meter.release()
-            self.telemetry.trim_memory()
+            if defer_trim:
+                QTimer.singleShot(320, self, _do_trim)
+            else:
+                self.telemetry.trim_memory()
         elif not want and self._gamer_isolated:
             self._gamer_isolated = False
             self._glass.set_album_aura(self._aura_to_p, self._aura_to_s, self._aura_wash, tertiary=self._aura_to_t)
@@ -4203,7 +4242,10 @@ class IslandWindow(QWidget):
             self._update_pulse_rate()
             self._update_eyes_timer_state()
         elif want and force_trim:
-            self.telemetry.trim_memory()
+            if defer_trim:
+                QTimer.singleShot(320, self, _do_trim)
+            else:
+                self.telemetry.trim_memory()
 
     def toggle_perf_overlay(self) -> None:
         """Alterna la píldora ultracompacta de temperaturas/rendimiento (Ctrl+Alt+O)."""
@@ -4261,38 +4303,37 @@ class IslandWindow(QWidget):
                 return
             self._game_bar_over_paused_game = True
             self.show()
-        self._hover_timer.stop()
-        self._leave_watch_timer.stop()
-        self._toast_timer.stop()
-        self._vram_alert_timer.stop()
-        self._stop_active_fade()
-        self._compact_resizing = False
-        self._collapse_snapshot = None
-        self._collapse_snapshot_rect = QRectF()
+        self._reset_transient_overlay_state(
+            clear_toast_text=False,
+            stop_hover_and_leave=True,
+            reset_outside_ticks=False,
+        )
 
         for w in (self._hub_container, self._minimal_hub, self._quick_ask_widget, self._vram_alert_widget):
             if w is not None:
                 w.setVisible(False)
                 w.setGraphicsEffect(None)
 
+        created_gb = self._game_bar_widget is None
         gb = self._ensure_game_bar_widget()
-        oled_t = self._oled_gaming_theme()
-        gb.setStyleSheet(build_stylesheet(oled_t, self._font_scale))
-        gb.set_games(self.game_library.get_top_games(limit=8))
+        if not created_gb:
+            oled_t = self._oled_gaming_theme()
+            gb.setStyleSheet(build_stylesheet(oled_t, self._font_scale))
+            gb.set_games(self.game_library.get_top_games(limit=8))
+            gb.apply_theme(oled_t)
+            gb.set_game_context(self._gaming_mode_active, self._active_game_name)
+            gb.set_display_profiles(
+                self.display_audio.list_profile_entries(),
+                self.display_audio.detect_active_profile(),
+            )
+            gb.set_hdr_monitors(self.display_audio.list_monitors_hdr())
+            gb.update_media(self.media.snapshot, self.media.artwork, oled_t)
+            if self._last_batteries:
+                gb.update_batteries(self._last_batteries)
         gb.switch_tab("perf")
-        gb.apply_theme(oled_t)
-        gb.set_game_context(self._gaming_mode_active, self._active_game_name)
-        gb.set_display_profiles(
-            self.display_audio.list_profile_entries(),
-            self.display_audio.detect_active_profile(),
-        )
-        gb.set_hdr_monitors(self.display_audio.list_monitors_hdr())
         gb.update_metrics(self.vram_guard.read_metrics())
-        gb.update_media(self.media.snapshot, self.media.artwork, oled_t)
-        if self._last_batteries:
-            gb.update_batteries(self._last_batteries)
-        else:
-            gb.update_batteries(self.gamepad_monitor.get_batteries())
+        if not self._last_batteries:
+            self.gamepad_monitor.request_audio_battery_async()
         self.vram_guard.set_live_hud(True)
 
         hwnd_rect, target_pill = self._window_geometry_for_state("game_bar")
@@ -4309,7 +4350,7 @@ class IslandWindow(QWidget):
         self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         self.gamepad_monitor.set_navigation_mode(True)
         self._sync_gaming_opacity()
-        self._sync_gamer_isolation(force_trim=True)
+        self._sync_gamer_isolation(force_trim=True, defer_trim=True)
         self._update_snow_state()
         self._update_pulse_rate()
         self._update_eyes_timer_state()
@@ -4372,7 +4413,7 @@ class IslandWindow(QWidget):
             self._sync_gamer_isolation()
             self._update_gamer_return_visibility()
         finally:
-            QTimer.singleShot(80, lambda: setattr(self, "_suppress_auto_collapse", False))
+            QTimer.singleShot(80, self, lambda: setattr(self, "_suppress_auto_collapse", False))
 
     def _return_to_gamer_mode(self) -> None:
         self._manual_desktop_override = False
@@ -4382,7 +4423,7 @@ class IslandWindow(QWidget):
         self._sync_gamer_isolation(force_trim=True)
 
     def _update_gamer_return_visibility(self) -> None:
-        if self._hub_container is not None and hasattr(self, "btn_gamer_return"):
+        if self._hub_container is not None and getattr(self, "btn_gamer_return", None) is not None:
             self.btn_gamer_return.setVisible(self._connected_controller_count > 0)
 
     def _on_controller_changed(self, label: str) -> None:
@@ -4610,7 +4651,7 @@ class IslandWindow(QWidget):
             )
 
     def _on_display_profile_switched(self, ok: bool, info: str) -> None:
-        QTimer.singleShot(400, self._refresh_oled_monitor_state)
+        QTimer.singleShot(400, self, self._refresh_oled_monitor_state)
         if self._game_bar_widget is not None:
             self._game_bar_widget.set_display_feedback(ok, info)
             if ok:
@@ -4639,7 +4680,7 @@ class IslandWindow(QWidget):
         if self._game_bar_widget is not None:
             self._game_bar_widget.set_status_text(msg)
         if ok:
-            QTimer.singleShot(280, self.collapse_game_bar)
+            QTimer.singleShot(280, self, self.collapse_game_bar)
 
     def _on_resource_alert(self, payload: dict) -> None:
         if self._paused_for_game or self._state == "game_bar":
@@ -4861,7 +4902,7 @@ class IslandWindow(QWidget):
                 self._refresh_compact_geometry()
                 self._update_pulse_rate()
                 self.update()
-                QTimer.singleShot(120, self._open_shelf_on_drag)
+                QTimer.singleShot(120, self, self._open_shelf_on_drag)
             elif self._state == "expanded":
                 if self._ui_mode == "minimal":
                     hub = self._ensure_minimal_hub()
@@ -5017,6 +5058,33 @@ class IslandWindow(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def _on_application_state_changed(self, app_state: Qt.ApplicationState) -> None:
+        if app_state != Qt.ApplicationState.ApplicationInactive:
+            return
+        state = getattr(self, "_state", None)
+        morph_anim = getattr(self, "_morph_anim", None)
+        if (
+            state in ("expanded", "quick_ask")
+            and not self._pinned_open
+            and not self._suppress_auto_collapse
+            and not self._drag_drop_in_progress
+            and (morph_anim is None or morph_anim.state() != QPropertyAnimation.State.Running)
+        ):
+            self.collapse()
+
+    def _update_pill_region(self) -> None:
+        if (
+            self._morph_anim.state() != QPropertyAnimation.State.Running
+            and not self._morph_kind
+            and self._current_rect == self._last_painted_rect
+            and self._current_rect.width() > 0.0
+        ):
+            dirty = self._current_rect.toAlignedRect().adjusted(-20, -20, 20, 20).intersected(self.rect())
+            if not dirty.isEmpty():
+                self.update(dirty)
+                return
+        self.update()
+
     def eventFilter(self, obj, event) -> bool:
         state = getattr(self, "_state", None)
         if state is None:
@@ -5050,16 +5118,291 @@ class IslandWindow(QWidget):
         super().hideEvent(event)
         self._update_eyes_timer_state()
 
-    def paintEvent(self, _event) -> None:
+    def paintEvent(self, event) -> None:
         p = QPainter(self)
         try:
+            anim_running = self._morph_anim.state() == QPropertyAnimation.State.Running or bool(self._morph_kind)
             # Limpiar explícitamente el backing store alfa para impedir ghosting/estelas en morph
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            p.fillRect(0, 0, self.width(), self.height(), Qt.GlobalColor.transparent)
+            if (
+                not anim_running
+                and self._current_rect == self._last_painted_rect
+                and event is not None
+                and not event.rect().isEmpty()
+            ):
+                p.fillRect(event.rect(), Qt.GlobalColor.transparent)
+            else:
+                p.fillRect(0, 0, self.width(), self.height(), Qt.GlobalColor.transparent)
+                self._last_painted_rect = QRectF(self._current_rect)
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
             self._paint_surface(p, self.width(), self.height())
         finally:
             p.end()
+
+    def _paint_compact_contents(
+        self,
+        p: QPainter,
+        draw_rect: QRectF,
+        pill_theme: ThemeSpec,
+        pomo_prog: float,
+        wave_cols: tuple[QColor, QColor],
+        shelf_cnt: int,
+        opacity: float,
+        r_val: float,
+        toast_t: str = "",
+        toast_s: str = "",
+    ) -> None:
+        if opacity <= 0.01:
+            return
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(draw_rect, r_val, r_val)
+        p.setClipPath(clip)
+        p.setOpacity(max(0.0, min(1.0, opacity)))
+        toast_prog = 0.0
+        if toast_t and self._toast_duration_ms > 0:
+            elapsed_ms = (time.monotonic() - self._toast_started_mono) * 1000.0
+            toast_prog = max(0.0, min(1.0, 1.0 - elapsed_ms / float(self._toast_duration_ms)))
+        paint_compact_pill_content(
+            painter=p,
+            pill_rect=draw_rect,
+            theme=pill_theme,
+            media=self.media.snapshot,
+            artwork=self.media.artwork,
+            active_lyric=self._active_lyric_line,
+            weather=self.weather.current_weather if self._modules["weather"] else {},
+            pomo_running=bool(self._modules["pomodoro"] and self.pomodoro.is_running),
+            pomo_text=self.pomodoro.formatted_time(),
+            pomo_progress=pomo_prog,
+            next_event_title="",
+            anim_phase=self._anim_phase,
+            toast_title=toast_t,
+            toast_subtitle=toast_s,
+            unread_notifs=self.notifications.unread_count,
+            show_lyrics=self._show_lyrics,
+            wave_colors=wave_cols,
+            wave_level=self._wave_level,
+            audio_peak=self._audio_peak,
+            radius=r_val,
+            font_scale=self._font_scale,
+            drag_hover=self._drag_hover_visual,
+            lyric_alpha=self._lyric_fade,
+            shelf_count=shelf_cnt,
+            clip_pulse=self._clip_pulse,
+            drag_pos_x=self._drag_local_pos.x(),
+            eye_gaze=self._eye_gaze,
+            eye_blink=self._eye_blink,
+            gaming_mode=self._gaming_mode_active,
+            eye_mood=self._eye_mood,
+            toast_category=self._toast_category if toast_t else "info",
+            toast_badge=self._toast_badge if toast_t else "",
+            toast_progress=toast_prog,
+            download_info=self._active_download,
+            audio_bands=self._audio_bands,
+            beat_energy=self._audio_beat,
+            audio_intensity=self._music_aura_intensity / 100.0,
+        )
+        p.restore()
+
+    def _paint_collapse_snapshot_layer(self, p: QPainter, draw_rect: QRectF, opacity: float, r_val: float) -> None:
+        if self._collapse_snapshot is None or self._collapse_snapshot.isNull() or opacity <= 0.01:
+            return
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(draw_rect, r_val, r_val)
+        p.setClipPath(clip)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setOpacity(max(0.0, min(1.0, opacity)))
+        p.drawPixmap(self._collapse_snapshot_rect.topLeft(), self._collapse_snapshot)
+        p.restore()
+
+    def _paint_expand_snapshot_layer(self, p: QPainter, draw_rect: QRectF, opacity: float, r_val: float) -> None:
+        if self._expand_snapshot is None or self._expand_snapshot.isNull() or opacity <= 0.01:
+            return
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(draw_rect, r_val, r_val)
+        p.setClipPath(clip)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setOpacity(max(0.0, min(1.0, opacity)))
+        top_pad = 0.0 if self._is_notch_mode else 6.0
+        dx = draw_rect.center().x() - self._expand_snapshot_rect.width() * 0.5
+        dy = draw_rect.top() + top_pad
+        p.drawPixmap(QPointF(dx, dy), self._expand_snapshot)
+        p.restore()
+
+    def _paint_special_morph_transition(
+        self,
+        p: QPainter,
+        draw_rect: QRectF,
+        pill_theme: ThemeSpec,
+        pomo_prog: float,
+        wave_cols: tuple[QColor, QColor],
+        shelf_cnt: int,
+        t_prog: float,
+        r_pill: float,
+        r_hub: float,
+        r_orb: float,
+    ) -> bool:
+        """Pinta transiciones orb/micro y devuelve True si completó el frame."""
+        if self._morph_kind == "to_orb":
+            r_start = r_hub if self._collapse_snapshot is not None else r_pill
+            radius = r_start + (r_orb - r_start) * t_prog
+            if t_prog < 0.72:
+                p.save()
+                p.setOpacity(max(0.0, 1.0 - t_prog / 0.72))
+                self._glass.paint_island_shell(
+                    painter=p,
+                    rect=draw_rect,
+                    radius=radius,
+                    theme=pill_theme,
+                    is_compact=True,
+                    glass_opacity=self._glass_opacity / 100.0,
+                    aura_strength=1.0,
+                    oled_mix=self._oled_mix,
+                    gaming_oled=self._gaming_mode_active,
+                )
+                p.restore()
+            if t_prog < 0.45:
+                fade_out = 1.0 - t_prog / 0.45
+                if self._collapse_snapshot is not None:
+                    self._paint_collapse_snapshot_layer(p, draw_rect, fade_out, radius)
+                else:
+                    self._paint_compact_contents(p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt, fade_out, radius)
+            if t_prog >= 0.35:
+                p.save()
+                p.setOpacity(min(1.0, (t_prog - 0.35) / 0.65))
+                paint_orb_content(
+                    painter=p,
+                    orb_rect=draw_rect,
+                    theme=pill_theme,
+                    media=self.media.snapshot,
+                    artwork=self.media.artwork,
+                    unread_notifs=self.notifications.unread_count,
+                    aura_colors=self._glass.aura_colors(),
+                    drag_hover=self._drag_hover_visual,
+                    hover_glow=self._glass._hover_glow,
+                    anim_phase=self._anim_phase,
+                    pulse_ring=0.0,
+                    spin_angle=self._orb_spin_angle,
+                )
+                p.restore()
+            return True
+
+        if self._morph_kind == "from_orb":
+            radius = r_orb + (r_pill - r_orb) * t_prog
+            if t_prog > 0.25:
+                p.save()
+                p.setOpacity(min(1.0, (t_prog - 0.25) / 0.75))
+                self._glass.paint_island_shell(
+                    painter=p,
+                    rect=draw_rect,
+                    radius=radius,
+                    theme=pill_theme,
+                    is_compact=True,
+                    glass_opacity=self._glass_opacity / 100.0,
+                    aura_strength=1.0,
+                    oled_mix=self._oled_mix,
+                    gaming_oled=self._gaming_mode_active,
+                )
+                p.restore()
+            if t_prog < 0.45:
+                p.save()
+                p.setOpacity(max(0.0, 1.0 - t_prog / 0.45))
+                paint_orb_content(
+                    painter=p,
+                    orb_rect=draw_rect,
+                    theme=pill_theme,
+                    media=self.media.snapshot,
+                    artwork=self.media.artwork,
+                    unread_notifs=self.notifications.unread_count,
+                    aura_colors=self._glass.aura_colors(),
+                    drag_hover=self._drag_hover_visual,
+                    hover_glow=self._glass._hover_glow,
+                    anim_phase=self._anim_phase,
+                    pulse_ring=0.0,
+                    spin_angle=self._orb_spin_angle,
+                )
+                p.restore()
+            if t_prog >= 0.40:
+                self._paint_compact_contents(
+                    p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt,
+                    min(1.0, (t_prog - 0.40) / 0.60), radius,
+                )
+            return True
+
+        if self._morph_kind == "to_micro":
+            radius = min(draw_rect.height() / 2.0, r_pill)
+            if t_prog < 0.75:
+                p.save()
+                p.setOpacity(max(0.0, 1.0 - t_prog / 0.75))
+                self._glass.paint_island_shell(
+                    painter=p,
+                    rect=draw_rect,
+                    radius=radius,
+                    theme=pill_theme,
+                    is_compact=True,
+                    glass_opacity=self._glass_opacity / 100.0,
+                    aura_strength=1.0,
+                    oled_mix=self._oled_mix,
+                    gaming_oled=self._gaming_mode_active,
+                )
+                p.restore()
+            if t_prog < 0.40:
+                fade_out = 1.0 - t_prog / 0.40
+                if self._collapse_snapshot is not None:
+                    self._paint_collapse_snapshot_layer(p, draw_rect, fade_out, radius)
+                else:
+                    self._paint_compact_contents(p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt, fade_out, radius)
+            if t_prog >= 0.35:
+                paint_fullscreen_micro(p, draw_rect, self._theme, opacity=min(1.0, (t_prog - 0.35) / 0.65))
+            return True
+
+        if self._morph_kind == "from_micro":
+            radius = min(draw_rect.height() / 2.0, 22.0)
+            if self._state == "orb":
+                if t_prog < 0.35:
+                    paint_fullscreen_micro(p, draw_rect, self._theme, opacity=1.0 - t_prog / 0.35)
+                if t_prog >= 0.30:
+                    p.save()
+                    p.setOpacity(min(1.0, (t_prog - 0.30) / 0.70))
+                    paint_orb_content(
+                        painter=p,
+                        orb_rect=draw_rect,
+                        theme=pill_theme,
+                        media=self.media.snapshot,
+                        artwork=self.media.artwork,
+                        unread_notifs=self.notifications.unread_count,
+                        aura_colors=self._glass.aura_colors(),
+                        spin_angle=self._orb_spin_angle,
+                    )
+                    p.restore()
+                return True
+            if t_prog > 0.20:
+                p.save()
+                p.setOpacity(min(1.0, (t_prog - 0.20) / 0.80))
+                self._glass.paint_island_shell(
+                    painter=p,
+                    rect=draw_rect,
+                    radius=radius,
+                    theme=pill_theme,
+                    is_compact=True,
+                    glass_opacity=self._glass_opacity / 100.0,
+                    aura_strength=1.0,
+                    oled_mix=self._oled_mix,
+                    gaming_oled=self._gaming_mode_active,
+                )
+                p.restore()
+            if t_prog < 0.35:
+                paint_fullscreen_micro(p, draw_rect, self._theme, opacity=1.0 - t_prog / 0.35)
+            if t_prog >= 0.35:
+                self._paint_compact_contents(
+                    p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt,
+                    min(1.0, (t_prog - 0.35) / 0.65), radius,
+                )
+            return True
+
+        return False
 
     def _paint_surface(self, p: QPainter, surf_w: int, surf_h: int) -> None:
         anim_running = self._morph_anim.state() == QPropertyAnimation.State.Running
@@ -5107,251 +5450,21 @@ class IslandWindow(QWidget):
         )
         shelf_cnt = len(self.shelf_ocr.items) if self._modules["shelf"] else 0
 
-        def _paint_compact_contents(opacity: float, r_val: float, toast_t: str = "", toast_s: str = "") -> None:
-            if opacity <= 0.01:
-                return
-            p.save()
-            clip = QPainterPath()
-            clip.addRoundedRect(draw_rect, r_val, r_val)
-            p.setClipPath(clip)
-            p.setOpacity(max(0.0, min(1.0, opacity)))
-            toast_prog = 0.0
-            if toast_t and self._toast_duration_ms > 0:
-                elapsed_ms = (time.monotonic() - self._toast_started_mono) * 1000.0
-                toast_prog = max(0.0, min(1.0, 1.0 - elapsed_ms / float(self._toast_duration_ms)))
-            paint_compact_pill_content(
-                painter=p,
-                pill_rect=draw_rect,
-                theme=pill_theme,
-                media=self.media.snapshot,
-                artwork=self.media.artwork,
-                active_lyric=self._active_lyric_line,
-                weather=self.weather.current_weather if self._modules["weather"] else {},
-                pomo_running=bool(self._modules["pomodoro"] and self.pomodoro.is_running),
-                pomo_text=self.pomodoro.formatted_time(),
-                pomo_progress=pomo_prog,
-                next_event_title="",
-                anim_phase=self._anim_phase,
-                toast_title=toast_t,
-                toast_subtitle=toast_s,
-                unread_notifs=self.notifications.unread_count,
-                show_lyrics=self._show_lyrics,
-                wave_colors=wave_cols,
-                wave_level=self._wave_level,
-                audio_peak=self._audio_peak,
-                radius=r_val,
-                font_scale=self._font_scale,
-                drag_hover=self._drag_hover_visual,
-                lyric_alpha=self._lyric_fade,
-                shelf_count=shelf_cnt,
-                clip_pulse=self._clip_pulse,
-                drag_pos_x=self._drag_local_pos.x(),
-                eye_gaze=self._eye_gaze,
-                eye_blink=self._eye_blink,
-                gaming_mode=self._gaming_mode_active,
-                eye_mood=self._eye_mood,
-                toast_category=self._toast_category if toast_t else "info",
-                toast_badge=self._toast_badge if toast_t else "",
-                toast_progress=toast_prog,
-                download_info=self._active_download,
-                audio_bands=self._audio_bands,
-                beat_energy=self._audio_beat,
-                audio_intensity=self._music_aura_intensity / 100.0,
-            )
-            p.restore()
-
-        def _paint_snapshot(opacity: float, r_val: float) -> None:
-            if (
-                self._collapse_snapshot is None
-                or self._collapse_snapshot.isNull()
-                or opacity <= 0.01
-            ):
-                return
-            p.save()
-            clip = QPainterPath()
-            clip.addRoundedRect(draw_rect, r_val, r_val)
-            p.setClipPath(clip)
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            p.setOpacity(max(0.0, min(1.0, opacity)))
-            p.drawPixmap(self._collapse_snapshot_rect.topLeft(), self._collapse_snapshot)
-            p.restore()
-
-        def _paint_expand_snapshot(opacity: float, r_val: float) -> None:
-            if (
-                self._expand_snapshot is None
-                or self._expand_snapshot.isNull()
-                or opacity <= 0.01
-            ):
-                return
-            p.save()
-            clip = QPainterPath()
-            clip.addRoundedRect(draw_rect, r_val, r_val)
-            p.setClipPath(clip)
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            p.setOpacity(max(0.0, min(1.0, opacity)))
-            top_pad = 0.0 if self._is_notch_mode else 6.0
-            dx = draw_rect.center().x() - self._expand_snapshot_rect.width() * 0.5
-            dy = draw_rect.top() + top_pad
-            p.drawPixmap(QPointF(dx, dy), self._expand_snapshot)
-            p.restore()
-
         r_pill = min(draw_rect.height() / 2.0, 22.0)
         r_hub = float(eff_theme.corner_radius)
         r_orb = min(draw_rect.width(), draw_rect.height()) / 2.0
 
         # Transiciones especiales: Modo Bolita y Pantalla Completa
-        if is_animating and self._morph_kind == "to_orb":
-            r_start = r_hub if self._collapse_snapshot is not None else r_pill
-            radius = r_start + (r_orb - r_start) * t_prog
-            if t_prog < 0.72:
-                p.save()
-                p.setOpacity(max(0.0, 1.0 - t_prog / 0.72))
-                self._glass.paint_island_shell(
-                    painter=p,
-                    rect=draw_rect,
-                    radius=radius,
-                    theme=pill_theme,
-                    is_compact=True,
-                    glass_opacity=self._glass_opacity / 100.0,
-                    aura_strength=1.0,
-                    oled_mix=self._oled_mix,
-                    gaming_oled=self._gaming_mode_active,
-                )
-                p.restore()
-            if t_prog < 0.45:
-                fade_out = 1.0 - t_prog / 0.45
-                if self._collapse_snapshot is not None:
-                    _paint_snapshot(fade_out, radius)
-                else:
-                    _paint_compact_contents(fade_out, radius)
-            if t_prog >= 0.35:
-                p.save()
-                p.setOpacity(min(1.0, (t_prog - 0.35) / 0.65))
-                paint_orb_content(
-                    painter=p,
-                    orb_rect=draw_rect,
-                    theme=pill_theme,
-                    media=self.media.snapshot,
-                    artwork=self.media.artwork,
-                    unread_notifs=self.notifications.unread_count,
-                    aura_colors=self._glass.aura_colors(),
-                    drag_hover=self._drag_hover_visual,
-                    hover_glow=self._glass._hover_glow,
-                    anim_phase=self._anim_phase,
-                    pulse_ring=0.0,
-                    spin_angle=self._orb_spin_angle,
-                )
-                p.restore()
-            return
-
-        if is_animating and self._morph_kind == "from_orb":
-            radius = r_orb + (r_pill - r_orb) * t_prog
-            if t_prog > 0.25:
-                p.save()
-                p.setOpacity(min(1.0, (t_prog - 0.25) / 0.75))
-                self._glass.paint_island_shell(
-                    painter=p,
-                    rect=draw_rect,
-                    radius=radius,
-                    theme=pill_theme,
-                    is_compact=True,
-                    glass_opacity=self._glass_opacity / 100.0,
-                    aura_strength=1.0,
-                    oled_mix=self._oled_mix,
-                    gaming_oled=self._gaming_mode_active,
-                )
-                p.restore()
-            if t_prog < 0.45:
-                p.save()
-                p.setOpacity(max(0.0, 1.0 - t_prog / 0.45))
-                paint_orb_content(
-                    painter=p,
-                    orb_rect=draw_rect,
-                    theme=pill_theme,
-                    media=self.media.snapshot,
-                    artwork=self.media.artwork,
-                    unread_notifs=self.notifications.unread_count,
-                    aura_colors=self._glass.aura_colors(),
-                    drag_hover=self._drag_hover_visual,
-                    hover_glow=self._glass._hover_glow,
-                    anim_phase=self._anim_phase,
-                    pulse_ring=0.0,
-                    spin_angle=self._orb_spin_angle,
-                )
-                p.restore()
-            if t_prog >= 0.40:
-                _paint_compact_contents(min(1.0, (t_prog - 0.40) / 0.60), radius)
-            return
-
-        if is_animating and self._morph_kind == "to_micro":
-            radius = min(draw_rect.height() / 2.0, r_pill)
-            if t_prog < 0.75:
-                p.save()
-                p.setOpacity(max(0.0, 1.0 - t_prog / 0.75))
-                self._glass.paint_island_shell(
-                    painter=p,
-                    rect=draw_rect,
-                    radius=radius,
-                    theme=pill_theme,
-                    is_compact=True,
-                    glass_opacity=self._glass_opacity / 100.0,
-                    aura_strength=1.0,
-                    oled_mix=self._oled_mix,
-                    gaming_oled=self._gaming_mode_active,
-                )
-                p.restore()
-            if t_prog < 0.40:
-                fade_out = 1.0 - t_prog / 0.40
-                if self._collapse_snapshot is not None:
-                    _paint_snapshot(fade_out, radius)
-                else:
-                    _paint_compact_contents(fade_out, radius)
-            if t_prog >= 0.35:
-                paint_fullscreen_micro(p, draw_rect, self._theme, opacity=min(1.0, (t_prog - 0.35) / 0.65))
-            return
-
-        if is_animating and self._morph_kind == "from_micro":
-            radius = min(draw_rect.height() / 2.0, 22.0)
-            if self._state == "orb":
-                if t_prog < 0.35:
-                    paint_fullscreen_micro(p, draw_rect, self._theme, opacity=1.0 - t_prog / 0.35)
-                if t_prog >= 0.30:
-                    p.save()
-                    p.setOpacity(min(1.0, (t_prog - 0.30) / 0.70))
-                    paint_orb_content(
-                        painter=p,
-                        orb_rect=draw_rect,
-                        theme=pill_theme,
-                        media=self.media.snapshot,
-                        artwork=self.media.artwork,
-                        unread_notifs=self.notifications.unread_count,
-                        aura_colors=self._glass.aura_colors(),
-                        spin_angle=self._orb_spin_angle,
-                    )
-                    p.restore()
-                return
-            if t_prog > 0.20:
-                p.save()
-                p.setOpacity(min(1.0, (t_prog - 0.20) / 0.80))
-                self._glass.paint_island_shell(
-                    painter=p,
-                    rect=draw_rect,
-                    radius=radius,
-                    theme=pill_theme,
-                    is_compact=True,
-                    glass_opacity=self._glass_opacity / 100.0,
-                    aura_strength=1.0,
-                    oled_mix=self._oled_mix,
-                    gaming_oled=self._gaming_mode_active,
-                )
-                p.restore()
-            if t_prog < 0.35:
-                paint_fullscreen_micro(p, draw_rect, self._theme, opacity=1.0 - t_prog / 0.35)
-            if t_prog >= 0.35:
-                _paint_compact_contents(min(1.0, (t_prog - 0.35) / 0.65), radius)
+        if is_animating and self._paint_special_morph_transition(
+            p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt, t_prog, r_pill, r_hub, r_orb
+        ):
             return
 
         is_compact_like = self._state in ("compact", "toast")
+        collapsing_non_oled = bool(
+            is_animating and self._morph_kind == "collapse" and not self._is_oled_music_compact()
+        )
+        use_compact_shell = is_compact_like and not collapsing_non_oled
         if self._state == "quick_ask" and not is_animating:
             radius = 24.0
         elif is_animating and self._morph_kind == "expand":
@@ -5378,7 +5491,7 @@ class IslandWindow(QWidget):
         if is_gaming_surface:
             shell_theme = self._oled_gaming_theme()
             shell_aura_strength = 0.0
-        elif is_compact_like:
+        elif use_compact_shell:
             # La píldora compacta siempre hereda el estilo de Aura del Álbum
             shell_theme = pill_theme
             shell_aura_strength = 1.0
@@ -5391,7 +5504,7 @@ class IslandWindow(QWidget):
             shell_aura_strength = self._aura_strength if self._aura_enabled() else 1.0
 
         aura_reactive = bool(
-            is_compact_like
+            use_compact_shell
             and not is_gaming_surface
             and (not is_animating or self._compact_resizing)
             and self.media.snapshot.source != "none"
@@ -5408,10 +5521,10 @@ class IslandWindow(QWidget):
             rect=draw_rect,
             radius=radius,
             theme=shell_theme,
-            is_compact=is_compact_like,
+            is_compact=use_compact_shell,
             glass_opacity=self._glass_opacity / 100.0,
             aura_strength=shell_aura_strength,
-            oled_mix=self._oled_mix if (is_compact_like and not is_gaming_surface) else 0.0,
+            oled_mix=self._oled_mix if (use_compact_shell and not is_gaming_surface) else 0.0,
             drop_burst=self._drop_burst,
             clip_pulse=self._clip_pulse,
             gaming_oled=is_gaming_surface,
@@ -5439,87 +5552,138 @@ class IslandWindow(QWidget):
 
         if is_animating and self._morph_kind == "mode_switch":
             if t_prog < 0.40:
-                _paint_snapshot(1.0 - t_prog / 0.40, radius)
+                self._paint_collapse_snapshot_layer(p, draw_rect, 1.0 - t_prog / 0.40, radius)
             if t_prog >= 0.35:
-                _paint_expand_snapshot(min(1.0, (t_prog - 0.35) / 0.65), radius)
+                self._paint_expand_snapshot_layer(p, draw_rect, min(1.0, (t_prog - 0.35) / 0.65), radius)
             return
 
         if is_animating and self._morph_kind == "collapse":
             if t_prog < 0.42:
-                _paint_snapshot(1.0 - t_prog / 0.42, radius)
+                self._paint_collapse_snapshot_layer(p, draw_rect, 1.0 - t_prog / 0.42, radius)
             if t_prog > 0.48:
-                _paint_compact_contents(min(1.0, (t_prog - 0.48) / 0.52), radius)
+                self._paint_compact_contents(
+                    p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt,
+                    min(1.0, (t_prog - 0.48) / 0.52), radius,
+                )
             return
 
         if is_animating and self._morph_kind in ("expand", "game_bar", "vram_alert", "quick_ask"):
             if t_prog < 0.32:
-                _paint_compact_contents(1.0 - t_prog / 0.32, radius)
+                self._paint_compact_contents(
+                    p, draw_rect, pill_theme, pomo_prog, wave_cols, shelf_cnt,
+                    1.0 - t_prog / 0.32, radius,
+                )
             if t_prog >= 0.28:
-                _paint_expand_snapshot(min(1.0, (t_prog - 0.28) / 0.72), radius)
+                self._paint_expand_snapshot_layer(p, draw_rect, min(1.0, (t_prog - 0.28) / 0.72), radius)
             return
 
         if is_compact_like and (not is_animating or self._compact_resizing):
-            _paint_compact_contents(
+            self._paint_compact_contents(
+                p,
+                draw_rect,
+                pill_theme,
+                pomo_prog,
+                wave_cols,
+                shelf_cnt,
                 1.0,
                 radius,
                 toast_t=self._toast_title if self._state == "toast" else "",
                 toast_s=self._toast_subtitle if self._state == "toast" else "",
             )
 
+    def closeEvent(self, event) -> None:
+        self.shutdown()
+        super().closeEvent(event)
+
     def shutdown(self) -> None:
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+
+        def _safe_call(name: str, fn: Callable[[], object]) -> None:
+            try:
+                fn()
+            except Exception as exc:
+                log.warning("Error durante apagado en '%s': %s", name, exc)
+
         app_inst = QApplication.instance()
         if app_inst is not None:
-            try:
-                app_inst.removeEventFilter(self)
-            except Exception:
-                pass
+            _safe_call(
+                "disconnect_app_state",
+                lambda: app_inst.applicationStateChanged.disconnect(self._on_application_state_changed),
+            )
+            _safe_call("removeEventFilter", lambda: app_inst.removeEventFilter(self))
         self._collapse_snapshot = None
         self._expand_snapshot = None
-        self._launcher_close_timer.stop()
-        self._toast_phase_timer.stop()
-        self._compact_pulse_timer.stop()
-        self._eyes_timer.stop()
-        self._pixel_shift_timer.stop()
-        self._vram_alert_timer.stop()
-        self._minute_timer.stop()
-        self._leave_watch_timer.stop()
-        self._telemetry_timer.stop()
-        self._recent_clip_timer.stop()
-        self._snow_timer.stop()
-        self._oled_mix_anim.stop()
-        self._lyric_fade_anim.stop()
-        self._drop_burst_anim.stop()
-        self._clip_pulse_anim.stop()
-        self._orb_pulse_anim.stop()
-        self._click_pulse_anim.stop()
-        self._opacity_anim.stop()
-        self._destroy_quick_ask_widget()
-        self._destroy_game_bar_widget()
-        self._destroy_vram_alert_widget()
-        self.unregister_otp_paste_hotkey()
-        self.otp_reader.shutdown()
-        self.shelf_ocr.clear_temporary()
+        for timer in (
+            self._launcher_close_timer,
+            self._toast_timer,
+            self._toast_banner_timer,
+            self._toast_phase_timer,
+            self._hover_timer,
+            self._compact_pulse_timer,
+            self._eyes_timer,
+            self._pixel_shift_timer,
+            self._vram_alert_timer,
+            self._minute_timer,
+            self._leave_watch_timer,
+            self._telemetry_timer,
+            self._recent_clip_timer,
+            self._snow_timer,
+        ):
+            _safe_call("stop_timer", timer.stop)
+        for anim in (
+            self._morph_anim,
+            self._aura_anim,
+            self._aura_mix_anim,
+            self._hover_glow_anim,
+            self._oled_mix_anim,
+            self._lyric_fade_anim,
+            self._drop_burst_anim,
+            self._clip_pulse_anim,
+            self._orb_pulse_anim,
+            self._click_pulse_anim,
+            self._opacity_anim,
+        ):
+            _safe_call("stop_anim", anim.stop)
+        _safe_call("stop_active_fade", self._stop_active_fade)
+        _safe_call("destroy_quick_ask", lambda: self._destroy_quick_ask_widget(force=True))
+        _safe_call("destroy_game_bar", self._destroy_game_bar_widget)
+        _safe_call("destroy_vram_alert", self._destroy_vram_alert_widget)
+        _safe_call("destroy_full_hub", self._destroy_full_hub)
+        _safe_call("destroy_minimal_hub", self._destroy_minimal_hub)
+        _safe_call("unregister_otp_paste_hotkey", self.unregister_otp_paste_hotkey)
+        _safe_call("otp_reader.shutdown", self.otp_reader.shutdown)
+        _safe_call("shelf_ocr.clear_temporary", self.shelf_ocr.clear_temporary)
         if self._perf_overlay is not None:
-            try:
-                self._perf_overlay.hide()
-                self._perf_overlay.close()
-                self._perf_overlay.deleteLater()
-            except Exception:
-                pass
+            ov = self._perf_overlay
             self._perf_overlay = None
+
+            def _close_ov() -> None:
+                ov.hide()
+                ov.close()
+                ov.deleteLater()
+
+            _safe_call("perf_overlay.close", _close_ov)
         if self._settings_window is not None:
-            try:
-                self._settings_window.close()
-            except Exception:
-                pass
+            sw = self._settings_window
             self._settings_window = None
-        self.game_tracker.stop()
-        self.gamepad_monitor.stop()
-        self.vram_guard.stop()
-        self.display_audio.stop()
-        self.sys_monitor.stop()
-        self.download_monitor.stop()
-        self.audio_meter.release()
-        self.notifications.shutdown()
-        self.media.shutdown()
-        self.storage.close()
+            _safe_call("settings_window.close", sw.close)
+        _safe_call("pomodoro.shutdown", self.pomodoro.shutdown)
+        _safe_call("clipboard.shutdown", self.clipboard.shutdown)
+        _safe_call("screenshot.shutdown", self.screenshot.shutdown)
+        _safe_call("weather.shutdown", self.weather.shutdown)
+        _safe_call("lyrics.shutdown", self.lyrics.shutdown)
+        _safe_call("converter.shutdown", self.converter.shutdown)
+        _safe_call("gemini.shutdown", self.gemini.shutdown)
+        _safe_call("updater.shutdown", self.updater.shutdown)
+        _safe_call("game_tracker.stop", self.game_tracker.stop)
+        _safe_call("gamepad_monitor.stop", self.gamepad_monitor.stop)
+        _safe_call("vram_guard.stop", self.vram_guard.stop)
+        _safe_call("display_audio.stop", self.display_audio.stop)
+        _safe_call("sys_monitor.stop", self.sys_monitor.stop)
+        _safe_call("download_monitor.stop", self.download_monitor.stop)
+        _safe_call("audio_meter.shutdown", self.audio_meter.shutdown)
+        _safe_call("notifications.shutdown", self.notifications.shutdown)
+        _safe_call("media.shutdown", self.media.shutdown)
+        _safe_call("storage.close", self.storage.close)

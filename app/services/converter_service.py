@@ -408,10 +408,14 @@ class SmartConverterService(QObject):
         super().__init__(parent)
         self.storage = storage
         self._lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._rates: dict[str, float] = dict(_FALLBACK_USD_RATES)
         self._rates_ts: float = 0.0
         self._fetching = False
         self._load_cached_rates()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
 
     def get_default_currency(self) -> str:
         saved = str(self.storage.get_setting("default_currency", "") or "").strip().upper()
@@ -436,16 +440,26 @@ class SmartConverterService(QObject):
                 self._rates_ts = float(cached.get("ts", 0.0))
 
     def ensure_fresh_rates(self) -> None:
+        if self._stop_event.is_set():
+            return
         now = time.time()
         with self._lock:
             if self._fetching or (now - self._rates_ts) < _FX_TTL_SEC:
                 return
             self._fetching = True
-        threading.Thread(target=self._fetch_rates_worker, daemon=True).start()
+        threading.Thread(
+            target=self._fetch_rates_worker,
+            name="ailand-fx-rates",
+            daemon=True,
+        ).start()
 
     def _fetch_rates_worker(self) -> None:
         try:
+            if self._stop_event.is_set():
+                return
             _st, data = http_get_json("https://open.er-api.com/v6/latest/USD", timeout=6.0)
+            if self._stop_event.is_set():
+                return
             rates = data.get("rates") if isinstance(data, dict) else None
             if isinstance(rates, dict) and "USD" in rates and len(rates) >= 5:
                 clean = {str(k).upper(): float(v) for k, v in rates.items() if isinstance(v, (int, float)) and v > 0}
@@ -453,8 +467,13 @@ class SmartConverterService(QObject):
                 with self._lock:
                     self._rates.update(clean)
                     self._rates_ts = now
-                self.storage.set_setting("fx_rates_cache", {"ts": now, "rates": clean})
-                self.rates_updated.emit()
+                if not self._stop_event.is_set() and not self.storage.is_closed:
+                    self.storage.set_setting("fx_rates_cache", {"ts": now, "rates": clean})
+                if not self._stop_event.is_set():
+                    try:
+                        self.rates_updated.emit()
+                    except RuntimeError:
+                        pass
         except Exception as exc:
             log.debug("No se pudieron actualizar tasas FX (usando respaldo): %s", exc)
         finally:

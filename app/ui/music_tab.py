@@ -460,14 +460,14 @@ class MusicTab(QWidget):
         root.addWidget(self.hero, 0 if self._show_lyrics else 1)
 
         # ── Divisor vertical hairline único ──────────────────────────────────
-        self.v_divider = QFrame()
+        self.v_divider = QFrame(self)
         self.v_divider.setObjectName("HairlineSep")
         self.v_divider.setFixedWidth(1)
-        self.v_divider.setVisible(self._show_lyrics)
         root.addWidget(self.v_divider)
+        self.v_divider.setVisible(self._show_lyrics)
 
         # ── Columna Derecha (~64%): Letras transparentes sobre el mismo fondo ──
-        self.lyrics_card = QFrame()
+        self.lyrics_card = QFrame(self)
         self.lyrics_card.setAutoFillBackground(False)
         self.lyrics_card.setStyleSheet("QFrame { background: transparent; border: none; }")
         rl = QVBoxLayout(self.lyrics_card)

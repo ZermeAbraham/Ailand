@@ -76,6 +76,15 @@ class ClipboardService(QObject):
         if self._suspended:
             self._debounce.stop()
 
+    def shutdown(self) -> None:
+        self._suspended = True
+        self._debounce.stop()
+        if self._clipboard is not None:
+            try:
+                self._clipboard.dataChanged.disconnect(self._on_data_changed)
+            except (RuntimeError, TypeError):
+                pass
+
     def _on_data_changed(self) -> None:
         if self._suspended:
             return

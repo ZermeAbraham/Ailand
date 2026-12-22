@@ -122,6 +122,10 @@ class PomodoroService(QObject):
     def reset(self) -> None:
         self.set_mode(self.mode)
 
+    def shutdown(self) -> None:
+        self.is_running = False
+        self._timer.stop()
+
     def set_linked_task(self, title: str) -> None:
         self.linked_task = title.strip()
 

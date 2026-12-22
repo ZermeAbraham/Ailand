@@ -337,6 +337,7 @@ class SystemMonitorService(QObject):
         self._active_game_path: str = ""
         self._win_event_hook: int = 0
         self._win_event_cb = None
+        self._stopped: bool = False
 
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -362,7 +363,12 @@ class SystemMonitorService(QObject):
             )
 
             def _on_fg(_hook, _ev, _hwnd, _id_obj, _id_child, _tid, _ms) -> None:
-                QTimer.singleShot(0, self._poll)
+                if self._stopped or not self._win_event_hook:
+                    return
+                try:
+                    QTimer.singleShot(0, self, self._poll)
+                except RuntimeError:
+                    pass
 
             self._win_event_cb = cb_type(_on_fg)
             hook = ctypes.windll.user32.SetWinEventHook(
@@ -402,6 +408,7 @@ class SystemMonitorService(QObject):
         if custom_games is not None:
             self._custom_games = {g.strip().lower() for g in custom_games if g.strip()}
         if self._watch_fullscreen or self._watch_games:
+            self._stopped = False
             self._install_foreground_hook()
             if not self._timer.isActive():
                 self._timer.start()
@@ -417,10 +424,13 @@ class SystemMonitorService(QObject):
                 self.heavy_game_changed.emit(False, "")
 
     def stop(self) -> None:
+        self._stopped = True
         self._timer.stop()
         self._uninstall_foreground_hook()
 
     def _poll(self) -> None:
+        if self._stopped or not (self._watch_fullscreen or self._watch_games):
+            return
         exe, exe_path, cls_low, is_fs, has_caption, d3d_fs = _foreground_exe_and_fullscreen(self._own_hwnd)
 
         if self._watch_games:

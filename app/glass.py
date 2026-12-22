@@ -457,8 +457,8 @@ class LiquidGlassRenderer:
             and not audio_reactive
             and rect.width() >= 20
             and rect.height() >= 10
-            and rect.width() <= 640
-            and rect.height() <= 280
+            and rect.width() <= 960
+            and rect.height() <= 560
         )
 
         if can_cache:

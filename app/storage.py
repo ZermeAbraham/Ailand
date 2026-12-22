@@ -5,15 +5,33 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from app.config import DB_PATH, MAX_CLIPBOARD_IMAGES, MAX_CLIPBOARD_TEXTS, ensure_directories
 
+_SCHEMA_USER_VERSION = 1
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _safe_unlink_paths(paths: list[str]) -> None:
+    for raw in paths:
+        if not raw:
+            continue
+        try:
+            Path(raw).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class StorageManager:
@@ -24,12 +42,20 @@ class StorageManager:
         self.db_path = Path(db_path) if db_path else DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._closed = False
+        self._conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._create_tables()
+            row = self._conn.execute("PRAGMA user_version;").fetchone()
+            cur_ver = int(row[0] or 0) if row is not None else 0
+            if cur_ver == 0:
+                self._conn.execute(f"PRAGMA user_version = {_SCHEMA_USER_VERSION};")
+                self._conn.commit()
 
     def _create_tables(self) -> None:
         self._conn.executescript(
@@ -99,13 +125,74 @@ class StorageManager:
         )
         self._conn.commit()
 
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed StorageManager database.")
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        with self._lock:
+            self._ensure_open()
+            try:
+                yield
+                self._conn.commit()
+            except BaseException:
+                try:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def check_integrity(self) -> tuple[bool, str]:
+        """Ejecuta PRAGMA quick_check sobre la base de datos."""
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute("PRAGMA quick_check;").fetchall()
+                if len(rows) == 1 and str(rows[0][0]).lower() == "ok":
+                    return True, "ok"
+                detail = "; ".join(str(r[0]) for r in rows[:5]) or "quick_check vacío"
+                return False, detail
+            except sqlite3.Error as exc:
+                return False, str(exc)
+
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+            except sqlite3.Error:
+                pass
+            for pragma in ("PRAGMA wal_checkpoint(PASSIVE);", "PRAGMA optimize;"):
+                try:
+                    self._conn.execute(pragma)
+                except sqlite3.Error:
+                    pass
             self._conn.close()
 
     # ── Settings ─────────────────────────────────────────────────────────────
+    def _set_setting_no_commit(self, key: str, value: Any) -> None:
+        encoded = json.dumps(value, ensure_ascii=False)
+        self._conn.execute(
+            """
+            INSERT INTO settings(key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, encoded),
+        )
+
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self._lock:
+            self._ensure_open()
             row = self._conn.execute(
                 "SELECT value FROM settings WHERE key = ?", (key,)
             ).fetchone()
@@ -118,16 +205,8 @@ class StorageManager:
                 return raw
 
     def set_setting(self, key: str, value: Any) -> None:
-        encoded = json.dumps(value, ensure_ascii=False)
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO settings(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                """,
-                (key, encoded),
-            )
-            self._conn.commit()
+        with self._transaction():
+            self._set_setting_no_commit(key, value)
 
     # ── Todos ────────────────────────────────────────────────────────────────
     def list_todos(self, filter_mode: str = "all") -> list[dict[str, Any]]:
@@ -142,6 +221,7 @@ class StorageManager:
             "id DESC"
         )
         with self._lock:
+            self._ensure_open()
             rows = self._conn.execute(query).fetchall()
             return [dict(r) for r in rows]
 
@@ -150,16 +230,15 @@ class StorageManager:
         if not clean:
             return 0
         prio = priority if priority in ("alta", "media", "baja") else "media"
-        with self._lock:
+        with self._transaction():
             cur = self._conn.execute(
                 "INSERT INTO todos(title, priority, completed, created_at) VALUES (?, ?, 0, ?)",
                 (clean, prio, _now_iso()),
             )
-            self._conn.commit()
             return int(cur.lastrowid)
 
     def toggle_todo(self, todo_id: int) -> bool:
-        with self._lock:
+        with self._transaction():
             row = self._conn.execute(
                 "SELECT completed FROM todos WHERE id = ?", (todo_id,)
             ).fetchone()
@@ -171,22 +250,20 @@ class StorageManager:
                 "UPDATE todos SET completed = ?, completed_at = ? WHERE id = ?",
                 (new_val, comp_at, todo_id),
             )
-            self._conn.commit()
             return bool(new_val)
 
     def delete_todo(self, todo_id: int) -> None:
-        with self._lock:
+        with self._transaction():
             self._conn.execute("DELETE FROM todos WHERE id = ?", (todo_id,))
-            self._conn.commit()
 
     def clear_completed_todos(self) -> int:
-        with self._lock:
+        with self._transaction():
             cur = self._conn.execute("DELETE FROM todos WHERE completed = 1")
-            self._conn.commit()
             return cur.rowcount
 
     def todo_counts(self) -> tuple[int, int]:
         with self._lock:
+            self._ensure_open()
             row = self._conn.execute(
                 "SELECT COUNT(*) AS total, SUM(CASE WHEN completed=1 THEN 1 ELSE 0 END) AS done FROM todos"
             ).fetchone()
@@ -196,7 +273,7 @@ class StorageManager:
 
     # ── Calendar Events ──────────────────────────────────────────────────────
     def replace_events_for_source(self, source: str, events: list[dict[str, Any]]) -> None:
-        with self._lock:
+        with self._transaction():
             self._conn.execute("DELETE FROM calendar_events WHERE source = ?", (source,))
             for ev in events:
                 self._conn.execute(
@@ -216,7 +293,6 @@ class StorageManager:
                         1 if ev.get("all_day") else 0,
                     ),
                 )
-            self._conn.commit()
 
     def add_local_event(
         self,
@@ -229,22 +305,29 @@ class StorageManager:
         source: str = "local",
         uid: str = "",
     ) -> int:
-        with self._lock:
+        with self._transaction():
             cur = self._conn.execute(
                 """
                 INSERT INTO calendar_events
                 (uid, title, start_iso, end_iso, location, description, source, all_day)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (uid, title.strip(), start_iso, end_iso, location.strip(), description.strip(), source, 1 if all_day else 0),
+                (
+                    uid,
+                    title.strip(),
+                    start_iso,
+                    end_iso,
+                    location.strip(),
+                    description.strip(),
+                    source,
+                    1 if all_day else 0,
+                ),
             )
-            self._conn.commit()
             return int(cur.lastrowid)
 
     def delete_event(self, event_id: int) -> None:
-        with self._lock:
+        with self._transaction():
             self._conn.execute("DELETE FROM calendar_events WHERE id = ?", (event_id,))
-            self._conn.commit()
 
     def list_events(self, start_iso: str | None = None, end_iso: str | None = None) -> list[dict[str, Any]]:
         query = "SELECT * FROM calendar_events WHERE 1=1"
@@ -257,6 +340,7 @@ class StorageManager:
             params.append(end_iso)
         query += " ORDER BY start_iso ASC"
         with self._lock:
+            self._ensure_open()
             rows = self._conn.execute(query, params).fetchall()
             return [dict(r) for r in rows]
 
@@ -271,7 +355,8 @@ class StorageManager:
         height: int = 0,
     ) -> int:
         now = _now_iso()
-        with self._lock:
+        to_unlink: list[str] = []
+        with self._transaction():
             existing = self._conn.execute(
                 "SELECT id, image_path FROM clipboard_items WHERE content_hash = ? AND item_type = ?",
                 (content_hash, item_type),
@@ -280,29 +365,26 @@ class StorageManager:
                 old_id = int(existing["id"])
                 old_img = existing["image_path"]
                 if image_path and old_img and old_img != image_path:
-                    try:
-                        Path(image_path).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    image_path = old_img
+                    to_unlink.append(image_path)
                 self._conn.execute(
                     "UPDATE clipboard_items SET created_at = ? WHERE id = ?",
                     (now, old_id),
                 )
-                self._conn.commit()
-                return old_id
-
-            cur = self._conn.execute(
-                """
-                INSERT INTO clipboard_items
-                (item_type, content_text, image_path, content_hash, width, height, pinned, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (item_type, content_text, image_path, content_hash, width, height, now),
-            )
-            self._prune_clipboard(item_type)
-            self._conn.commit()
-            return int(cur.lastrowid)
+                result_id = old_id
+            else:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO clipboard_items
+                    (item_type, content_text, image_path, content_hash, width, height, pinned, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (item_type, content_text, image_path, content_hash, width, height, now),
+                )
+                to_unlink.extend(self._prune_clipboard(item_type))
+                result_id = int(cur.lastrowid)
+        # Borrar archivos solo después de confirmar el commit en SQLite.
+        _safe_unlink_paths(to_unlink)
+        return result_id
 
     def get_clipboard_limits(self) -> tuple[int, int]:
         max_t = self.get_setting("clipboard_max_texts", MAX_CLIPBOARD_TEXTS)
@@ -320,15 +402,17 @@ class StorageManager:
     def set_clipboard_limits(self, max_texts: int, max_images: int) -> tuple[int, int]:
         t_val = max(2, min(200, int(max_texts)))
         i_val = max(1, min(100, int(max_images)))
-        self.set_setting("clipboard_max_texts", t_val)
-        self.set_setting("clipboard_max_images", i_val)
-        with self._lock:
-            self._prune_clipboard("text")
-            self._prune_clipboard("image")
-            self._conn.commit()
+        to_unlink: list[str] = []
+        with self._transaction():
+            self._set_setting_no_commit("clipboard_max_texts", t_val)
+            self._set_setting_no_commit("clipboard_max_images", i_val)
+            to_unlink.extend(self._prune_clipboard("text"))
+            to_unlink.extend(self._prune_clipboard("image"))
+        _safe_unlink_paths(to_unlink)
         return t_val, i_val
 
-    def _prune_clipboard(self, item_type: str) -> None:
+    def _prune_clipboard(self, item_type: str) -> list[str]:
+        """Elimina filas excedentes dentro de la transacción activa y devuelve rutas a borrar post-commit."""
         max_t, max_i = self.get_clipboard_limits()
         limit = max_i if item_type == "image" else max_t
         rows = self._conn.execute(
@@ -340,16 +424,16 @@ class StorageManager:
             """,
             (item_type, limit),
         ).fetchall()
+        paths: list[str] = []
         for r in rows:
             if r["image_path"]:
-                try:
-                    Path(r["image_path"]).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                paths.append(str(r["image_path"]))
             self._conn.execute("DELETE FROM clipboard_items WHERE id = ?", (r["id"],))
+        return paths
 
     def clipboard_counts(self) -> tuple[int, int]:
         with self._lock:
+            self._ensure_open()
             rows = self._conn.execute(
                 "SELECT item_type, COUNT(*) AS cnt FROM clipboard_items GROUP BY item_type"
             ).fetchall()
@@ -358,6 +442,7 @@ class StorageManager:
 
     def list_clipboard_image_paths(self) -> set[str]:
         with self._lock:
+            self._ensure_open()
             rows = self._conn.execute(
                 "SELECT image_path FROM clipboard_items WHERE item_type = 'image' AND image_path != ''"
             ).fetchall()
@@ -371,16 +456,18 @@ class StorageManager:
             params.append(filter_type)
         elif filter_type == "pinned":
             query += " AND pinned = 1"
-        if search.strip():
-            query += " AND content_text LIKE ?"
-            params.append(f"%{search.strip()}%")
+        term = search.strip()
+        if term:
+            query += " AND content_text LIKE ? ESCAPE '\\'"
+            params.append(f"%{_escape_like(term)}%")
         query += " ORDER BY pinned DESC, created_at DESC, id DESC"
         with self._lock:
+            self._ensure_open()
             rows = self._conn.execute(query, params).fetchall()
             return [dict(r) for r in rows]
 
     def toggle_clipboard_pin(self, item_id: int) -> bool:
-        with self._lock:
+        with self._transaction():
             row = self._conn.execute(
                 "SELECT pinned FROM clipboard_items WHERE id = ?", (item_id,)
             ).fetchone()
@@ -390,39 +477,35 @@ class StorageManager:
             self._conn.execute(
                 "UPDATE clipboard_items SET pinned = ? WHERE id = ?", (new_val, item_id)
             )
-            self._conn.commit()
             return bool(new_val)
 
     def delete_clipboard_item(self, item_id: int) -> None:
-        with self._lock:
+        to_unlink: list[str] = []
+        with self._transaction():
             row = self._conn.execute(
                 "SELECT image_path FROM clipboard_items WHERE id = ?", (item_id,)
             ).fetchone()
             if row and row["image_path"]:
-                try:
-                    Path(row["image_path"]).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                to_unlink.append(str(row["image_path"]))
             self._conn.execute("DELETE FROM clipboard_items WHERE id = ?", (item_id,))
-            self._conn.commit()
+        _safe_unlink_paths(to_unlink)
 
     def clear_unpinned_clipboard(self) -> None:
-        with self._lock:
+        to_unlink: list[str] = []
+        with self._transaction():
             rows = self._conn.execute(
                 "SELECT id, image_path FROM clipboard_items WHERE pinned = 0"
             ).fetchall()
             for r in rows:
                 if r["image_path"]:
-                    try:
-                        Path(r["image_path"]).unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    to_unlink.append(str(r["image_path"]))
             self._conn.execute("DELETE FROM clipboard_items WHERE pinned = 0")
-            self._conn.commit()
+        _safe_unlink_paths(to_unlink)
 
     # ── Lyrics Cache ─────────────────────────────────────────────────────────
     def get_lyrics_cache(self, cache_key: str) -> dict[str, Any] | None:
         with self._lock:
+            self._ensure_open()
             row = self._conn.execute(
                 "SELECT * FROM lyrics_cache WHERE cache_key = ?", (cache_key,)
             ).fetchone()
@@ -435,7 +518,7 @@ class StorageManager:
         plain_lyrics: str = "",
         offset_ms: int = 0,
     ) -> None:
-        with self._lock:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO lyrics_cache(cache_key, synced_lrc, plain_lyrics, offset_ms, updated_at)
@@ -448,19 +531,18 @@ class StorageManager:
                 """,
                 (cache_key, synced_lrc, plain_lyrics, offset_ms, _now_iso()),
             )
-            self._conn.commit()
 
     def update_lyrics_offset(self, cache_key: str, offset_ms: int) -> None:
-        with self._lock:
+        with self._transaction():
             self._conn.execute(
                 "UPDATE lyrics_cache SET offset_ms = ?, updated_at = ? WHERE cache_key = ?",
                 (offset_ms, _now_iso(), cache_key),
             )
-            self._conn.commit()
 
     # ── Weather Cache ────────────────────────────────────────────────────────
     def get_weather_cache(self, cache_key: str) -> dict[str, Any] | None:
         with self._lock:
+            self._ensure_open()
             row = self._conn.execute(
                 "SELECT payload_json, updated_at FROM weather_cache WHERE cache_key = ?",
                 (cache_key,),
@@ -469,13 +551,15 @@ class StorageManager:
                 return None
             try:
                 data = json.loads(row["payload_json"])
-                data["_cached_at"] = row["updated_at"]
-                return data
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, TypeError):
                 return None
+            if not isinstance(data, dict):
+                return None
+            data["_cached_at"] = row["updated_at"]
+            return data
 
     def set_weather_cache(self, cache_key: str, payload: dict[str, Any]) -> None:
-        with self._lock:
+        with self._transaction():
             self._conn.execute(
                 """
                 INSERT INTO weather_cache(cache_key, payload_json, updated_at)
@@ -486,12 +570,11 @@ class StorageManager:
                 """,
                 (cache_key, json.dumps(payload, ensure_ascii=False), _now_iso()),
             )
-            self._conn.commit()
 
     # ── Gemini Persistent Chat ───────────────────────────────────────────────
     def add_gemini_message(self, role: str, text: str, model: str = "", max_messages: int = 80) -> int:
         clean_role = "model" if role == "model" else "user"
-        with self._lock:
+        with self._transaction():
             cur = self._conn.execute(
                 """
                 INSERT INTO gemini_messages (role, text, model, created_at)
@@ -508,11 +591,11 @@ class StorageManager:
                 """,
                 (max(10, int(max_messages)),),
             )
-            self._conn.commit()
             return int(cur.lastrowid)
 
     def list_gemini_messages(self, limit: int = 80) -> list[dict[str, Any]]:
         with self._lock:
+            self._ensure_open()
             rows = self._conn.execute(
                 """
                 SELECT * FROM (
@@ -527,6 +610,5 @@ class StorageManager:
             return [dict(r) for r in rows]
 
     def clear_gemini_messages(self) -> None:
-        with self._lock:
+        with self._transaction():
             self._conn.execute("DELETE FROM gemini_messages")
-            self._conn.commit()

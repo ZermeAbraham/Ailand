@@ -245,147 +245,181 @@ def main() -> int:
         return 0
 
     storage = StorageManager()
-    island = IslandWindow(storage)
-    app_icon = _load_app_icon()
-    app.setWindowIcon(app_icon)
-    island.show()
+    island = None
+    hotkey_filter = None
+    tray = None
+    hwnd = 0
+    ok_shot = ok_quick = ok_ui = ok_orb = ok_overlay = ok_hdr = False
+    disp_ok: dict[int, bool] = {}
+    cleaned_up = False
 
-    hotkey_filter = GlobalHotkeyFilter(
-        island.screenshot.capture_region,
-        island.open_gemini_quick,
-        island.toggle_ui_mode,
-        island.toggle_orb_mode,
-        on_switch_display_profile=island.switch_display_profile_slot,
-        on_toggle_perf_overlay=island.toggle_perf_overlay,
-        on_toggle_hdr=island.toggle_monitor_hdr,
-        on_power_resume=island.otp_reader.notify_system_resume,
-        on_paste_otp=island.paste_active_otp_by_hotkey,
-    )
-    app.installNativeEventFilter(hotkey_filter)
-    hwnd = int(island.winId())
-    ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr = _register_hotkeys(hwnd)
-    ok_otp_hk, otp_hk_msg = island.register_otp_paste_hotkey(hwnd)
-    if not ok_otp_hk:
-        log.info("Atajo global OTP ocupado (%s); pegado disponible desde la isla.", otp_hk_msg)
-    if not ok_shot:
-        log.info("Atajo global Alt+Shift+S ocupado; captura disponible desde UI/Bandeja.")
-    if not ok_quick:
-        log.info("Atajo global Ctrl+Alt+Espacio ocupado; consulta rápida disponible desde UI/Bandeja.")
-    if not all(disp_ok.values()):
-        log.info("Algunos atajos de monitores Ctrl+Alt+Shift+1..5 están ocupados: %s", disp_ok)
-
-    tray = QSystemTrayIcon(app_icon, app)
-    tray.setToolTip("Ailand Dynamic Island")
-    menu = QMenu()
-    act_open = menu.addAction("Abrir / Expandir Isla")
-    act_open.triggered.connect(lambda: island.expand("home"))
-    act_ui_mode = menu.addAction("Alternar Completa / Minimalista (Ctrl+Alt+V)")
-    act_ui_mode.triggered.connect(island.toggle_ui_mode)
-    act_orb = menu.addAction("Modo Bolita (Ctrl+Alt+S)")
-    act_orb.triggered.connect(island.toggle_orb_mode)
-    act_game_bar = menu.addAction("Modo Gamer / Game Bar")
-    act_game_bar.triggered.connect(island.toggle_game_bar)
-    act_overlay = menu.addAction("Overlay Rendimiento (Ctrl+Alt+O)")
-    act_overlay.triggered.connect(island.toggle_perf_overlay)
-    disp_menu = menu.addMenu("Perfiles de Pantalla")
-
-    def _rebuild_disp_menu() -> None:
-        disp_menu.clear()
-        entries = island.display_audio.list_profile_entries()
-        if not entries:
-            act_empty = disp_menu.addAction("Sin perfiles guardados")
-            act_empty.setEnabled(False)
-            act_new = disp_menu.addAction("Crear primer perfil...")
-            act_new.triggered.connect(island.open_display_settings)
+    def _cleanup_once() -> None:
+        nonlocal cleaned_up
+        if cleaned_up:
+            return
+        cleaned_up = True
+        if hotkey_filter is not None:
+            try:
+                app.removeNativeEventFilter(hotkey_filter)
+            except Exception:
+                pass
+        if hwnd:
+            _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr)
+            if island is not None:
+                try:
+                    island.unregister_otp_paste_hotkey(hwnd)
+                except Exception:
+                    pass
+        if island is not None:
+            island.shutdown()
         else:
-            for idx, entry in enumerate(entries):
-                pid = str(entry.get("id") or "")
-                pname = str(entry.get("name") or pid)
-                hk_hint = f" (Ctrl+Alt+Shift+{idx + 1})" if idx < 5 else ""
-                act_p = disp_menu.addAction(f"{pname}{hk_hint}")
-                act_p.triggered.connect(lambda _=False, k=pid: island.switch_display_profile(k))
-            disp_menu.addSeparator()
-            act_manage = disp_menu.addAction("Gestionar perfiles...")
-            act_manage.triggered.connect(island.open_display_settings)
-        disp_menu.addSeparator()
-        act_hdr = disp_menu.addAction("Alternar HDR Monitores (Ctrl+Alt+Shift+H)")
-        act_hdr.triggered.connect(lambda: island.toggle_monitor_hdr(None))
-
-    disp_menu.aboutToShow.connect(_rebuild_disp_menu)
-    _rebuild_disp_menu()
-    def _open_onboarding() -> None:
-        from app.ui.onboarding_dialog import OnboardingDialog
-
-        dlg = OnboardingDialog(
-            storage,
-            weather=island.weather,
-            converter=island.converter,
-            gemini=island.gemini,
-            display_audio=island.display_audio,
-            on_privacy_changed=island.apply_privacy_preferences,
-            on_otp_imap_changed=island.configure_otp_imap,
-            on_otp_imap_cleared=island.clear_otp_imap_account,
-        )
-        dlg.exec()
-
-    act_guide = menu.addAction("Ver guía rápida")
-    act_guide.triggered.connect(_open_onboarding)
-    act_settings = menu.addAction("Configuración")
-    act_settings.triggered.connect(lambda: island.open_settings_window(False))
-    act_updates = menu.addAction("Buscar actualizaciones")
-    act_updates.triggered.connect(lambda: island.check_for_updates(silent=False))
-    act_notifs = menu.addAction("Notificaciones en tiempo real")
-    act_notifs.triggered.connect(lambda: island.expand("notifications"))
-    act_gemini_quick = menu.addAction("Consulta rápida / Conversor (Ctrl+Alt+Espacio)")
-    act_gemini_quick.triggered.connect(island.open_gemini_quick)
-    act_snip = menu.addAction("Capturar Región (Alt+Shift+S)")
-    act_snip.triggered.connect(island.screenshot.capture_region)
-    act_full = menu.addAction("Capturar Pantalla Completa")
-    act_full.triggered.connect(island.screenshot.capture_fullscreen)
-    menu.addSeparator()
-    act_center = menu.addAction("Recentrar Isla")
-    act_center.triggered.connect(island.recenter_island)
-    act_collapse = menu.addAction("Contraer")
-    act_collapse.triggered.connect(island.collapse)
-    menu.addSeparator()
+            storage.close()
+        if tray is not None:
+            try:
+                tray.hide()
+            except Exception:
+                pass
+        lock.unlock()
 
     def _quit_app() -> None:
-        _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr)
-        island.unregister_otp_paste_hotkey(hwnd)
-        island.shutdown()
-        tray.hide()
-        lock.unlock()
+        _cleanup_once()
         app.quit()
 
-    island.request_quit.connect(_quit_app)
-    act_quit = menu.addAction("Salir de Ailand")
-    act_quit.triggered.connect(_quit_app)
+    exit_code = 0
+    try:
+        island = IslandWindow(storage)
+        app_icon = _load_app_icon()
+        app.setWindowIcon(app_icon)
+        island.show()
 
-    def _restyle_tray_menus(_theme=None) -> None:
-        qss = build_stylesheet(island._effective_theme(), island._font_scale)
-        menu.setStyleSheet(qss)
-        disp_menu.setStyleSheet(qss)
+        hotkey_filter = GlobalHotkeyFilter(
+            island.screenshot.capture_region,
+            island.open_gemini_quick,
+            island.toggle_ui_mode,
+            island.toggle_orb_mode,
+            on_switch_display_profile=island.switch_display_profile_slot,
+            on_toggle_perf_overlay=island.toggle_perf_overlay,
+            on_toggle_hdr=island.toggle_monitor_hdr,
+            on_power_resume=island.otp_reader.notify_system_resume,
+            on_paste_otp=island.paste_active_otp_by_hotkey,
+        )
+        app.installNativeEventFilter(hotkey_filter)
+        hwnd = int(island.winId())
+        ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr = _register_hotkeys(hwnd)
+        ok_otp_hk, otp_hk_msg = island.register_otp_paste_hotkey(hwnd)
+        if not ok_otp_hk:
+            log.info("Atajo global OTP ocupado (%s); pegado disponible desde la isla.", otp_hk_msg)
+        if not ok_shot:
+            log.info("Atajo global Alt+Shift+S ocupado; captura disponible desde UI/Bandeja.")
+        if not ok_quick:
+            log.info("Atajo global Ctrl+Alt+Espacio ocupado; consulta rápida disponible desde UI/Bandeja.")
+        if not all(disp_ok.values()):
+            log.info("Algunos atajos de monitores Ctrl+Alt+Shift+1..5 están ocupados: %s", disp_ok)
 
-    _restyle_tray_menus()
-    island.theme_changed.connect(_restyle_tray_menus)
-    tray.setContextMenu(menu)
-    tray.activated.connect(
-        lambda reason: island.expand() if reason == QSystemTrayIcon.ActivationReason.Trigger else None
-    )
-    tray.show()
+        tray = QSystemTrayIcon(app_icon, app)
+        tray.setToolTip("Ailand Dynamic Island")
+        menu = QMenu()
+        act_open = menu.addAction("Abrir / Expandir Isla")
+        act_open.triggered.connect(lambda: island.expand("home"))
+        act_ui_mode = menu.addAction("Alternar Completa / Minimalista (Ctrl+Alt+V)")
+        act_ui_mode.triggered.connect(island.toggle_ui_mode)
+        act_orb = menu.addAction("Modo Bolita (Ctrl+Alt+S)")
+        act_orb.triggered.connect(island.toggle_orb_mode)
+        act_game_bar = menu.addAction("Modo Gamer / Game Bar")
+        act_game_bar.triggered.connect(island.toggle_game_bar)
+        act_overlay = menu.addAction("Overlay Rendimiento (Ctrl+Alt+O)")
+        act_overlay.triggered.connect(island.toggle_perf_overlay)
+        disp_menu = menu.addMenu("Perfiles de Pantalla")
 
-    if (
-        os.environ.get("AILAND_SKIP_ONBOARDING") != "1"
-        and not storage.get_setting("onboarding_done", False)
-    ):
-        QTimer.singleShot(350, _open_onboarding)
+        def _rebuild_disp_menu() -> None:
+            disp_menu.clear()
+            entries = island.display_audio.list_profile_entries()
+            if not entries:
+                act_empty = disp_menu.addAction("Sin perfiles guardados")
+                act_empty.setEnabled(False)
+                act_new = disp_menu.addAction("Crear primer perfil...")
+                act_new.triggered.connect(island.open_display_settings)
+            else:
+                for idx, entry in enumerate(entries):
+                    pid = str(entry.get("id") or "")
+                    pname = str(entry.get("name") or pid)
+                    hk_hint = f" (Ctrl+Alt+Shift+{idx + 1})" if idx < 5 else ""
+                    act_p = disp_menu.addAction(f"{pname}{hk_hint}")
+                    act_p.triggered.connect(lambda _=False, k=pid: island.switch_display_profile(k))
+                disp_menu.addSeparator()
+                act_manage = disp_menu.addAction("Gestionar perfiles...")
+                act_manage.triggered.connect(island.open_display_settings)
+            disp_menu.addSeparator()
+            act_hdr = disp_menu.addAction("Alternar HDR Monitores (Ctrl+Alt+Shift+H)")
+            act_hdr.triggered.connect(lambda: island.toggle_monitor_hdr(None))
 
-    log.info("Ailand v%s iniciado correctamente.", APP_VERSION)
-    exit_code = app.exec()
-    _unregister_hotkeys(hwnd, ok_shot, ok_quick, ok_ui, ok_orb, ok_overlay, disp_ok, ok_hdr)
-    island.unregister_otp_paste_hotkey(hwnd)
-    island.shutdown()
-    lock.unlock()
+        disp_menu.aboutToShow.connect(_rebuild_disp_menu)
+        _rebuild_disp_menu()
+
+        def _open_onboarding() -> None:
+            from app.ui.onboarding_dialog import OnboardingDialog
+
+            dlg = OnboardingDialog(
+                storage,
+                weather=island.weather,
+                converter=island.converter,
+                gemini=island.gemini,
+                display_audio=island.display_audio,
+                on_privacy_changed=island.apply_privacy_preferences,
+                on_otp_imap_changed=island.configure_otp_imap,
+                on_otp_imap_cleared=island.clear_otp_imap_account,
+            )
+            dlg.exec()
+
+        act_guide = menu.addAction("Ver guía rápida")
+        act_guide.triggered.connect(_open_onboarding)
+        act_settings = menu.addAction("Configuración")
+        act_settings.triggered.connect(lambda: island.open_settings_window(False))
+        act_updates = menu.addAction("Buscar actualizaciones")
+        act_updates.triggered.connect(lambda: island.check_for_updates(silent=False))
+        act_notifs = menu.addAction("Notificaciones en tiempo real")
+        act_notifs.triggered.connect(lambda: island.expand("notifications"))
+        act_gemini_quick = menu.addAction("Consulta rápida / Conversor (Ctrl+Alt+Espacio)")
+        act_gemini_quick.triggered.connect(island.open_gemini_quick)
+        act_snip = menu.addAction("Capturar Región (Alt+Shift+S)")
+        act_snip.triggered.connect(island.screenshot.capture_region)
+        act_full = menu.addAction("Capturar Pantalla Completa")
+        act_full.triggered.connect(island.screenshot.capture_fullscreen)
+        menu.addSeparator()
+        act_center = menu.addAction("Recentrar Isla")
+        act_center.triggered.connect(island.recenter_island)
+        act_collapse = menu.addAction("Contraer")
+        act_collapse.triggered.connect(island.collapse)
+        menu.addSeparator()
+
+        island.request_quit.connect(_quit_app)
+        app.aboutToQuit.connect(_cleanup_once)
+        act_quit = menu.addAction("Salir de Ailand")
+        act_quit.triggered.connect(_quit_app)
+
+        def _restyle_tray_menus(_theme=None) -> None:
+            qss = build_stylesheet(island._effective_theme(), island._font_scale)
+            menu.setStyleSheet(qss)
+            disp_menu.setStyleSheet(qss)
+
+        _restyle_tray_menus()
+        island.theme_changed.connect(_restyle_tray_menus)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: island.expand() if reason == QSystemTrayIcon.ActivationReason.Trigger else None
+        )
+        tray.show()
+
+        if (
+            os.environ.get("AILAND_SKIP_ONBOARDING") != "1"
+            and not storage.get_setting("onboarding_done", False)
+        ):
+            QTimer.singleShot(350, island, _open_onboarding)
+
+        log.info("Ailand v%s iniciado correctamente.", APP_VERSION)
+        exit_code = app.exec()
+    finally:
+        _cleanup_once()
     return exit_code
 
 

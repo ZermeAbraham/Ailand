@@ -77,6 +77,10 @@ class WeatherService(QObject):
     def __init__(self, storage: StorageManager, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self.storage = storage
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._refresh_gen = 0
+        self._search_gen = 0
         self._current_weather: dict[str, Any] = {}
         cached = self.storage.get_weather_cache("current")
         if cached:
@@ -86,8 +90,32 @@ class WeatherService(QObject):
     def current_weather(self) -> dict[str, Any]:
         return self._current_weather
 
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._refresh_gen += 1
+            self._search_gen += 1
+
+    def _safe_emit(self, sig, *args) -> None:
+        if self._stop_event.is_set():
+            return
+        try:
+            sig.emit(*args)
+        except RuntimeError:
+            pass
+
     def refresh(self) -> None:
-        threading.Thread(target=self._refresh_worker, daemon=True).start()
+        if self._stop_event.is_set():
+            return
+        with self._lock:
+            self._refresh_gen += 1
+            req_gen = self._refresh_gen
+        threading.Thread(
+            target=self._refresh_worker,
+            args=(req_gen,),
+            name="ailand-weather-refresh",
+            daemon=True,
+        ).start()
 
     def set_city(self, name: str, region: str, latitude: float, longitude: float) -> None:
         city = {
@@ -96,15 +124,26 @@ class WeatherService(QObject):
             "latitude": float(latitude),
             "longitude": float(longitude),
         }
-        self.storage.set_setting("weather_city", city)
+        if not self.storage.is_closed:
+            self.storage.set_setting("weather_city", city)
         self.refresh()
 
     def search_cities(self, query: str) -> None:
         clean = query.strip()
         if len(clean) < 2:
-            self.search_results_ready.emit([])
+            self._safe_emit(self.search_results_ready, [])
             return
-        threading.Thread(target=self._search_worker, args=(clean,), daemon=True).start()
+        if self._stop_event.is_set():
+            return
+        with self._lock:
+            self._search_gen += 1
+            req_gen = self._search_gen
+        threading.Thread(
+            target=self._search_worker,
+            args=(req_gen, clean),
+            name="ailand-weather-search",
+            daemon=True,
+        ).start()
 
     def _detect_city_by_ip(self) -> dict[str, Any]:
         headers = {"User-Agent": USER_AGENT}
@@ -136,13 +175,23 @@ class WeatherService(QObject):
 
         return default_city_from_locale()
 
-    def _refresh_worker(self) -> None:
+    def _refresh_worker(self, req_gen: Optional[int] = None) -> None:
+        if req_gen is None:
+            with self._lock:
+                req_gen = self._refresh_gen
+        if self._stop_event.is_set() or self.storage.is_closed:
+            return
         try:
             city = self.storage.get_setting("weather_city")
         except Exception:
             return
         if not isinstance(city, dict) or "latitude" not in city:
             city = self._detect_city_by_ip()
+            if self._stop_event.is_set() or self.storage.is_closed:
+                return
+            with self._lock:
+                if req_gen != self._refresh_gen:
+                    return
             try:
                 self.storage.set_setting("weather_city", city)
             except Exception:
@@ -225,23 +274,42 @@ class WeatherService(QObject):
                 "updated_str": datetime.now().strftime("%H:%M"),
                 "offline": False,
             }
-            self._current_weather = payload
-            self.storage.set_weather_cache("current", payload)
-            self.weather_updated.emit(payload)
+            with self._lock:
+                if self._stop_event.is_set() or req_gen != self._refresh_gen:
+                    return
+                self._current_weather = payload
+            if not self.storage.is_closed:
+                try:
+                    self.storage.set_weather_cache("current", payload)
+                except Exception as exc:
+                    log.debug("No se pudo guardar caché de clima: %s", exc)
+            self._safe_emit(self.weather_updated, payload)
         except Exception as exc:
             log.info("No se pudo actualizar clima online: %s", exc)
-            if self._current_weather:
-                stale = dict(self._current_weather)
-                stale["offline"] = True
-                self.weather_updated.emit(stale)
+            with self._lock:
+                if self._stop_event.is_set() or req_gen != self._refresh_gen:
+                    return
+                cached_copy = dict(self._current_weather) if self._current_weather else None
+            if cached_copy:
+                cached_copy["offline"] = True
+                self._safe_emit(self.weather_updated, cached_copy)
             else:
-                self.error_occurred.emit("Sin conexión para consultar el clima")
+                self._safe_emit(self.error_occurred, "Sin conexión para consultar el clima")
 
-    def _search_worker(self, query: str) -> None:
+    def _search_worker(self, req_gen_or_query: Any, query: Optional[str] = None) -> None:
+        if query is None:
+            clean_query = str(req_gen_or_query)
+            with self._lock:
+                req_gen = self._search_gen
+        else:
+            req_gen = int(req_gen_or_query)
+            clean_query = str(query)
+        if self._stop_event.is_set():
+            return
         try:
             _status, data = http_get_json(
                 "https://geocoding-api.open-meteo.com/v1/search",
-                params={"name": query, "count": 6, "language": "es", "format": "json"},
+                params={"name": clean_query, "count": 6, "language": "es", "format": "json"},
                 headers={"User-Agent": USER_AGENT},
                 timeout=6.0,
             )
@@ -256,7 +324,13 @@ class WeatherService(QObject):
                         "longitude": float(r["longitude"]),
                     }
                 )
-            self.search_results_ready.emit(formatted)
+            with self._lock:
+                if self._stop_event.is_set() or req_gen != self._search_gen:
+                    return
+            self._safe_emit(self.search_results_ready, formatted)
         except Exception as exc:
-            log.debug("Error buscando ciudad %s: %s", query, exc)
-            self.search_results_ready.emit([])
+            log.debug("Error buscando ciudad %s: %s", clean_query, exc)
+            with self._lock:
+                if self._stop_event.is_set() or req_gen != self._search_gen:
+                    return
+            self._safe_emit(self.search_results_ready, [])

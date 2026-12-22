@@ -30,6 +30,13 @@ def _fs(px: int, font_scale: float) -> int:
     return max(9, int(round(px * max(0.85, min(1.35, font_scale)))))
 
 
+_WAVE_STEPS = 48
+_WAVE_T: tuple[float, ...] = tuple(i / _WAVE_STEPS for i in range(_WAVE_STEPS + 1))
+_WAVE_ENVELOPE: tuple[float, ...] = tuple(
+    math.sin(math.pi * t) ** 0.6 for t in _WAVE_T
+)
+
+
 def _paint_bottom_waves(
     painter: QPainter,
     pill_rect: QRectF,
@@ -56,7 +63,7 @@ def _paint_bottom_waves(
     left = pill_rect.left()
     width = pill_rect.width()
     bottom = pill_rect.bottom()
-    steps = 48
+    steps = _WAVE_STEPS
     int_scale = 0.45 + 0.95 * eff_int
 
     layers = (
@@ -67,12 +74,16 @@ def _paint_bottom_waves(
         path = QPainterPath()
         path.moveTo(left, bottom)
         min_y = bottom
+        freq_tau = freq * 2.0 * math.pi
+        phase_term = phase * speed
+        amp_level = amp * level
+        base_y = bottom - offset * level
         for i in range(steps + 1):
-            t = i / steps
+            t = _WAVE_T[i]
             x = left + width * t
-            env = math.sin(math.pi * t) ** 0.6
-            wave = 0.55 + 0.45 * math.sin(phase * speed + t * freq * 2.0 * math.pi)
-            y = bottom - offset * level - amp * level * env * wave
+            env = _WAVE_ENVELOPE[i]
+            wave = 0.55 + 0.45 * math.sin(phase_term + t * freq_tau)
+            y = base_y - amp_level * env * wave
             if y < min_y:
                 min_y = y
             path.lineTo(QPointF(x, y))

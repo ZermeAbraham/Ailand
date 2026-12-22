@@ -89,6 +89,23 @@ def _clear_layout_widgets(lay: QVBoxLayout, keep_trailing_stretch: bool = True) 
             w.deleteLater()
 
 
+_THERMAL_CARD_QSS = "QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }"
+
+
+def _apply_cached_style(widget: QWidget, key: object, qss: str) -> None:
+    if widget.property("_ailand_style_key") == key:
+        return
+    widget.setProperty("_ailand_style_key", key)
+    widget.setStyleSheet(qss)
+
+
+def _apply_cached_icon(btn: QPushButton, key: object, icon_name: str, size: int, color: str) -> None:
+    if btn.property("_ailand_icon_key") == key:
+        return
+    btn.setProperty("_ailand_icon_key", key)
+    btn.setIcon(get_icon(icon_name, size, color))
+
+
 class GamerHubWidget(QWidget):
     """Dashboard Modo Gamer (740x348) OLED Obsidian Minimal con navegación L1/R1 (LB/RB) y D-Pad."""
 
@@ -146,6 +163,7 @@ class GamerHubWidget(QWidget):
         self._current_art: Optional[QImage] = None
         self._last_wheel_mono = 0.0
         self._last_batteries: dict = {}
+        self._last_thermo_col: Optional[str] = None
         self._ctrl_scroll: Optional[QScrollArea] = None
         self._bt_scroll: Optional[QScrollArea] = None
 
@@ -486,7 +504,10 @@ class GamerHubWidget(QWidget):
         self.set_games([])
 
     def set_games(self, games: list) -> None:
-        self._games_entries = list(games or [])
+        new_entries = list(games or [])
+        if self._games_lay.count() > 1 and new_entries == self._games_entries:
+            return
+        self._games_entries = new_entries
         self._game_card_btns.clear()
         while self._games_lay.count() > 1:
             it = self._games_lay.takeAt(0)
@@ -1197,17 +1218,21 @@ class GamerHubWidget(QWidget):
         for key, (pct, txt) in rows_data.items():
             _lbl, bar, val = self._metric_rows[key]
             clamped = max(0, min(100, int(round(pct))))
-            bar.setValue(clamped)
-            val.setText(txt)
+            if bar.value() != clamped:
+                bar.setValue(clamped)
+            if val.text() != txt:
+                val.setText(txt)
             if pct >= 95:
                 bar_col = SEMANTIC_HIGH
             elif pct >= 78:
                 bar_col = SEMANTIC_MEDIUM
             else:
                 bar_col = "#E5E7EE" if key in ("gpu", "cpu") else SEMANTIC_PROGRESS
-            bar.setStyleSheet(
+            _apply_cached_style(
+                bar,
+                bar_col,
                 "QProgressBar { background: rgba(255,255,255,22); border: none; border-radius: 2px; }"
-                f"QProgressBar::chunk {{ background: {bar_col}; border-radius: 2px; }}"
+                f"QProgressBar::chunk {{ background: {bar_col}; border-radius: 2px; }}",
             )
 
         def _update_thermal_card(
@@ -1221,37 +1246,57 @@ class GamerHubWidget(QWidget):
             st = self._temp_status_lbls.get(key)
             det = self._temp_detail_lbls.get(key)
             card = self._temp_cards.get(key)
-            if det is not None:
+            if det is not None and det.text() != detail_txt:
                 det.setText(detail_txt)
             if card is not None:
                 # Tarjeta tonal neutra sin borde de neón
-                card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+                _apply_cached_style(card, "thermal_card_neutral", _THERMAL_CARD_QSS)
             if temp_val is None:
                 if big is not None:
-                    big.setText("N/D °C")
-                    big.setStyleSheet("font-size: 24px; font-weight: 600; color: rgba(255,255,255,148); background: transparent;")
+                    if big.text() != "N/D °C":
+                        big.setText("N/D °C")
+                    _apply_cached_style(
+                        big,
+                        "temp_none",
+                        "font-size: 24px; font-weight: 600; color: rgba(255,255,255,148); background: transparent;",
+                    )
                 if st is not None:
-                    st.setText("Sin sensor")
-                    st.setStyleSheet(
+                    if st.text() != "Sin sensor":
+                        st.setText("Sin sensor")
+                    _apply_cached_style(
+                        st,
+                        "badge_none",
                         "background: rgba(255,255,255,14); color: rgba(255,255,255,148); "
-                        "border: none; border-radius: 9px; padding: 2px 8px; font-weight: 600; font-size: 10px;"
+                        "border: none; border-radius: 9px; padding: 2px 8px; font-weight: 600; font-size: 10px;",
                     )
                 return
             tf = float(temp_val)
             if tf >= crit_t:
+                tier_key = "crit"
                 dot_fg, num_fg, st_txt, bg_badge = SEMANTIC_HIGH, "#FDE8E8", "● ALTA", "rgba(229,115,115,32)"
             elif tf >= warn_t:
+                tier_key = "warn"
                 dot_fg, num_fg, st_txt, bg_badge = SEMANTIC_MEDIUM, "#FBF0DC", "● Cálida", "rgba(234,179,101,32)"
             else:
+                tier_key = "ok"
                 dot_fg, num_fg, st_txt, bg_badge = SEMANTIC_LOW, "#DCEFE3", "● Óptima", "rgba(111,207,151,26)"
             if big is not None:
-                big.setText(f"{tf:.0f}°C")
-                big.setStyleSheet(f"font-size: 26px; font-weight: 600; color: {num_fg}; background: transparent;")
+                big_txt = f"{tf:.0f}°C"
+                if big.text() != big_txt:
+                    big.setText(big_txt)
+                _apply_cached_style(
+                    big,
+                    f"temp_{tier_key}",
+                    f"font-size: 26px; font-weight: 600; color: {num_fg}; background: transparent;",
+                )
             if st is not None:
-                st.setText(st_txt)
-                st.setStyleSheet(
+                if st.text() != st_txt:
+                    st.setText(st_txt)
+                _apply_cached_style(
+                    st,
+                    f"badge_{tier_key}",
                     f"background: {bg_badge}; color: {dot_fg}; "
-                    "border: none; border-radius: 9px; padding: 2px 8px; font-weight: 600; font-size: 10px;"
+                    "border: none; border-radius: 9px; padding: 2px 8px; font-weight: 600; font-size: 10px;",
                 )
 
         gpu_parts = [f"Hotspot {_fmt_opt(gpu_hot, '°C')}"]
@@ -1269,7 +1314,9 @@ class GamerHubWidget(QWidget):
                 th_col = SEMANTIC_MEDIUM
             else:
                 th_col = SEMANTIC_LOW
-            self.gpu_thermo_icon.setPixmap(get_icon("thermometer", 15, th_col).pixmap(15, 15))
+            if th_col != self._last_thermo_col:
+                self._last_thermo_col = th_col
+                self.gpu_thermo_icon.setPixmap(get_icon("thermometer", 15, th_col).pixmap(15, 15))
 
         if cpu_t is None:
             cpu_big = self._temp_badges.get("cpu")
@@ -1277,24 +1324,38 @@ class GamerHubWidget(QWidget):
             cpu_det = self._temp_detail_lbls.get("cpu")
             cpu_card = self._temp_cards.get("cpu")
             if cpu_card is not None:
-                cpu_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+                _apply_cached_style(cpu_card, "thermal_card_neutral", _THERMAL_CARD_QSS)
             if cpu_big is not None:
-                cpu_big.setText(f"Carga {cpu_p:.0f}%")
-                cpu_big.setStyleSheet("font-size: 26px; font-weight: 600; color: #F5F5F7; background: transparent;")
+                cpu_big_txt = f"Carga {cpu_p:.0f}%"
+                if cpu_big.text() != cpu_big_txt:
+                    cpu_big.setText(cpu_big_txt)
+                _apply_cached_style(
+                    cpu_big,
+                    "cpu_load",
+                    "font-size: 26px; font-weight: 600; color: #F5F5F7; background: transparent;",
+                )
             if cpu_det is not None:
-                cpu_det.setText(f"RAM {ram_txt}")
+                cpu_det_txt = f"RAM {ram_txt}"
+                if cpu_det.text() != cpu_det_txt:
+                    cpu_det.setText(cpu_det_txt)
             if cpu_st is not None:
                 if cpu_p >= 85.0:
-                    cpu_st.setText("● Alta")
-                    cpu_st.setStyleSheet(
+                    if cpu_st.text() != "● Alta":
+                        cpu_st.setText("● Alta")
+                    _apply_cached_style(
+                        cpu_st,
+                        "cpu_badge_high",
                         f"background: rgba(229,115,115,32); color: {SEMANTIC_HIGH}; "
-                        "border: none; border-radius: 9px; padding: 2px 8px; font-weight: 600; font-size: 10px;"
+                        "border: none; border-radius: 9px; padding: 2px 8px; font-weight: 600; font-size: 10px;",
                     )
                 else:
-                    cpu_st.setText("Normal")
-                    cpu_st.setStyleSheet(
+                    if cpu_st.text() != "Normal":
+                        cpu_st.setText("Normal")
+                    _apply_cached_style(
+                        cpu_st,
+                        "cpu_badge_normal",
                         "background: rgba(255,255,255,14); color: rgba(255,255,255,172); "
-                        "border: none; border-radius: 9px; padding: 2px 8px; font-weight: 600; font-size: 10px;"
+                        "border: none; border-radius: 9px; padding: 2px 8px; font-weight: 600; font-size: 10px;",
                     )
         else:
             _update_thermal_card("cpu", cpu_t, 75.0, 90.0, f"Carga {cpu_p:.0f}% • RAM {ram_txt}")
@@ -1577,10 +1638,12 @@ class GamerHubWidget(QWidget):
             is_act = tid == self._current_tab
             col = "#FFFFFF" if is_act else "rgba(255,255,255,140)"
             weight = "600" if is_act else "500"
-            tbtn.setStyleSheet(
+            _apply_cached_style(
+                tbtn,
+                ("tab", is_act),
                 f"QPushButton {{ background-color: transparent; color: {col}; "
                 f"border: none; padding: 2px 5px 7px 5px; font-weight: {weight}; font-size: 12px; }}"
-                "QPushButton:hover { color: #FFFFFF; }"
+                "QPushButton:hover { color: #FFFFFF; }",
             )
         self.tab_capsule.sync_to_active()
 
@@ -1595,56 +1658,71 @@ class GamerHubWidget(QWidget):
             # Tarjetas de juegos: anillo fino blanco 1.5px al enfocar
             if btn in self._game_card_btns:
                 if focused:
-                    btn.setStyleSheet(
-                        "QPushButton { background-color: #111116; border: 1.5px solid #FFFFFF; border-radius: 13px; padding: 0px; }"
+                    _apply_cached_style(
+                        btn,
+                        ("game_card", True),
+                        "QPushButton { background-color: #111116; border: 1.5px solid #FFFFFF; border-radius: 13px; padding: 0px; }",
                     )
                 else:
-                    btn.setStyleSheet(
+                    _apply_cached_style(
+                        btn,
+                        ("game_card", False),
                         "QPushButton { background-color: #0A0A0D; border: 1.5px solid transparent; border-radius: 13px; padding: 0px; }"
-                        "QPushButton:hover { background-color: #141418; }"
+                        "QPushButton:hover { background-color: #141418; }",
                     )
                 continue
 
             # Controles circulares del Reproductor HUD (iconos contrastados SIEMPRE!)
             if btn is self.btn_m_play:
                 bdr = "2px solid #FFFFFF" if focused else "none"
-                btn.setStyleSheet(
+                _apply_cached_style(
+                    btn,
+                    ("m_play", focused),
                     f"QPushButton {{ background-color: #FFFFFF; color: #0A0A0D; border: {bdr}; border-radius: 21px; padding: 0px; }}"
-                    "QPushButton:hover { background-color: #E5E7EE; }"
+                    "QPushButton:hover { background-color: #E5E7EE; }",
                 )
-                btn.setIcon(get_icon(play_ico_name, 18, "#0A0A0D"))
+                _apply_cached_icon(btn, (play_ico_name, 18, "#0A0A0D"), play_ico_name, 18, "#0A0A0D")
                 continue
 
             if btn in (self.btn_m_prev, self.btn_m_next):
                 ico_key = "prev" if btn is self.btn_m_prev else "next"
                 if focused:
-                    btn.setStyleSheet(
-                        "QPushButton { background-color: #FFFFFF; border: none; border-radius: 18px; padding: 0px; }"
+                    _apply_cached_style(
+                        btn,
+                        ("m_nav", True),
+                        "QPushButton { background-color: #FFFFFF; border: none; border-radius: 18px; padding: 0px; }",
                     )
-                    btn.setIcon(get_icon(ico_key, 15, "#0A0A0D"))
+                    _apply_cached_icon(btn, (ico_key, 15, "#0A0A0D"), ico_key, 15, "#0A0A0D")
                 else:
-                    btn.setStyleSheet(
+                    _apply_cached_style(
+                        btn,
+                        ("m_nav", False),
                         "QPushButton { background-color: #141418; border: none; border-radius: 18px; padding: 0px; }"
-                        "QPushButton:hover { background-color: #222228; }"
+                        "QPushButton:hover { background-color: #222228; }",
                     )
-                    btn.setIcon(get_icon(ico_key, 15, "#F5F5F7"))
+                    _apply_cached_icon(btn, (ico_key, 15, "#F5F5F7"), ico_key, 15, "#F5F5F7")
                 continue
 
             # Botón primario Pasar a Modo Escritorio / Overlay / Perfil Activo
             is_overlay_on = btn is self.btn_perf_overlay and btn.isChecked()
             rad = 14 if btn in (self.btn_dev_desktop, self.btn_dev_close, self.btn_perf_overlay, self.btn_playnite, self.btn_m_vol_down, self.btn_m_mute, self.btn_m_vol_up, self.btn_m_open_app) else 10
             pad = "0px 14px" if btn in (self.btn_perf_overlay, self.btn_playnite, self.btn_dev_close) else "0px 10px"
-            if focused or is_active_prof or is_hdr_on or is_overlay_on:
-                btn.setStyleSheet(
+            highlighted = bool(focused or is_active_prof or is_hdr_on or is_overlay_on)
+            if highlighted:
+                _apply_cached_style(
+                    btn,
+                    ("action", True, rad, pad),
                     f"QPushButton {{ background-color: #FFFFFF; color: #0A0A0D; "
                     f"border: none; border-radius: {rad}px; font-weight: 700; padding: {pad}; }}"
-                    f"QPushButton:hover {{ background-color: #E5E7EE; }}"
+                    f"QPushButton:hover {{ background-color: #E5E7EE; }}",
                 )
             else:
-                btn.setStyleSheet(
+                _apply_cached_style(
+                    btn,
+                    ("action", False, rad, pad),
                     f"QPushButton {{ background-color: #141418; color: #F5F5F7; "
                     f"border: none; border-radius: {rad}px; font-weight: 600; padding: {pad}; }}"
-                    f"QPushButton:hover {{ background-color: #222228; }}"
+                    f"QPushButton:hover {{ background-color: #222228; }}",
                 )
 
 

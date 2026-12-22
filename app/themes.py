@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import functools
 import re
 
 from PySide6.QtGui import QColor
@@ -19,13 +20,11 @@ _CSS_RGBA_RE = re.compile(
 )
 
 
-def parse_css_color(value: str | QColor, fallback: str = "#F5F5F7") -> QColor:
-    """Convierte '#hex', 'rgb(r,g,b)' o 'rgba(r,g,b,a)' (alfa 0..255 o 0..1) a QColor válido."""
-    if isinstance(value, QColor):
-        return QColor(value) if value.isValid() else QColor(fallback)
-    raw = str(value or "").strip()
+@functools.lru_cache(maxsize=256)
+def _parse_css_rgba_cached(raw: str, fallback: str) -> tuple[int, int, int, int]:
     if not raw:
-        return QColor(fallback)
+        c = QColor(fallback)
+        return c.red(), c.green(), c.blue(), c.alpha()
     m = _CSS_RGBA_RE.match(raw)
     if m:
         r = max(0, min(255, int(m.group(1))))
@@ -40,9 +39,19 @@ def parse_css_color(value: str | QColor, fallback: str = "#F5F5F7") -> QColor:
         else:
             a_i = int(a_str)
             a = max(0, min(255, a_i))
-        return QColor(r, g, b, a)
+        return r, g, b, a
     c = QColor(raw)
-    return c if c.isValid() else QColor(fallback)
+    if not c.isValid():
+        c = QColor(fallback)
+    return c.red(), c.green(), c.blue(), c.alpha()
+
+
+def parse_css_color(value: str | QColor, fallback: str = "#F5F5F7") -> QColor:
+    """Convierte '#hex', 'rgb(r,g,b)' o 'rgba(r,g,b,a)' (alfa 0..255 o 0..1) a QColor válido."""
+    if isinstance(value, QColor):
+        return QColor(value) if value.isValid() else QColor(fallback)
+    raw = str(value or "").strip()
+    return QColor(*_parse_css_rgba_cached(raw, fallback))
 
 
 def blend_high_contrast_icon_color(
@@ -273,6 +282,7 @@ def normalize_theme_id(theme_id: str) -> str:
     return mapped if mapped in THEMES else "album_aura"
 
 
+@functools.lru_cache(maxsize=64)
 def get_theme(theme_id: str, dynamic_accent: str = "") -> ThemeSpec:
     canon = normalize_theme_id(theme_id)
     base = THEMES.get(canon, THEMES["album_aura"])
@@ -287,6 +297,7 @@ def get_theme(theme_id: str, dynamic_accent: str = "") -> ThemeSpec:
     return base
 
 
+@functools.lru_cache(maxsize=16)
 def make_oled_gaming_theme(base: ThemeSpec) -> ThemeSpec:
     """Devuelve variante OLED pura negra minimalista para jugar a oscuras sin quemar píxeles."""
     return replace(
