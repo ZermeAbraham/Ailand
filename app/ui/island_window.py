@@ -60,7 +60,6 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import (
-    ANIM_AURA_MIX_MS,
     ANIM_CLICK_PULSE_MS,
     ANIM_CLIP_PULSE_MS,
     ANIM_COLLAPSE_MS,
@@ -69,7 +68,6 @@ from app.config import (
     ANIM_MICRO_ENTER_MS,
     ANIM_MICRO_EXIT_MS,
     ANIM_MODE_SWITCH_MS,
-    ANIM_OLED_MIX_MS,
     ANIM_ORB_ENTER_MS,
     ANIM_ORB_EXIT_MS,
     ANIM_PILL_GLIDE_MS,
@@ -81,7 +79,6 @@ from app.config import (
     COMPACT_PILL_MAX_W,
     COMPACT_PILL_MINI_W,
     COMPACT_PILL_MIN_W,
-    DEFAULT_OTP_PASTE_HOTKEY,
     EXPANDED_HUB_H,
     EXPANDED_HUB_W,
     EXPANDED_HWND_H,
@@ -91,7 +88,6 @@ from app.config import (
     FULLSCREEN_MICRO_W,
     GAME_BAR_H,
     GAME_BAR_W,
-    HOTKEY_ID_OTP_PASTE,
     HOVER_OPEN_DELAY_MS,
     MINIMAL_HUB_H,
     MINIMAL_HUB_W,
@@ -102,28 +98,12 @@ from app.config import (
     QUICK_ASK_W,
     RECENT_CLIP_HOME_TTL_SEC,
     TOAST_PILL_H,
-    parse_hotkey_spec,
     TOAST_PILL_W,
     VRAM_ALERT_H,
     VRAM_ALERT_W,
     WINDOW_SHADOW_MARGIN,
 )
-from app.glass import (
-    AURA_ATTACK_BASS,
-    AURA_ATTACK_HIGH,
-    AURA_ATTACK_MID,
-    AURA_DECAY_BASS,
-    AURA_DECAY_HIGH,
-    AURA_DECAY_MID,
-    AURA_DRIFT_SPEED,
-    DEFAULT_NECTAR_PRIMARY,
-    DEFAULT_NECTAR_SECONDARY,
-    DEFAULT_NECTAR_TERTIARY,
-    AlbumAuraState,
-    LiquidGlassRenderer,
-    extract_album_palette_and_wash,
-    lerp_color,
-)
+from app.glass import LiquidGlassRenderer
 from app.icons import get_icon
 from app.services.archive_utils import extract_zip_safely as _extract_zip_safely
 from app.services.audio_meter_service import AudioMeterService
@@ -133,7 +113,7 @@ from app.services.converter_service import SmartConverterService
 from app.services.discord_service import DiscordService
 from app.services.download_monitor import DownloadMonitorService
 from app.services.gemini_service import GeminiService
-from app.services.lyrics_service import LyricLine, LyricsService, make_cache_key
+from app.services.lyrics_service import LyricsService
 from app.services.media_service import MediaService, MediaSnapshot
 from app.services.notification_service import NotificationItem, NotificationService
 from app.services.pomodoro_service import PomodoroService
@@ -148,8 +128,6 @@ from app.services.win32_helpers import (
     raise_topmost_noactivate as _raise_topmost_noactivate,
     reveal_in_explorer as _reveal_in_explorer,
 )
-from app.services.win32_windows import focus_app_by_aumid
-from app.crypto import dpapi_decrypt_b64, dpapi_encrypt_b64
 from app.storage import StorageManager
 from app.themes import (
     FONT_SCALES,
@@ -171,6 +149,8 @@ from app.ui.home_tab import HomeTab
 from app.ui.controllers import DelegateAttr
 from app.ui.controllers.contextual_actions_controller import ContextualActionsController
 from app.ui.controllers.gaming_controller import GamingController
+from app.ui.controllers.media_aura_controller import MediaAuraController
+from app.ui.controllers.otp_controller import OtpController
 from app.ui.hotkey_filter import GlobalHotkeyFilter as GlobalHotkeyFilter
 from app.ui.mascot import IDLE_SLEEP_SEC, get_idle_seconds
 from app.ui.motion import (
@@ -189,12 +169,7 @@ from modules.display_audio import DisplayAudioManager
 from modules.game_library import GameLibraryScanner
 from modules.game_tracker import GameTracker
 from modules.gamepad_monitor import GamepadMonitor
-from modules.otp_reader import (
-    OTP_TTL_MS,
-    OtpReader,
-    is_imap_provider_available,
-    test_imap_connection,
-)
+from modules.otp_reader import OtpReader
 from modules.vram_guard import VramGuard
 
 log = logging.getLogger("ailand.island")
@@ -280,12 +255,60 @@ class IslandWindow(QWidget):
     _bg_cancel_event = DelegateAttr("contextual", "bg_cancel_event")
     _bg_threads = DelegateAttr("contextual", "bg_threads")
 
+    # Atributos delegados 1:1 a OtpController (compatibilidad Facade)
+    _otp_reader_enabled = DelegateAttr("otp", "otp_reader_enabled")
+    _otp_allow_any_app = DelegateAttr("otp", "otp_allow_any_app")
+    _otp_paste_hotkey = DelegateAttr("otp", "otp_paste_hotkey")
+    _otp_paste_hotkey_registered = DelegateAttr("otp", "otp_paste_hotkey_registered")
+    _last_external_hwnd = DelegateAttr("otp", "last_external_hwnd")
+
+    # Atributos, animaciones y timer delegados 1:1 a MediaAuraController (compatibilidad Facade)
+    _dynamic_accent = DelegateAttr("media_aura", "dynamic_accent")
+    _show_lyrics = DelegateAttr("media_aura", "show_lyrics")
+    _audio_reactive_waves = DelegateAttr("media_aura", "audio_reactive_waves")
+    _music_aura_intensity = DelegateAttr("media_aura", "music_aura_intensity")
+    _aura_strength = DelegateAttr("media_aura", "aura_strength")
+    _aura_mix_anim = DelegateAttr("media_aura", "aura_mix_anim")
+    _oled_mix = DelegateAttr("media_aura", "oled_mix")
+    _oled_mix_anim = DelegateAttr("media_aura", "oled_mix_anim")
+    _lyric_fade = DelegateAttr("media_aura", "lyric_fade")
+    _lyric_fade_anim = DelegateAttr("media_aura", "lyric_fade_anim")
+    _aura_from_p = DelegateAttr("media_aura", "aura_from_p")
+    _aura_from_s = DelegateAttr("media_aura", "aura_from_s")
+    _aura_from_t = DelegateAttr("media_aura", "aura_from_t")
+    _aura_to_p = DelegateAttr("media_aura", "aura_to_p")
+    _aura_to_s = DelegateAttr("media_aura", "aura_to_s")
+    _aura_to_t = DelegateAttr("media_aura", "aura_to_t")
+    _aura_wash = DelegateAttr("media_aura", "aura_wash")
+    _aura_anim = DelegateAttr("media_aura", "aura_anim")
+    _active_lyrics = DelegateAttr("media_aura", "active_lyrics")
+    _active_plain_lyrics = DelegateAttr("media_aura", "active_plain_lyrics")
+    _lyrics_cache_key = DelegateAttr("media_aura", "lyrics_cache_key")
+    _lyrics_offset_ms = DelegateAttr("media_aura", "lyrics_offset_ms")
+    _active_lyric_line = DelegateAttr("media_aura", "active_lyric_line")
+    _anim_phase = DelegateAttr("media_aura", "anim_phase")
+    _wave_level = DelegateAttr("media_aura", "wave_level")
+    _audio_peak = DelegateAttr("media_aura", "audio_peak")
+    _audio_bands = DelegateAttr("media_aura", "audio_bands")
+    _audio_beat = DelegateAttr("media_aura", "audio_beat")
+    _aura_bass = DelegateAttr("media_aura", "aura_bass")
+    _aura_mid = DelegateAttr("media_aura", "aura_mid")
+    _aura_high = DelegateAttr("media_aura", "aura_high")
+    _aura_drift_phase = DelegateAttr("media_aura", "aura_drift_phase")
+    _orb_spin_angle = DelegateAttr("media_aura", "orb_spin_angle")
+    _orb_spin_vel = DelegateAttr("media_aura", "orb_spin_vel")
+    _orb_spin_last_mono = DelegateAttr("media_aura", "orb_spin_last_mono")
+    _last_media_source = DelegateAttr("media_aura", "last_media_source")
+    _compact_pulse_timer = DelegateAttr("media_aura", "compact_pulse_timer")
+
     def __init__(self, storage: StorageManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.storage = storage
         self._shutdown_done = False
         self.gaming = GamingController(self)
         self.contextual = ContextualActionsController(self)
+        self.otp = OtpController(self)
+        self.media_aura = MediaAuraController(self)
         QPixmapCache.setCacheLimit(4096)
         self.setWindowTitle("Ailand")
         self.setWindowFlags(
@@ -300,7 +323,6 @@ class IslandWindow(QWidget):
         # Preferencias persistidas
         self._theme_id = normalize_theme_id(str(storage.get_setting("theme_id", "album_aura")))
         self._show_home_diagnostics = bool(storage.get_setting("show_home_diagnostics", True))
-        self._dynamic_accent = ""
         self._theme: ThemeSpec = self._window_theme_for(self._theme_id)
         self._ui_mode = str(storage.get_setting("ui_mode", "full"))
         if self._ui_mode not in ("full", "minimal"):
@@ -313,18 +335,8 @@ class IslandWindow(QWidget):
         self._hover_to_open = bool(storage.get_setting("hover_to_open", True))
         self._auto_close_on_leave = bool(storage.get_setting("auto_close_on_leave", True))
         self._glass_opacity = int(storage.get_setting("glass_opacity", 64))
-        self._show_lyrics = bool(storage.get_setting("show_lyrics", True))
         self._snow_effect = bool(storage.get_setting("snow_effect", False))
-        self._audio_reactive_waves = bool(storage.get_setting("audio_reactive_waves", True))
-        self._music_aura_intensity = max(0, min(100, int(storage.get_setting("music_aura_intensity", 35))))
         self._fullscreen_behavior = str(storage.get_setting("fullscreen_behavior", "micro"))
-        self._otp_reader_enabled = bool(storage.get_setting("otp_reader_enabled", False))
-        self._otp_allow_any_app = bool(storage.get_setting("otp_allow_any_app", False))
-        self._otp_paste_hotkey = str(
-            storage.get_setting("otp_paste_hotkey", DEFAULT_OTP_PASTE_HOTKEY) or DEFAULT_OTP_PASTE_HOTKEY
-        )
-        self._otp_paste_hotkey_registered = False
-        self._last_external_hwnd = 0
         self._x_offset = int(storage.get_setting("x_offset", 0))
         self._modules: dict[str, bool] = {
             "gemini": bool(storage.get_setting("module_gemini", True)),
@@ -421,66 +433,13 @@ class IslandWindow(QWidget):
         self._recent_clip_timer.setInterval(RECENT_CLIP_HOME_TTL_SEC * 1000)
         self._recent_clip_timer.timeout.connect(self._expire_recent_clip)
 
-        # Transición de mezcla Aura <-> Cristal Sobrio
-        self._aura_strength = 1.0
-        self._aura_mix_anim = QVariantAnimation(self)
-        self._aura_mix_anim.setDuration(ANIM_AURA_MIX_MS)
-        self._aura_mix_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._aura_mix_anim.valueChanged.connect(self._on_aura_mix_tick)
-
-        # Transición suave hacia modo OLED en píldora musical + crossfade de letras
-        self._oled_mix = 0.0
-        self._oled_mix_anim = QVariantAnimation(self)
-        self._oled_mix_anim.setDuration(ANIM_OLED_MIX_MS)
-        self._oled_mix_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._oled_mix_anim.valueChanged.connect(self._on_oled_mix_tick)
-
-        self._lyric_fade = 1.0
-        self._lyric_fade_anim = QVariantAnimation(self)
-        self._lyric_fade_anim.setDuration(220)
-        self._lyric_fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._lyric_fade_anim.valueChanged.connect(self._on_lyric_fade_tick)
-
-        # Transición de colores de Aura del Álbum (base Nectar Wine oscuro)
-        self._aura_from_p = QColor(DEFAULT_NECTAR_PRIMARY)
-        self._aura_from_s = QColor(DEFAULT_NECTAR_SECONDARY)
-        self._aura_from_t = QColor(DEFAULT_NECTAR_TERTIARY)
-        self._aura_to_p = QColor(DEFAULT_NECTAR_PRIMARY)
-        self._aura_to_s = QColor(DEFAULT_NECTAR_SECONDARY)
-        self._aura_to_t = QColor(DEFAULT_NECTAR_TERTIARY)
-        self._aura_wash = None
-        self._aura_anim = QVariantAnimation(self)
-        self._aura_anim.setDuration(550)
-        self._aura_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._aura_anim.setStartValue(0.0)
-        self._aura_anim.setEndValue(1.0)
-        self._aura_anim.valueChanged.connect(self._on_aura_tick)
-
         # Glow al pasar cursor por la píldora compacta
         self._hover_glow_anim = QVariantAnimation(self)
         self._hover_glow_anim.setDuration(180)
         self._hover_glow_anim.valueChanged.connect(self._on_hover_glow_tick)
 
         # Estado dinámico compartido
-        self._active_lyrics: list[LyricLine] = []
-        self._active_plain_lyrics: str = ""
-        self._lyrics_cache_key: str = ""
-        self._lyrics_offset_ms: int = 0
-        self._active_lyric_line: str = ""
         self._next_event_title: str = ""
-        self._anim_phase = 0.0
-        self._wave_level = 0.0
-        self._audio_peak = 0.0
-        self._audio_bands: list[float] = [0.0] * 8
-        self._audio_beat = 0.0
-        self._aura_bass = 0.0
-        self._aura_mid = 0.0
-        self._aura_high = 0.0
-        self._aura_drift_phase = 0.0
-        self._orb_spin_angle = 0.0
-        self._orb_spin_vel = 0.0
-        self._orb_spin_last_mono = time.monotonic()
-        self._last_media_source = "none"
         self._drag_active = False
         self._drag_start_x = 0
         self._drag_start_offset = 0
@@ -562,10 +521,6 @@ class IslandWindow(QWidget):
         self._leave_watch_timer.setInterval(100)
         self._leave_watch_timer.timeout.connect(self._check_cursor_leave)
 
-        self._compact_pulse_timer = QTimer(self)
-        self._compact_pulse_timer.setInterval(40)
-        self._compact_pulse_timer.timeout.connect(self._on_compact_pulse)
-
         self._minute_timer = QTimer(self)
         self._minute_timer.setSingleShot(True)
         self._minute_timer.timeout.connect(self._on_minute_tick)
@@ -590,12 +545,7 @@ class IslandWindow(QWidget):
         self.stack = None
 
         self._connect_services()
-        self.otp_reader.set_allow_any_app(self._otp_allow_any_app)
-        if self._otp_reader_enabled and not self.notifications.listener_enabled:
-            self.notifications.set_listener_enabled(True)
-        self.notifications.set_fast_poll(self._otp_reader_enabled)
-        self.otp_reader.set_notification_permission(self.notifications.access_status_label)
-        self._apply_stored_imap_config()
+        self.otp.init_reader_state()
         app_inst = QApplication.instance()
         if app_inst is not None:
             app_inst.applicationStateChanged.connect(self._on_application_state_changed)
@@ -639,54 +589,25 @@ class IslandWindow(QWidget):
         return self._theme
 
     def _target_aura_strength(self) -> float:
-        if self._gaming_mode_active:
-            return 0.0
-        if self._state in ("compact", "toast", "orb") or self._aura_enabled():
-            return 1.0
-        return 0.0
+        return self.media_aura.target_aura_strength()
 
     def _animate_aura_mix(self) -> None:
-        target = self._target_aura_strength()
-        if abs(target - self._aura_strength) <= 0.005:
-            self._aura_strength = target
-            return
-        self._aura_mix_anim.stop()
-        self._aura_mix_anim.setStartValue(self._aura_strength)
-        self._aura_mix_anim.setEndValue(target)
-        self._aura_mix_anim.start()
+        self.media_aura.animate_aura_mix()
 
     def _on_aura_mix_tick(self, val: float) -> None:
-        self._aura_strength = float(val)
-        self.update()
+        self.media_aura.on_aura_mix_tick(val)
 
     def _is_oled_music_compact(self) -> bool:
-        if self._gaming_mode_active:
-            return False
-        return bool(
-            self._state == "compact"
-            and self._show_lyrics
-            and self.media.snapshot.source != "none"
-            and not self._drag_hover_visual
-        )
+        return self.media_aura.is_oled_music_compact()
 
     def _animate_oled_mix(self) -> None:
-        target = 1.0 if self._is_oled_music_compact() else 0.0
-        if abs(target - self._oled_mix) <= 0.005:
-            self._oled_mix = target
-            return
-        self._oled_mix_anim.stop()
-        self._oled_mix_anim.setStartValue(self._oled_mix)
-        self._oled_mix_anim.setEndValue(target)
-        self._oled_mix_anim.start()
+        self.media_aura.animate_oled_mix()
 
     def _on_oled_mix_tick(self, val: float) -> None:
-        self._oled_mix = float(val)
-        self.update()
+        self.media_aura.on_oled_mix_tick(val)
 
     def _on_lyric_fade_tick(self, val: float) -> None:
-        self._lyric_fade = float(val)
-        if self._state == "compact":
-            self.update()
+        self.media_aura.on_lyric_fade_tick(val)
 
     # ── Construcción Lazy de Hubs (Completo, Minimalista, Quick Ask) ─────────
     def _ensure_full_hub(self) -> QWidget:
@@ -1684,188 +1605,42 @@ class IslandWindow(QWidget):
         col = active_hex if self._current_tab_id == "settings" else idle_hex
         self.btn_settings.setIcon(get_icon("gear", 15, col))
 
-    # ── Handlers de Servicios y Aura del Álbum ───────────────────────────────
+    # ── Handlers de Servicios y Aura del Álbum (delegados a MediaAuraController) ─
     def _on_track_changed(self, title: str, artist: str, dur_sec: int, local_path: str) -> None:
-        if not title:
-            self._active_lyrics = []
-            self._active_plain_lyrics = ""
-            self._active_lyric_line = ""
-            self._lyrics_cache_key = ""
-            if self._hub_container is not None:
-                self.music_tab.update_lyrics_view([], "", 0, "Sin reproducción")
-            self._refresh_compact_geometry()
-            return
-        new_key = make_cache_key(title, artist)
-        if new_key == self._lyrics_cache_key and self._active_lyrics:
-            return
-        self._lyrics_cache_key = new_key
-        self._active_lyrics = []
-        self._active_plain_lyrics = ""
-        self._active_lyric_line = ""
-        if self._hub_container is not None:
-            self.music_tab.update_lyrics_view([], "", 0, "Buscando letra...")
-        self._refresh_compact_geometry()
-        if not self.media._preview_active:
-            self.lyrics.fetch_lyrics(title, artist, dur_sec, local_path)
-        if self._state == "compact":
-            snap = self.media.snapshot
-            # Si estamos en píldora musical compacta, guardamos el historial sin interrumpir con un toast translúcido
-            if self._show_lyrics:
-                self.notifications.push_notification(
-                    snap.app_name or "Música",
-                    title,
-                    artist or "Reproduciendo ahora",
-                    category="music",
-                    trigger_toast=False,
-                )
-            else:
-                self.notifications.notify_song_change(title, artist, snap.app_name or "Música")
+        self.media_aura.on_track_changed(title, artist, dur_sec, local_path)
 
     def _on_lyrics_ready(
         self, cache_key: str, lines: list, plain_lyrics: str, offset_ms: int, source_label: str
     ) -> None:
-        self._lyrics_cache_key = cache_key
-        self._active_lyrics = lines
-        self._active_plain_lyrics = plain_lyrics
-        self._lyrics_offset_ms = offset_ms
-        if self._hub_container is not None:
-            self.music_tab.update_lyrics_view(lines, plain_lyrics, offset_ms, source_label)
-        self._sync_active_lyric_line(self.media.snapshot.position_ms)
-        self._refresh_compact_geometry()
+        self.media_aura.on_lyrics_ready(cache_key, lines, plain_lyrics, offset_ms, source_label)
 
     def _adjust_lyrics_offset(self, delta_ms: int) -> None:
-        self._lyrics_offset_ms += delta_ms
-        self.lyrics.set_offset_ms(self._lyrics_cache_key, self._lyrics_offset_ms)
-        if self._hub_container is not None:
-            self.music_tab.offset_lbl.setText(f"Sincronización: {self._lyrics_offset_ms / 1000.0:+.1f}s")
-        self._sync_active_lyric_line(self.media.snapshot.position_ms)
+        self.media_aura.adjust_lyrics_offset(delta_ms)
 
     def _import_lrc_for_current(self, path: str) -> None:
-        key = self._lyrics_cache_key or "manual::track"
-        self.lyrics.import_lrc_file(key, path)
+        self.media_aura.import_lrc_for_current(path)
 
     def _sync_active_lyric_line(self, pos_ms: int) -> None:
-        if not self._active_lyrics:
-            self._active_lyric_line = ""
-            return
-        idx = self.lyrics.active_line_index(self._active_lyrics, pos_ms, self._lyrics_offset_ms)
-        if self._hub_container is not None:
-            self.music_tab.lyrics_widget.set_active_index(idx)
-        new_line = self._active_lyrics[idx].text if idx >= 0 else ""
-        if new_line != self._active_lyric_line:
-            self._active_lyric_line = new_line
-            if new_line and self._state == "compact":
-                self._lyric_fade_anim.stop()
-                self._lyric_fade_anim.setDuration(240)
-                self._lyric_fade_anim.setStartValue(0.0)
-                self._lyric_fade_anim.setEndValue(1.0)
-                self._lyric_fade_anim.start()
+        self.media_aura.sync_active_lyric_line(pos_ms)
 
     def _update_album_aura_from_art(self, art) -> None:
-        aura: AlbumAuraState = extract_album_palette_and_wash(art)
-        self._aura_from_p = QColor(self._aura_to_p)
-        self._aura_from_s = QColor(self._aura_to_s)
-        self._aura_from_t = QColor(self._aura_to_t)
-        self._aura_to_p = aura.primary
-        self._aura_to_s = aura.secondary
-        self._aura_to_t = QColor(aura.tertiary) if aura.tertiary is not None else QColor(aura.secondary)
-        self._aura_wash = aura.wash_pixmap
-        self._dynamic_accent = aura.accent_hex
-
-        self._aura_anim.stop()
-        self._aura_anim.start()
-
-        if self._minimal_hub is not None and self._aura_enabled():
-            self._minimal_hub.set_aura_colors(self._aura_to_p, self._aura_to_s)
-        if self._hub_container is not None and self._aura_enabled():
-            self.home_tab.set_aura_colors(self._aura_to_p, self._aura_to_s)
-            self.music_tab.set_aura_colors(self._aura_to_p, self._aura_to_s)
-        if self._aura_enabled():
-            self._theme = self._window_theme_for(self._theme_id)
-            self._apply_theme_everywhere()
-            self.update()
-        elif self._state in ("compact", "toast", "orb"):
-            self.update()
+        self.media_aura.update_album_aura_from_art(art)
 
     def _on_aura_tick(self, val: float) -> None:
-        t = float(val)
-        p_col = lerp_color(self._aura_from_p, self._aura_to_p, t)
-        s_col = lerp_color(self._aura_from_s, self._aura_to_s, t)
-        t_col = lerp_color(self._aura_from_t, self._aura_to_t, t)
-        self._glass.set_album_aura(p_col, s_col, self._aura_wash, tertiary=t_col)
-        if self._minimal_hub is not None and self._aura_enabled():
-            self._minimal_hub.set_aura_colors(p_col, s_col)
-        if self._hub_container is not None and self._aura_enabled():
-            self.home_tab.set_aura_colors(p_col, s_col)
-            self.music_tab.set_aura_colors(p_col, s_col)
-        self.update()
+        self.media_aura.on_aura_tick(val)
 
     def _on_hover_glow_tick(self, val: float) -> None:
         self._glass.set_hover_glow(float(val))
         self.update()
 
     def _on_media_state(self, snap: MediaSnapshot) -> None:
-        mt = self._media_theme()
-        if self._hub_container is not None:
-            self.home_tab.update_media(snap, self.media.artwork, self._active_lyric_line, mt)
-            self.music_tab.update_state(snap, self.media.artwork, mt)
-        if self._minimal_hub is not None:
-            self._minimal_hub.update_media(snap, self.media.artwork, self._active_lyric_line, mt)
-        if self._game_bar_widget is not None:
-            self._game_bar_widget.update_media(snap, self.media.artwork, self._oled_gaming_theme())
-        if snap.source != self._last_media_source:
-            prev_src = self._last_media_source
-            self._last_media_source = snap.source
-            if snap.source == "none" and prev_src != "none":
-                self._update_album_aura_from_art(None)
-            self._animate_oled_mix()
-            self._refresh_compact_geometry()
-        self._update_pulse_rate()
-        if self._state == "compact":
-            self._refresh_compact_geometry()
-            self.update()
-        elif self._state == "orb":
-            self.update()
+        self.media_aura.on_media_state(snap)
 
     def _on_media_art(self, art) -> None:
-        self._update_album_aura_from_art(art)
-        snap = self.media.snapshot
-        mt = self._media_theme()
-        if self._hub_container is not None:
-            self.home_tab.update_media(snap, art, self._active_lyric_line, mt)
-            self.music_tab.update_state(snap, art, mt)
-        if self._minimal_hub is not None:
-            self._minimal_hub.update_media(snap, art, self._active_lyric_line, mt)
-        if self._game_bar_widget is not None:
-            self._game_bar_widget.update_media(snap, art, self._oled_gaming_theme())
-        if self._state == "compact":
-            self._refresh_compact_geometry()
-            self.update()
-        elif self._state == "orb":
-            self.update()
+        self.media_aura.on_media_art(art)
 
     def _on_media_position(self, pos_ms: int, dur_ms: int) -> None:
-        if self._hub_container is not None:
-            self.home_tab.update_position(pos_ms, dur_ms)
-            self.music_tab.update_position(pos_ms, dur_ms)
-        if self._minimal_hub is not None:
-            self._minimal_hub.update_position(pos_ms, dur_ms)
-        if self._game_bar_widget is not None:
-            self._game_bar_widget.update_position(pos_ms, dur_ms)
-        prev_line = self._active_lyric_line
-        self._sync_active_lyric_line(pos_ms)
-        if self._active_lyric_line != prev_line:
-            if self._hub_container is not None:
-                self.home_tab.update_media(
-                    self.media.snapshot, self.media.artwork, self._active_lyric_line, self._media_theme()
-                )
-            if self._minimal_hub is not None:
-                self._minimal_hub.update_media(
-                    self.media.snapshot, self.media.artwork, self._active_lyric_line, self._media_theme()
-                )
-            if self._state == "compact":
-                self._refresh_compact_geometry()
-                self.update()
+        self.media_aura.on_media_position(pos_ms, dur_ms)
 
     def _on_weather_updated(self, data: dict) -> None:
         mt = self._media_theme()
@@ -2274,145 +2049,42 @@ class IslandWindow(QWidget):
         self.update()
 
     def set_audio_reactive_waves(self, enabled: bool) -> None:
-        self._audio_reactive_waves = bool(enabled)
-        self.storage.set_setting("audio_reactive_waves", self._audio_reactive_waves)
-        if not self._audio_reactive_waves:
-            self._audio_peak = 0.0
-            self._audio_bands = [0.0] * 8
-            self._audio_beat = 0.0
-            self._aura_bass = 0.0
-            self._aura_mid = 0.0
-            self._aura_high = 0.0
-            self.audio_meter.release()
+        self.media_aura.set_audio_reactive_waves(enabled)
 
     def set_music_aura_intensity(self, pct: int) -> None:
-        self._music_aura_intensity = max(0, min(100, int(pct)))
-        self.storage.set_setting("music_aura_intensity", self._music_aura_intensity)
-        self.update()
+        self.media_aura.set_music_aura_intensity(pct)
 
     def set_default_currency(self, code: str) -> None:
         clean = self.converter.set_default_currency(code)
         self.show_toast("Moneda predeterminada", clean, duration_ms=2200, category="info")
 
+    # ── OTP / IMAP / DPAPI / Atajo global (delegados a OtpController) ─────────
     def _on_raw_toast_for_otp(self, aumid: str, app_name: str, title: str, body: str) -> None:
-        if not self._otp_reader_enabled:
-            return
-        self.otp_reader.on_notification(aumid, app_name, title, body)
+        self.otp.on_raw_toast_for_otp(aumid, app_name, title, body)
 
     def set_notif_listener_enabled(self, enabled: bool) -> None:
-        enabled = bool(enabled)
-        self.notifications.set_listener_enabled(enabled)
-        if self._settings_window is not None:
-            self._settings_window.settings_tab.sync_privacy_switches(
-                self.notifications.listener_enabled,
-                self._otp_reader_enabled,
-            )
+        self.otp.set_notif_listener_enabled(enabled)
 
     def set_otp_reader_enabled(self, enabled: bool) -> None:
-        enabled = bool(enabled)
-        self._otp_reader_enabled = enabled
-        self.storage.set_setting("otp_reader_enabled", enabled)
-        if enabled and not self.notifications.listener_enabled:
-            self.notifications.set_listener_enabled(True)
-        self.notifications.set_fast_poll(enabled)
-        if not enabled:
-            self.otp_reader.expire_and_wipe()
-        self._apply_stored_imap_config()
-        if self._settings_window is not None:
-            self._settings_window.settings_tab.sync_privacy_switches(
-                self.notifications.listener_enabled,
-                self._otp_reader_enabled,
-            )
+        self.otp.set_otp_reader_enabled(enabled)
 
     def set_otp_allow_any_app(self, enabled: bool) -> None:
-        enabled = bool(enabled)
-        self._otp_allow_any_app = enabled
-        self.storage.set_setting("otp_allow_any_app", enabled)
-        self.otp_reader.set_allow_any_app(enabled)
+        self.otp.set_otp_allow_any_app(enabled)
 
     def test_otp_notification_demo(self) -> None:
-        if not self._otp_reader_enabled:
-            self.set_otp_reader_enabled(True)
-        self.otp_reader._recent_codes.pop(self.otp_reader._code_dedup_key("482910"), None)
-        self.otp_reader.on_notification(
-            "Microsoft.YourPhone_8wekyb3d8bbwe!App",
-            "Enlace Móvil (Prueba)",
-            "Verificación de seguridad",
-            "Tu código de verificación de un solo uso es 482-910. Válido por 10 minutos.",
-        )
+        self.otp.test_otp_notification_demo()
 
     def get_otp_imap_config_summary(self) -> dict:
-        watcher = self.otp_reader.imap_watcher
-        return {
-            "enabled": bool(self.storage.get_setting("otp_imap_enabled", False)),
-            "provider": str(self.storage.get_setting("otp_imap_provider", "gmail") or "gmail"),
-            "host": str(self.storage.get_setting("otp_imap_host", "") or ""),
-            "port": int(self.storage.get_setting("otp_imap_port", 993) or 993),
-            "email": str(self.storage.get_setting("otp_imap_email", "") or ""),
-            "has_password": bool(self.storage.get_setting("otp_imap_password_dpapi", "")),
-            "status_text": watcher.status_text if watcher is not None else "Sin cuenta configurada",
-            "connected": bool(watcher.is_connected) if watcher is not None else False,
-        }
+        return self.otp.get_otp_imap_config_summary()
 
     def _apply_stored_imap_config(self) -> None:
-        imap_enabled = bool(self.storage.get_setting("otp_imap_enabled", False))
-        prov = str(self.storage.get_setting("otp_imap_provider", "gmail") or "gmail").strip().lower()
-        host = str(self.storage.get_setting("otp_imap_host", "") or "").strip()
-        port = int(self.storage.get_setting("otp_imap_port", 993) or 993)
-        email_addr = str(self.storage.get_setting("otp_imap_email", "") or "").strip()
-        pwd_blob = str(self.storage.get_setting("otp_imap_password_dpapi", "") or "")
-        pwd = dpapi_decrypt_b64(pwd_blob) if pwd_blob else ""
-        active = bool(self._otp_reader_enabled and imap_enabled and host and email_addr and pwd)
-        if active and not is_imap_provider_available(prov, host)[0]:
-            active = False
-        self.otp_reader.configure_imap(active, host, email_addr, pwd, port=port, provider=prov)
+        self.otp.apply_stored_imap_config()
 
     def configure_otp_imap(self, cfg: dict) -> None:
-        prov = str(cfg.get("provider") or "gmail").strip().lower()
-        host = str(cfg.get("host") or "").strip()
-        port = max(1, min(65535, int(cfg.get("port") or 993)))
-        email_addr = str(cfg.get("email") or "").strip()
-        enabled = bool(cfg.get("enabled", True))
-        ok_prov, _err = is_imap_provider_available(prov, host)
-        if not ok_prov or not enabled:
-            self.clear_otp_imap_account()
-            return
-
-        raw_pwd = str(cfg.get("password") or "").strip()
-        keep_existing = bool(cfg.get("keep_existing_password", False))
-        if raw_pwd:
-            blob = dpapi_encrypt_b64(raw_pwd, description="AilandImapAppPassword")
-            if blob:
-                self.storage.set_setting("otp_imap_password_dpapi", blob)
-        elif not keep_existing:
-            self.storage.set_setting("otp_imap_password_dpapi", "")
-
-        self.storage.set_setting("otp_imap_enabled", True)
-        self.storage.set_setting("otp_imap_provider", prov)
-        self.storage.set_setting("otp_imap_host", host)
-        self.storage.set_setting("otp_imap_port", port)
-        self.storage.set_setting("otp_imap_email", email_addr)
-
-        if not self._otp_reader_enabled:
-            self._otp_reader_enabled = True
-            self.storage.set_setting("otp_reader_enabled", True)
-        if not self.notifications.listener_enabled:
-            self.notifications.set_listener_enabled(True)
-        self.notifications.set_fast_poll(True)
-        if self._settings_window is not None:
-            self._settings_window.settings_tab.sync_privacy_switches(
-                self.notifications.listener_enabled,
-                self._otp_reader_enabled,
-            )
-
-        self._apply_stored_imap_config()
+        self.otp.configure_otp_imap(cfg)
 
     def clear_otp_imap_account(self) -> None:
-        self.storage.set_setting("otp_imap_enabled", False)
-        self.storage.set_setting("otp_imap_host", "")
-        self.storage.set_setting("otp_imap_email", "")
-        self.storage.set_setting("otp_imap_password_dpapi", "")
-        self.otp_reader.configure_imap(False, "", "", "", port=993, provider="")
+        self.otp.clear_otp_imap_account()
 
     def test_otp_imap_connection(
         self,
@@ -2422,110 +2094,34 @@ class IslandWindow(QWidget):
         email_addr: str,
         password: str,
     ) -> tuple[bool, str]:
-        pwd = (password or "").strip()
-        if not pwd:
-            if self.storage.is_closed:
-                return False, "Almacenamiento cerrado"
-            blob = str(self.storage.get_setting("otp_imap_password_dpapi", "") or "")
-            pwd = dpapi_decrypt_b64(blob) if blob else ""
-        return test_imap_connection(host, email_addr, pwd, port=port, provider=provider)
+        return self.otp.test_otp_imap_connection(provider, host, port, email_addr, password)
 
     def _own_hwnds(self) -> set[int]:
-        own: set[int] = set()
-        for w in (self, self._settings_window, self._perf_overlay):
-            if w is not None:
-                try:
-                    own.add(int(w.winId()))
-                except Exception:
-                    pass
-        return own
+        return self.otp.own_hwnds()
 
     def _capture_external_foreground_hwnd(self) -> int:
-        own = self._own_hwnds()
-        try:
-            fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
-            if fg and fg not in own:
-                self._last_external_hwnd = fg
-                return fg
-        except Exception:
-            pass
-        if self._last_external_hwnd and self._last_external_hwnd not in own:
-            try:
-                if ctypes.windll.user32.IsWindow(wintypes.HWND(self._last_external_hwnd)):
-                    return int(self._last_external_hwnd)
-            except Exception:
-                pass
-        return 0
+        return self.otp.capture_external_foreground_hwnd()
 
     def register_otp_paste_hotkey(self, hwnd: Optional[int] = None) -> tuple[bool, str]:
-        target_hwnd = int(hwnd if hwnd is not None else self.winId())
-        self.unregister_otp_paste_hotkey(target_hwnd)
-        parsed = parse_hotkey_spec(self._otp_paste_hotkey)
-        if parsed is None:
-            return False, "Atajo inválido"
-        mods, vk, canonical = parsed
-        self._otp_paste_hotkey = canonical
-        if vk == 0:
-            return True, "Desactivado"
-        try:
-            ok = bool(ctypes.windll.user32.RegisterHotKey(target_hwnd, HOTKEY_ID_OTP_PASTE, mods, vk))
-        except Exception:
-            ok = False
-        self._otp_paste_hotkey_registered = ok
-        return ok, (canonical if ok else f"Ocupado en Windows ({canonical})")
+        return self.otp.register_otp_paste_hotkey(hwnd)
 
     def unregister_otp_paste_hotkey(self, hwnd: Optional[int] = None) -> None:
-        target_hwnd = int(hwnd if hwnd is not None else self.winId())
-        if self._otp_paste_hotkey_registered:
-            try:
-                ctypes.windll.user32.UnregisterHotKey(target_hwnd, HOTKEY_ID_OTP_PASTE)
-            except Exception:
-                pass
-            self._otp_paste_hotkey_registered = False
+        self.otp.unregister_otp_paste_hotkey(hwnd)
 
     def set_otp_paste_hotkey(self, spec: str) -> tuple[bool, str]:
-        parsed = parse_hotkey_spec(spec)
-        if parsed is None:
-            return False, "Usa modificador + tecla (ej. Ctrl+Alt+Shift+V)"
-        _mods, vk, canonical = parsed
-        prev_hotkey = self._otp_paste_hotkey
-        was_registered = self._otp_paste_hotkey_registered
-        self._otp_paste_hotkey = canonical
-        ok, msg = self.register_otp_paste_hotkey()
-        if vk != 0 and not ok and was_registered:
-            # Rollback para no perder un atajo que sí funcionaba si Windows rechazó el nuevo
-            self._otp_paste_hotkey = prev_hotkey
-            self.register_otp_paste_hotkey()
-            return False, f"{msg}; se mantuvo {prev_hotkey}"
-        self.storage.set_setting("otp_paste_hotkey", canonical)
-        if vk == 0:
-            return True, "Atajo desactivado"
-        return ok, (f"Activo: {msg}" if ok else msg)
+        return self.otp.set_otp_paste_hotkey(spec)
 
     def paste_active_otp_by_hotkey(self) -> bool:
-        if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
-            return False
-        if not self.otp_reader.has_active_otp:
-            return False
-        target_hwnd = self._capture_external_foreground_hwnd()
-        ok = self.otp_reader.paste_active_otp(target_hwnd=target_hwnd)
-        if ok:
-            self._toast_timer.stop()
-            if self._state == "toast":
-                self.collapse()
-        return ok
+        return self.otp.paste_active_otp_by_hotkey()
 
     def _on_imap_status_changed(self, text: str, connected: bool) -> None:
-        if self._settings_window is not None:
-            self._settings_window.settings_tab.set_imap_status(text, connected)
+        self.otp.on_imap_status_changed(text, connected)
 
     def _on_otp_diagnostic_updated(self, diag: dict) -> None:
-        if self._settings_window is not None:
-            self._settings_window.settings_tab.update_otp_diagnostic(diag)
+        self.otp.on_otp_diagnostic_updated(diag)
 
     def apply_privacy_preferences(self, notif_enabled: bool, otp_enabled: bool) -> None:
-        self.set_notif_listener_enabled(bool(notif_enabled))
-        self.set_otp_reader_enabled(bool(otp_enabled))
+        self.otp.apply_privacy_preferences(notif_enabled, otp_enabled)
 
     def set_gamepad_haptics(self, enabled: bool) -> None:
         self.gaming.set_gamepad_haptics(enabled)
@@ -2787,15 +2383,7 @@ class IslandWindow(QWidget):
         self.update()
 
     def set_show_lyrics(self, show_lyrics: bool) -> None:
-        self._show_lyrics = bool(show_lyrics)
-        self.storage.set_setting("show_lyrics", self._show_lyrics)
-        if self._hub_container is not None:
-            self.music_tab.set_lyrics_visible(self._show_lyrics)
-        if self._settings_window is not None:
-            self._settings_window.settings_tab.set_show_lyrics_state(self._show_lyrics)
-        self._animate_oled_mix()
-        self._refresh_compact_geometry()
-        self.update()
+        self.media_aura.set_show_lyrics(show_lyrics)
 
     def recenter_island(self) -> None:
         self._x_offset = 0
@@ -3638,126 +3226,10 @@ class IslandWindow(QWidget):
             self._outside_ticks = 0
 
     def _update_pulse_rate(self) -> None:
-        if self._paused_for_game or self._gaming_mode_active or self._state == "fullscreen_micro":
-            if self._compact_pulse_timer.isActive():
-                self._compact_pulse_timer.stop()
-            return
-        desired: Optional[int] = None
-        if self._drag_hover_visual or self._state == "toast":
-            desired = 33
-        elif self._state == "orb":
-            snap = self.media.snapshot
-            spinning = (snap.source != "none" and snap.is_playing) or self._orb_spin_vel > 0.5
-            if spinning:
-                desired = 33
-        elif self._state == "compact":
-            if self._active_download is not None and self._active_download.active:
-                desired = 40
-            snap = self.media.snapshot
-            target = 1.0 if snap.is_playing else (0.18 if snap.source != "none" else 0.0)
-            has_energy = snap.source != "none" and (
-                self._audio_peak > 0.01
-                or self._audio_beat > 0.01
-                or self._aura_bass > 0.008
-                or self._aura_mid > 0.008
-                or self._aura_high > 0.008
-                or any(b > 0.01 for b in self._audio_bands)
-            )
-            if snap.is_playing or abs(self._wave_level - target) > 0.01 or has_energy:
-                desired = 33 if (snap.is_playing and self._audio_reactive_waves) else 40
-
-        if desired is None:
-            if self._compact_pulse_timer.isActive():
-                self._compact_pulse_timer.stop()
-        else:
-            if self._compact_pulse_timer.interval() != desired:
-                self._compact_pulse_timer.setInterval(desired)
-            if not self._compact_pulse_timer.isActive():
-                self._compact_pulse_timer.start()
+        self.media_aura.update_pulse_rate()
 
     def _on_compact_pulse(self) -> None:
-        if self._paused_for_game:
-            return
-        now_mono = time.monotonic()
-        snap = self.media.snapshot
-        target = 1.0 if snap.is_playing else (0.18 if snap.source != "none" else 0.0)
-        self._wave_level += (target - self._wave_level) * 0.18
-        if abs(target - self._wave_level) < 0.005:
-            self._wave_level = target
-
-        dt = min(0.08, max(0.0, now_mono - self._orb_spin_last_mono))
-        self._orb_spin_last_mono = now_mono
-        target_vel = 48.0 if (self._state == "orb" and snap.source != "none" and snap.is_playing) else 0.0
-        if target_vel > self._orb_spin_vel:
-            self._orb_spin_vel += (target_vel - self._orb_spin_vel) * 0.24
-        else:
-            self._orb_spin_vel += (target_vel - self._orb_spin_vel) * 0.16
-            if target_vel == 0.0 and self._orb_spin_vel < 0.4:
-                self._orb_spin_vel = 0.0
-        orb_spinning = False
-        if self._orb_spin_vel > 0.0:
-            self._orb_spin_angle = (self._orb_spin_angle + self._orb_spin_vel * dt) % 360.0
-            orb_spinning = self._state == "orb"
-
-        if self._state == "compact" and self._audio_reactive_waves and snap.is_playing:
-            raw_peak, raw_bands, raw_beat = self.audio_meter.sample_spectrum()
-            raw_bass, raw_mid, raw_high = self.audio_meter.trio_bands
-            if raw_peak > self._audio_peak:
-                self._audio_peak += (raw_peak - self._audio_peak) * 0.72
-            else:
-                self._audio_peak += (raw_peak - self._audio_peak) * 0.22
-
-            for idx in range(8):
-                rb = raw_bands[idx] if idx < len(raw_bands) else 0.0
-                cur = self._audio_bands[idx]
-                k_atk = 0.74 if rb > cur else 0.24
-                self._audio_bands[idx] = cur + (rb - cur) * k_atk
-
-            if raw_beat > self._audio_beat:
-                self._audio_beat += (raw_beat - self._audio_beat) * 0.78
-            else:
-                self._audio_beat += (raw_beat - self._audio_beat) * 0.18
-
-            self._aura_bass += (raw_bass - self._aura_bass) * (
-                AURA_ATTACK_BASS if raw_bass > self._aura_bass else AURA_DECAY_BASS
-            )
-            self._aura_mid += (raw_mid - self._aura_mid) * (
-                AURA_ATTACK_MID if raw_mid > self._aura_mid else AURA_DECAY_MID
-            )
-            self._aura_high += (raw_high - self._aura_high) * (
-                AURA_ATTACK_HIGH if raw_high > self._aura_high else AURA_DECAY_HIGH
-            )
-            self._aura_drift_phase += dt * (AURA_DRIFT_SPEED + self._aura_mid * 0.72 + self._aura_bass * 0.25)
-        else:
-            self._audio_peak *= 0.72
-            self._audio_beat *= 0.70
-            self._aura_bass *= 1.0 - AURA_DECAY_BASS
-            self._aura_mid *= 1.0 - AURA_DECAY_MID
-            self._aura_high *= 1.0 - AURA_DECAY_HIGH
-            for idx in range(8):
-                self._audio_bands[idx] *= 0.72
-                if self._audio_bands[idx] < 0.01:
-                    self._audio_bands[idx] = 0.0
-            if self._audio_peak < 0.01:
-                self._audio_peak = 0.0
-            if self._audio_beat < 0.01:
-                self._audio_beat = 0.0
-            if self._aura_bass < 0.006:
-                self._aura_bass = 0.0
-            if self._aura_mid < 0.006:
-                self._aura_mid = 0.0
-            if self._aura_high < 0.006:
-                self._aura_high = 0.0
-            if not snap.is_playing:
-                self.audio_meter.release()
-
-        # Velocidad de fase constante y serena para la línea inferior (el protagonismo rítmico vive en el aura)
-        phase_rate = 1.05
-        self._anim_phase += dt * phase_rate
-
-        self._update_pulse_rate()
-        if self._state in ("compact", "toast") or self._drag_hover_visual or orb_spinning:
-            self._update_pill_region()
+        self.media_aura.on_compact_pulse()
 
     # ── Gaming OLED, Game Bar y VRAM Guard (delegados a GamingController) ───
     def _animate_window_opacity(self, target_opacity: float) -> None:
@@ -3779,23 +3251,10 @@ class IslandWindow(QWidget):
         self.gaming.toggle_perf_overlay()
 
     def _on_otp_detected(self, code: str, app_label: str, _target_hwnd: int = 0) -> None:
-        if self._gamer_isolated or self._gaming_mode_active or self._paused_for_game:
-            return
-        self._capture_external_foreground_hwnd()
-        ttl_sec = max(5, OTP_TTL_MS // 1000)
-        hk = self._otp_paste_hotkey
-        hk_hint = f" o {hk}" if hk and hk.lower() != "desactivado" else ""
-        self.show_toast(
-            f"Código {code}",
-            f"Origen: {app_label} • Clic{hk_hint} ({ttl_sec}s)",
-            duration_ms=OTP_TTL_MS,
-            category="otp",
-            badge_text="Pegar",
-        )
+        self.otp.on_otp_detected(code, app_label, _target_hwnd)
 
     def _on_otp_expired(self) -> None:
-        if self._state == "toast" and self._toast_category == "otp":
-            self.collapse()
+        self.otp.on_otp_expired()
 
     def toggle_game_bar(self) -> None:
         self.gaming.toggle_game_bar()
@@ -3877,16 +3336,7 @@ class IslandWindow(QWidget):
         self._click_pulse_anim.start()
 
     def focus_media_app(self) -> None:
-        """Ejecuta pulso táctil (120 ms) y trae al frente la app SMTC cacheada sin consultar WinRT."""
-        self._trigger_click_pulse()
-        aumid = self.media.cached_source_aumid
-        app_name = self.media.snapshot.app_name
-        if not aumid and not app_name:
-            return
-        QTimer.singleShot(
-            45,
-            lambda a=aumid, n=app_name: focus_app_by_aumid(a, fallback_app_name=n),
-        )
+        self.media_aura.focus_media_app()
 
     # ── Rueda del Mouse, Teclado, Drag & Drop y Pintado ──────────────────────
     @staticmethod
@@ -4771,7 +4221,6 @@ class IslandWindow(QWidget):
         self._expand_snapshot = None
         for timer in (
             self._hover_timer,
-            self._compact_pulse_timer,
             self._minute_timer,
             self._leave_watch_timer,
             self._telemetry_timer,
@@ -4781,11 +4230,7 @@ class IslandWindow(QWidget):
             _safe_call("stop_timer", timer.stop)
         for anim in (
             self._morph_anim,
-            self._aura_anim,
-            self._aura_mix_anim,
             self._hover_glow_anim,
-            self._oled_mix_anim,
-            self._lyric_fade_anim,
             self._drop_burst_anim,
             self._clip_pulse_anim,
             self._orb_pulse_anim,
@@ -4796,10 +4241,11 @@ class IslandWindow(QWidget):
         _safe_call("stop_active_fade", self._stop_active_fade)
         _safe_call("gaming.shutdown", self.gaming.shutdown)
         _safe_call("contextual.shutdown", self.contextual.shutdown)
+        _safe_call("media_aura.shutdown", self.media_aura.shutdown)
+        _safe_call("otp.shutdown", self.otp.shutdown)
         _safe_call("destroy_quick_ask", lambda: self._destroy_quick_ask_widget(force=True))
         _safe_call("destroy_full_hub", self._destroy_full_hub)
         _safe_call("destroy_minimal_hub", self._destroy_minimal_hub)
-        _safe_call("unregister_otp_paste_hotkey", self.unregister_otp_paste_hotkey)
         _safe_call("otp_reader.shutdown", self.otp_reader.shutdown)
         _safe_call("shelf_ocr.clear_temporary", self.shelf_ocr.clear_temporary)
         if self._settings_window is not None:
