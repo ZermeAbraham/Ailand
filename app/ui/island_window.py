@@ -100,6 +100,7 @@ from app.themes import (
 from app.ui.compact_pill import ToastAction
 from app.ui.home_tab import HomeTab
 from app.ui.controllers import DelegateAttr
+from app.ui.controllers.app_launch_controller import AppLaunchController
 from app.ui.controllers.contextual_actions_controller import ContextualActionsController
 from app.ui.controllers.gaming_controller import GamingController
 from app.ui.controllers.media_aura_controller import MediaAuraController
@@ -271,6 +272,13 @@ class IslandWindow(QWidget):
     _morph_anim = DelegateAttr("renderer", "morph_anim")
     _snow_timer = DelegateAttr("renderer", "snow_timer")
 
+    # Atributos y servicio delegados 1:1 a AppLaunchController (compatibilidad Facade)
+    _app_launch_animations = DelegateAttr("app_launch", "animations_enabled")
+    _app_launch_return_style = DelegateAttr("app_launch", "return_style")
+    _app_launch_event = DelegateAttr("app_launch", "active_event")
+    _app_launch_progress = DelegateAttr("app_launch", "progress")
+    app_launch_service = DelegateAttr("app_launch", "service")
+
     def __init__(self, storage: StorageManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.storage = storage
@@ -280,6 +288,7 @@ class IslandWindow(QWidget):
         self.otp = OtpController(self)
         self.media_aura = MediaAuraController(self)
         self.renderer = MorphRenderer(self)
+        self.app_launch = AppLaunchController(self)
         QPixmapCache.setCacheLimit(4096)
         self.setWindowTitle("Ailand")
         self.setWindowFlags(
@@ -1060,6 +1069,11 @@ class IslandWindow(QWidget):
             "on_contextual_mode": self.set_contextual_mode,
             "contextual_suggestions": self._contextual_suggestions,
             "on_contextual_suggestions": self.set_contextual_suggestions,
+            "app_launch_animations": self._app_launch_animations,
+            "on_app_launch_animations": self.set_app_launch_animations,
+            "app_launch_return_style": self._app_launch_return_style,
+            "on_app_launch_return_style": self.set_app_launch_return_style,
+            "on_preview_app_launch": self.preview_app_launch,
             "discord_service": self.discord,
         }
 
@@ -1168,11 +1182,13 @@ class IslandWindow(QWidget):
 
         self.sys_monitor.fullscreen_changed.connect(self._on_fullscreen_changed)
         self.sys_monitor.heavy_game_changed.connect(self._on_heavy_game_changed)
-        self.sys_monitor.game_process_exited.connect(self.contextual.on_game_process_exited)
+        self.sys_monitor.game_process_exited.connect(self.gaming.on_game_process_exited)
+        self.discord.voice_state_updated.connect(self.contextual.on_discord_voice_state_updated)
         self.context_service.context_changed.connect(self._on_context_changed)
         self.context_service.suggestion_ready.connect(self._on_contextual_suggestion)
         self.context_service.configure(self._contextual_mode, self._contextual_suggestions)
         self.context_service.start()
+        self.app_launch.start()
 
         self.game_tracker.gaming_mode_changed.connect(self._on_gaming_mode_changed)
         self.gamepad_monitor.combo_triggered.connect(self.toggle_game_bar)
@@ -1320,6 +1336,7 @@ class IslandWindow(QWidget):
         if stop_hover_and_leave:
             self._hover_timer.stop()
             self._leave_watch_timer.stop()
+        self.app_launch.cancel(restore_compact=False)
         self._toast_timer.stop()
         self._toast_banner_timer.stop()
         self._vram_alert_timer.stop()
@@ -1991,6 +2008,15 @@ class IslandWindow(QWidget):
     def set_contextual_suggestions(self, enabled: bool) -> None:
         self.contextual.set_contextual_suggestions(enabled)
 
+    def set_app_launch_animations(self, enabled: bool) -> None:
+        self.app_launch.set_animations_enabled(enabled)
+
+    def set_app_launch_return_style(self, style: str) -> None:
+        self.app_launch.set_return_style(style)
+
+    def preview_app_launch(self, preset: str = "discord") -> None:
+        self.app_launch.preview(preset)
+
     def _on_context_changed(self, ctx: object) -> None:
         self.contextual.on_context_changed(ctx)
 
@@ -2393,6 +2419,7 @@ class IslandWindow(QWidget):
         badge_text: str = "",
         actions: Optional[list[ToastAction]] = None,
         on_dismiss=None,
+        force_over_launch: bool = False,
     ) -> None:
         self.contextual.show_toast(
             title,
@@ -2402,6 +2429,7 @@ class IslandWindow(QWidget):
             badge_text=badge_text,
             actions=actions,
             on_dismiss=on_dismiss,
+            force_over_launch=force_over_launch,
         )
 
     def _end_toast(self) -> None:
@@ -2779,6 +2807,9 @@ class IslandWindow(QWidget):
             self._hover_glow_anim.setStartValue(self._glass._hover_glow)
             self._hover_glow_anim.setEndValue(0.0)
             self._hover_glow_anim.start()
+        elif self._glass._hover_glow > 0.0:
+            self._hover_glow_anim.stop()
+            self._glass.set_hover_glow(0.0)
         super().leaveEvent(event)
 
     def _sync_minimal_drag_pos(self, window_pos: QPointF) -> None:
@@ -2796,8 +2827,10 @@ class IslandWindow(QWidget):
             self._drag_hover_visual = True
             self._drag_local_pos = QPointF(event.position())
             event.acceptProposedAction()
-            if self._state in ("compact", "orb"):
-                if self._state == "orb":
+            if self._state in ("compact", "orb", "app_launch"):
+                if self._state == "app_launch":
+                    self.app_launch.cancel(restore_compact=False)
+                if self._state in ("orb", "app_launch"):
                     self._state = "compact"
                 self._refresh_compact_geometry()
                 self._update_pulse_rate()
@@ -2923,6 +2956,10 @@ class IslandWindow(QWidget):
             if self._state == "fullscreen_micro":
                 self.expand()
                 return
+            if self._state == "app_launch":
+                self.app_launch.cancel(restore_compact=True)
+                self.expand()
+                return
             if self._state == "toast" and self._toast_category == "otp" and self.otp_reader.has_active_otp:
                 target_hwnd = self._capture_external_foreground_hwnd()
                 if self.otp_reader.paste_active_otp(target_hwnd=target_hwnd):
@@ -2932,6 +2969,9 @@ class IslandWindow(QWidget):
             if self.contextual.handle_toast_action_click(event.position()):
                 return
             if self._state in ("compact", "toast"):
+                if self._state == "compact" and self._gamer_hub_mode:
+                    self.open_game_bar()
+                    return
                 if self._state == "compact" and self.media.snapshot.source != "none":
                     cover_zone = QRectF(
                         self._current_rect.left(),
@@ -3010,6 +3050,7 @@ class IslandWindow(QWidget):
         if (
             self._morph_anim.state() != QPropertyAnimation.State.Running
             and not self._morph_kind
+            and self._state != "app_launch"
             and self._current_rect == self._last_painted_rect
             and self._current_rect.width() > 0.0
         ):
@@ -3139,6 +3180,7 @@ class IslandWindow(QWidget):
         ):
             _safe_call("stop_anim", anim.stop)
         _safe_call("renderer.shutdown", self.renderer.shutdown)
+        _safe_call("app_launch.shutdown", self.app_launch.shutdown)
         _safe_call("gaming.shutdown", self.gaming.shutdown)
         _safe_call("contextual.shutdown", self.contextual.shutdown)
         _safe_call("media_aura.shutdown", self.media_aura.shutdown)

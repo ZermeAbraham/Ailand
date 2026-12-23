@@ -397,7 +397,7 @@ class MediaAuraController(QObject):
     # ── Pulso compacto / espectro FFT / vinilo orb ────────────────────────────
     def update_pulse_rate(self) -> None:
         w = self._win
-        if w._paused_for_game or w._gaming_mode_active or w._state == "fullscreen_micro":
+        if w._paused_for_game or w._gaming_mode_active or w._state in ("fullscreen_micro", "app_launch"):
             if self.compact_pulse_timer.isActive():
                 self.compact_pulse_timer.stop()
             return

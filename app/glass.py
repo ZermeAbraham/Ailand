@@ -557,17 +557,16 @@ class LiquidGlassRenderer:
             audio_intensity=audio_intensity,
         )
 
-        # Overlay dinámico de hover sobre cuerpo completo
+        # Overlay dinámico de hover sobre cuerpo completo (brillo neutro suave en modo oscuro)
         if is_compact and self._hover_glow > 0.01:
             clip_path = QPainterPath()
             clip_path.addRoundedRect(rect, radius, radius)
             painter.setClipPath(clip_path)
-            if oled_mix > 0.5:
-                painter.fillRect(rect, QColor(255, 255, 255, int(20 * self._hover_glow)))
+            if oled_mix > 0.5 or theme.is_dark:
+                painter.fillRect(rect, QColor(255, 255, 255, int(18 * self._hover_glow)))
             else:
                 acc = QColor(theme.accent)
-                alpha = int((48 if theme.is_translucent else 40) * self._hover_glow)
-                acc.setAlpha(alpha)
+                acc.setAlpha(int(24 * self._hover_glow))
                 painter.fillRect(rect, acc)
             painter.setClipping(False)
 

@@ -160,25 +160,59 @@ def _find_cover_art(steam_root: Path, appid: str) -> str:
     cache_dir = steam_root / "appcache" / "librarycache"
     if not cache_dir.exists():
         return ""
+    priority_names = (
+        "library_600x900_2x.jpg",
+        "library_600x900.jpg",
+        "library_capsule_2x.jpg",
+        "library_capsule.jpg",
+        "header.jpg",
+        "library_hero.jpg",
+    )
     app_dir = cache_dir / appid
     if app_dir.is_dir():
-        for name in ("library_600x900.jpg", "library_capsule.jpg", "header.jpg"):
-            cand = app_dir / name
-            if cand.is_file():
-                return str(cand)
-        # Buscar en subcarpetas por hash de Steam nuevo
+        search_dirs = [app_dir]
         try:
             for child in app_dir.iterdir():
                 if child.is_dir():
-                    for name in ("library_600x900.jpg", "header.jpg"):
-                        c = child / name
-                        if c.is_file():
-                            return str(c)
-                elif child.suffix.lower() in (".jpg", ".png") and "blur" not in child.name.lower():
-                    return str(child)
+                    search_dirs.append(child)
         except OSError:
             pass
-    for legacy in (f"{appid}_library_600x900.jpg", f"{appid}_header.jpg"):
+        # Prioridad estricta por calidad/formato en raíz y subcarpetas hash de Steam
+        for name in priority_names:
+            for sdir in search_dirs:
+                cand = sdir / name
+                if cand.is_file():
+                    return str(cand)
+        # Fallback: elegir la imagen más grande que no sea blur/logo/icon
+        best_path = ""
+        best_size = 0
+        for sdir in search_dirs:
+            try:
+                for item in sdir.iterdir():
+                    if not item.is_file():
+                        continue
+                    low_name = item.name.lower()
+                    if item.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                        continue
+                    if any(tok in low_name for tok in ("blur", "logo", "icon")):
+                        continue
+                    try:
+                        sz = item.stat().st_size
+                    except OSError:
+                        continue
+                    if sz > best_size:
+                        best_size = sz
+                        best_path = str(item)
+            except OSError:
+                continue
+        if best_path:
+            return best_path
+    for legacy in (
+        f"{appid}_library_600x900_2x.jpg",
+        f"{appid}_library_600x900.jpg",
+        f"{appid}_library_capsule.jpg",
+        f"{appid}_header.jpg",
+    ):
         cand = cache_dir / legacy
         if cand.is_file():
             return str(cand)

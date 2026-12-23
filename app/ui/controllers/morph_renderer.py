@@ -69,6 +69,10 @@ from app.config import (
     WINDOW_SHADOW_MARGIN,
 )
 from app.themes import ThemeSpec
+from app.ui.app_launch_renderer import (
+    compute_app_launch_frame,
+    paint_app_launch_pill,
+)
 from app.ui.compact_pill import (
     paint_compact_pill_content,
     paint_fullscreen_micro,
@@ -452,7 +456,15 @@ class MorphRenderer(QObject):
     def expand(self, tab_id: Optional[str] = None) -> None:
         w = self._win
         if w._paused_for_game:
-            return
+            # Auto-recuperación si la isla quedó visible tras cerrarse el juego sin limpiar estado
+            if w.isVisible() and not w.sys_monitor.is_active_game_process_alive(w.gaming.active_game_pid):
+                w._paused_for_game = False
+                w._gaming_mode_active = False
+                w.gaming.sync_gaming_opacity()
+            else:
+                return
+        w._hover_glow_anim.stop()
+        w._glass.set_hover_glow(0.0)
         if w._gamer_hub_mode and tab_id is None and w._state != "expanded":
             w.open_game_bar()
             return
@@ -482,6 +494,7 @@ class MorphRenderer(QObject):
 
         hwnd_rect, target_pill = self.window_geometry_for_state("expanded")
         start_rect = QRectF(self.current_rect)
+        w.app_launch.cancel(restore_compact=False)
         self.morph_anim.stop()
         w._state = "expanded"
         self.morph_kind = "expand"
@@ -511,6 +524,9 @@ class MorphRenderer(QObject):
         if w._state in ("compact", "orb", "fullscreen_micro") and self.morph_anim.state() != QPropertyAnimation.State.Running:
             return
         self.last_collapse_mono = time.monotonic()
+        w.app_launch.cancel(restore_compact=False)
+        w._hover_glow_anim.stop()
+        w._glass.set_hover_glow(0.0)
         w._hotkey_guard = False
         self.compact_resizing = False
         self.stop_active_fade()
@@ -570,6 +586,9 @@ class MorphRenderer(QObject):
         if w._state == "orb" and self.morph_anim.state() != QVariantAnimation.State.Running:
             return
         self.stop_active_fade()
+        w.app_launch.cancel(restore_compact=False)
+        w._hover_glow_anim.stop()
+        w._glass.set_hover_glow(0.0)
         self.morph_anim.stop()
         self.compact_resizing = False
         w._hover_timer.stop()
@@ -634,6 +653,46 @@ class MorphRenderer(QObject):
         else:
             self.enter_orb_mode()
 
+    def _finish_enter_fullscreen_micro(self) -> None:
+        w = self._win
+        if w._shutdown_done or w._paused_for_game or w._gaming_mode_active:
+            return
+        if self.pre_fs_state is None:
+            self.pre_fs_state = "compact"
+        visible_w = next(
+            (
+                child
+                for child in (
+                    w._quick_ask_widget,
+                    w._game_bar_widget,
+                    w._vram_alert_widget,
+                    w._minimal_hub,
+                    w._hub_container,
+                )
+                if child is not None and child.isVisible()
+            ),
+            None,
+        )
+        self.capture_collapse_snapshot(visible_w)
+        self.hide_all_child_widgets()
+        w._hover_timer.stop()
+        w._leave_watch_timer.stop()
+        w._telemetry_timer.stop()
+
+        hwnd_rect, target_pill = self.window_geometry_for_state("fullscreen_micro")
+        start_rect = QRectF(self.current_rect) if self.current_rect.width() > 0 else QRectF(target_pill)
+        self.morph_anim.stop()
+        self.compact_resizing = False
+        w._state = "fullscreen_micro"
+        self.morph_kind = "to_micro"
+        self.raw_morph_progress = 0.0
+        self.overlap_fade_started = False
+        self.update_snow_state()
+        w._update_pulse_rate()
+        self.atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
+        self.start_morph(ANIM_MICRO_ENTER_MS, QEasingCurve.Type.OutCubic)
+        w.update()
+
     def on_fullscreen_changed(self, is_fs: bool) -> None:
         w = self._win
         if (
@@ -646,43 +705,46 @@ class MorphRenderer(QObject):
         if is_fs:
             if self.pre_fs_state is None:
                 self.pre_fs_state = w._state if w._state in ("compact", "orb") else "compact"
+            if w._state == "app_launch" and w.app_launch.active_event is not None:
+                if w._fullscreen_behavior == "hide":
+                    w.app_launch.upgrade_active_game_exit("crt_hide", on_complete=w.hide)
+                    return
+                if w._fullscreen_behavior == "micro":
+                    _hw, micro_rect = self.window_geometry_for_state("fullscreen_micro")
+                    w.app_launch.upgrade_active_game_exit(
+                        "micro",
+                        target_rect=micro_rect,
+                        on_complete=self._finish_enter_fullscreen_micro,
+                    )
+                    return
+            if w._state == "compact" and w.app_launch.animations_enabled and w._fullscreen_behavior in ("hide", "micro"):
+                from app.services.app_launch_service import read_foreground_app_info
+
+                fg_exe, fg_path, fg_title = read_foreground_app_info(int(w.winId()))
+                if fg_exe:
+                    if w._fullscreen_behavior == "hide":
+                        if w.app_launch.trigger_for_fullscreen(
+                            fg_exe, fg_path, fg_title, exit_mode="crt_hide", on_complete=w.hide
+                        ):
+                            return
+                    else:
+                        _hw, micro_rect = self.window_geometry_for_state("fullscreen_micro")
+                        if w.app_launch.trigger_for_fullscreen(
+                            fg_exe,
+                            fg_path,
+                            fg_title,
+                            exit_mode="micro",
+                            target_rect=micro_rect,
+                            on_complete=self._finish_enter_fullscreen_micro,
+                        ):
+                            return
             if w._fullscreen_behavior == "hide":
                 w.hide()
             elif w._fullscreen_behavior == "micro":
-                visible_w = next(
-                    (
-                        child
-                        for child in (
-                            w._quick_ask_widget,
-                            w._game_bar_widget,
-                            w._vram_alert_widget,
-                            w._minimal_hub,
-                            w._hub_container,
-                        )
-                        if child is not None and child.isVisible()
-                    ),
-                    None,
-                )
-                self.capture_collapse_snapshot(visible_w)
-                self.hide_all_child_widgets()
-                w._hover_timer.stop()
-                w._leave_watch_timer.stop()
-                w._telemetry_timer.stop()
-
-                hwnd_rect, target_pill = self.window_geometry_for_state("fullscreen_micro")
-                start_rect = QRectF(self.current_rect) if self.current_rect.width() > 0 else QRectF(target_pill)
-                self.morph_anim.stop()
-                self.compact_resizing = False
-                w._state = "fullscreen_micro"
-                self.morph_kind = "to_micro"
-                self.raw_morph_progress = 0.0
-                self.overlap_fade_started = False
-                self.update_snow_state()
-                w._update_pulse_rate()
-                self.atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
-                self.start_morph(ANIM_MICRO_ENTER_MS, QEasingCurve.Type.OutCubic)
-                w.update()
+                self._finish_enter_fullscreen_micro()
         else:
+            if w._state == "app_launch" and w.app_launch.exit_mode in ("crt_hide", "micro"):
+                w.app_launch.cancel(restore_compact=True)
             restore = self.pre_fs_state or "compact"
             self.pre_fs_state = None
             if not w.isVisible():
@@ -914,7 +976,11 @@ class MorphRenderer(QObject):
         w = self._win
         p = QPainter(w)
         try:
-            anim_running = self.morph_anim.state() == QPropertyAnimation.State.Running or bool(self.morph_kind)
+            anim_running = (
+                self.morph_anim.state() == QPropertyAnimation.State.Running
+                or bool(self.morph_kind)
+                or w._state == "app_launch"
+            )
             # Limpiar explícitamente el backing store alfa para impedir ghosting/estelas en morph
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
             if (
@@ -1242,6 +1308,63 @@ class MorphRenderer(QObject):
 
         if w._state == "fullscreen_micro" and not is_animating:
             paint_fullscreen_micro(p, self.current_rect, w._theme)
+            return
+
+        if w._state == "app_launch" and w.app_launch.active_event is not None:
+            frame = compute_app_launch_frame(
+                progress=w.app_launch.progress,
+                mode=w.app_launch.active_event.mode,
+                return_style=w.app_launch.return_style,
+                start_rect=w.app_launch.start_rect,
+                badge_rect=w.app_launch.badge_rect,
+                expanded_rect=w.app_launch.expanded_rect,
+                end_rect=w.app_launch.end_rect,
+                exit_mode=w.app_launch.exit_mode,
+            )
+            if frame.get("show_normal_content") and float(frame.get("normal_opacity", 0.0)) > 0.01:
+                pomo_prog_l = (
+                    (w.pomodoro.remaining_sec / w.pomodoro.total_sec)
+                    if w.pomodoro.total_sec > 0
+                    else 0.0
+                )
+                wave_cols_l = w._glass.aura_colors()
+                shelf_cnt_l = len(w.shelf_ocr.items) if w._modules["shelf"] else 0
+                n_rect: QRectF = frame["draw_rect"]  # type: ignore[assignment]
+                n_rad = min(n_rect.height() * 0.5, 22.0)
+                n_sx = float(frame.get("scale_x", 1.0))
+                n_sy = float(frame.get("scale_y", 1.0))
+                n_op = max(0.0, min(1.0, float(frame.get("normal_opacity", 1.0))))
+                p.save()
+                p.setOpacity(n_op)
+                if abs(n_sx - 1.0) > 0.002 or abs(n_sy - 1.0) > 0.002:
+                    nc = n_rect.center()
+                    p.translate(nc)
+                    p.scale(n_sx, n_sy)
+                    p.translate(-nc)
+                w._glass.paint_island_shell(
+                    painter=p,
+                    rect=n_rect,
+                    radius=n_rad,
+                    theme=pill_theme,
+                    is_compact=True,
+                    glass_opacity=w._glass_opacity / 100.0,
+                    aura_strength=1.0,
+                    oled_mix=1.0 if self.is_lyric_compact_active() else 0.0,
+                    gaming_oled=False,
+                    audio_intensity=w._music_aura_intensity / 100.0,
+                )
+                self.paint_compact_contents(
+                    p, n_rect, pill_theme, pomo_prog_l, wave_cols_l, shelf_cnt_l, 1.0, n_rad
+                )
+                p.restore()
+            paint_app_launch_pill(
+                p,
+                frame,
+                w.app_launch.active_event,
+                pill_theme,
+                w._font_scale,
+                icon_pixmap=w.app_launch.preloaded_icon,
+            )
             return
 
         draw_rect = self.current_rect

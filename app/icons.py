@@ -568,6 +568,75 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
         p.drawLine(QPointF(s * 0.84, s * 0.56), QPointF(s * 0.74, s * 0.66))
         p.drawLine(QPointF(s * 0.20, s * 0.22), QPointF(s * 0.80, s * 0.80))
 
+    elif name == "discord":
+        p.setPen(Qt.PenStyle.NoPen)
+        body = QPainterPath()
+        body.moveTo(s * 0.28, s * 0.24)
+        body.quadTo(s * 0.50, s * 0.20, s * 0.72, s * 0.24)
+        body.cubicTo(s * 0.82, s * 0.36, s * 0.86, s * 0.56, s * 0.82, s * 0.74)
+        body.quadTo(s * 0.72, s * 0.82, s * 0.62, s * 0.80)
+        body.lineTo(s * 0.57, s * 0.73)
+        body.quadTo(s * 0.50, s * 0.75, s * 0.43, s * 0.73)
+        body.lineTo(s * 0.38, s * 0.80)
+        body.quadTo(s * 0.28, s * 0.82, s * 0.18, s * 0.74)
+        body.cubicTo(s * 0.14, s * 0.56, s * 0.18, s * 0.36, s * 0.28, s * 0.24)
+        body.closeSubpath()
+        eyes = QPainterPath()
+        eyes.addEllipse(QPointF(s * 0.38, s * 0.53), s * 0.085, s * 0.095)
+        eyes.addEllipse(QPointF(s * 0.62, s * 0.53), s * 0.085, s * 0.095)
+        p.setBrush(col)
+        p.drawPath(body.subtracted(eyes))
+
+    elif name == "steam":
+        p.setPen(QPen(col, max(1.4, s * 0.085), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QRectF(s * 0.12, s * 0.12, s * 0.76, s * 0.76))
+        p.drawEllipse(QPointF(s * 0.62, s * 0.40), s * 0.14, s * 0.14)
+        p.drawEllipse(QPointF(s * 0.38, s * 0.65), s * 0.10, s * 0.10)
+        p.drawLine(QPointF(s * 0.16, s * 0.54), QPointF(s * 0.31, s * 0.62))
+        p.drawLine(QPointF(s * 0.46, s * 0.59), QPointF(s * 0.55, s * 0.50))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(QPointF(s * 0.62, s * 0.40), s * 0.06, s * 0.06)
+
+    elif name == "epic":
+        shield = QPainterPath()
+        shield.moveTo(s * 0.22, s * 0.16)
+        shield.lineTo(s * 0.78, s * 0.16)
+        shield.lineTo(s * 0.78, s * 0.64)
+        shield.lineTo(s * 0.50, s * 0.86)
+        shield.lineTo(s * 0.22, s * 0.64)
+        shield.closeSubpath()
+        p.drawPath(shield)
+        p.drawLine(QPointF(s * 0.36, s * 0.34), QPointF(s * 0.64, s * 0.34))
+        p.drawLine(QPointF(s * 0.36, s * 0.34), QPointF(s * 0.36, s * 0.60))
+        p.drawLine(QPointF(s * 0.36, s * 0.47), QPointF(s * 0.58, s * 0.47))
+        p.drawLine(QPointF(s * 0.36, s * 0.60), QPointF(s * 0.64, s * 0.60))
+
+    elif name == "youtube":
+        p.setPen(Qt.PenStyle.NoPen)
+        pill = QPainterPath()
+        pill.addRoundedRect(QRectF(s * 0.12, s * 0.24, s * 0.76, s * 0.52), s * 0.16, s * 0.16)
+        tri = QPainterPath()
+        tri.moveTo(s * 0.43, s * 0.38)
+        tri.lineTo(s * 0.65, s * 0.50)
+        tri.lineTo(s * 0.43, s * 0.62)
+        tri.closeSubpath()
+        p.setBrush(col)
+        p.drawPath(pill.subtracted(tri))
+
+    elif name == "obs":
+        p.drawEllipse(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68))
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        for deg in (90, 210, 330):
+            rad = math.radians(deg)
+            p.drawEllipse(
+                QPointF(s * 0.50 + math.cos(rad) * s * 0.15, s * 0.50 - math.sin(rad) * s * 0.15),
+                s * 0.11,
+                s * 0.11,
+            )
+
     p.end()
     return px
 
@@ -734,3 +803,41 @@ def wmo_to_spanish(code: int) -> str:
         99: "Tormenta fuerte",
     }
     return mapping.get(code, "Variable")
+
+
+_EXE_ICON_PROVIDER = None
+
+
+@functools.lru_cache(maxsize=24)
+def extract_exe_icon_pixmap(exe_path: str, size: int = 24) -> QPixmap:
+    """Extrae y cachea el icono nativo de un ejecutable (máx 24 entradas en RAM, sin fugas GDI)."""
+    clean = (exe_path or "").strip()
+    if not clean:
+        return QPixmap()
+    try:
+        from pathlib import Path
+        from PySide6.QtCore import QFileInfo
+        from PySide6.QtWidgets import QFileIconProvider
+
+        if not Path(clean).exists():
+            return QPixmap()
+        global _EXE_ICON_PROVIDER
+        if _EXE_ICON_PROVIDER is None:
+            _EXE_ICON_PROVIDER = QFileIconProvider()
+        icon = _EXE_ICON_PROVIDER.icon(QFileInfo(clean))
+        if icon.isNull():
+            return QPixmap()
+        dpr = 2
+        px = icon.pixmap(size * dpr, size * dpr)
+        if px.isNull():
+            return QPixmap()
+        px = px.scaled(
+            size * dpr,
+            size * dpr,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        px.setDevicePixelRatio(dpr)
+        return px
+    except Exception:
+        return QPixmap()

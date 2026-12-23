@@ -631,6 +631,8 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         assert island._state == "compact" and island.geometry() == full_stage_geom
 
         # Animación al entrar y salir de pantalla completa (micro-barra)
+        prev_al = island._app_launch_animations
+        island.set_app_launch_animations(False)
         island._on_fullscreen_changed(True)
         assert island._state == "fullscreen_micro" and island._morph_kind == "to_micro"
         _wait_morph(island)
@@ -639,6 +641,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         island._on_fullscreen_changed(False)
         assert island._state == "compact" and island._morph_kind == "from_micro"
         _wait_morph(island)
+        island.set_app_launch_animations(prev_al)
 
         # 3) Píldora Rápida Ctrl+Alt+Espacio (compacta, conversor y respuesta streaming sin aplastamiento ni resize)
         island.open_gemini_quick()
@@ -1040,8 +1043,11 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
         assert not island._compact_pulse_timer.isActive(), "En reposo compacto el timer de pulso debe detenerse"
         assert not island.media._ui_tick.isActive(), "Sin música _ui_tick debe detenerse"
 
-        # Validar Modo Juego real (suspensión total de timers secundarios)
+        # Validar Modo Juego real (animación CRT-hide -> suspensión total de timers secundarios)
         island._on_heavy_game_changed(True, "cs2.exe")
+        if island._state == "app_launch":
+            island.app_launch.anim.stop()
+            island.app_launch._on_finished()
         assert island._paused_for_game
         assert not island._compact_pulse_timer.isActive()
         assert not island._minute_timer.isActive()
@@ -1517,6 +1523,9 @@ def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
         # Activar gaming_mode y simular juego borderless: debe pausar y ocultar la isla igualmente
         island._on_gaming_mode_changed(True, "Ryujinx")
         island._on_heavy_game_changed(True, "ryujinx.exe")
+        if island._state == "app_launch":
+            island.app_launch.anim.stop()
+            island.app_launch._on_finished()
         assert island._paused_for_game
         assert not island.isVisible()
 
@@ -2967,7 +2976,7 @@ def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
     from app.ui.island_window import IslandWindow
     from modules.gamepad_monitor import _XINPUT_GAMEPAD, _parse_xinput_state, parse_dualsense_report
 
-    assert APP_VERSION == "4.6.0"
+    assert APP_VERSION == "4.6.1"
     assert (MINIMAL_HUB_W, MINIMAL_HUB_H) == (524, 188)
     assert (GAME_BAR_W, GAME_BAR_H) == (740, 348)
     assert len(THEMES) == 6

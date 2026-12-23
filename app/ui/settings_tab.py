@@ -332,6 +332,11 @@ class SettingsTab(QWidget):
         on_contextual_mode: Optional[Callable[[bool], None]] = None,
         contextual_suggestions: bool = True,
         on_contextual_suggestions: Optional[Callable[[bool], None]] = None,
+        app_launch_animations: bool = True,
+        on_app_launch_animations: Optional[Callable[[bool], None]] = None,
+        app_launch_return_style: str = "crt",
+        on_app_launch_return_style: Optional[Callable[[str], None]] = None,
+        on_preview_app_launch: Optional[Callable[[str], None]] = None,
         discord_service=None,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -381,6 +386,13 @@ class SettingsTab(QWidget):
         self._on_contextual_mode = on_contextual_mode
         self._contextual_suggestions = bool(contextual_suggestions)
         self._on_contextual_suggestions = on_contextual_suggestions
+        self._app_launch_animations = bool(app_launch_animations)
+        self._on_app_launch_animations = on_app_launch_animations
+        self._app_launch_return_style = (
+            "smooth" if str(app_launch_return_style).strip().lower() == "smooth" else "crt"
+        )
+        self._on_app_launch_return_style = on_app_launch_return_style
+        self._on_preview_app_launch = on_preview_app_launch
         self._discord_service = discord_service
         self._otp_imap_config: dict = dict(otp_imap_config or {})
         self._on_otp_imap_changed = on_otp_imap_changed
@@ -811,6 +823,38 @@ class SettingsTab(QWidget):
 
         self._snow_sw = self._make_switch(snow_effect, on_snow_effect)
         g_fx.add_row("Efecto nieve en panel abierto", self._snow_sw, "Desactivado = 0% CPU extra")
+
+        self._app_launch_sw = self._make_switch(
+            self._app_launch_animations,
+            lambda v: self._on_app_launch_animations(v) if self._on_app_launch_animations else None,
+        )
+        g_fx.add_row(
+            "Animaciones al abrir aplicaciones y juegos",
+            self._app_launch_sw,
+            "Pulso breve en apps ligeras; giro y píldora en apps pesadas/juegos (0% CPU en reposo)",
+        )
+
+        lr_box = QWidget()
+        lrl = QHBoxLayout(lr_box)
+        lrl.setContentsMargins(0, 0, 0, 0)
+        lrl.setSpacing(8)
+        self._app_launch_ret_seg = self._make_seg(
+            [("crt", "TV CRT"), ("smooth", "Suave")],
+            self._app_launch_return_style,
+            lambda v: self._on_app_launch_return_style(str(v)) if self._on_app_launch_return_style else None,
+        )
+        lrl.addWidget(self._app_launch_ret_seg)
+        if self._on_preview_app_launch is not None:
+            self.btn_test_app_launch = QPushButton("Probar")
+            self.btn_test_app_launch.setObjectName("ChipBtn")
+            self.btn_test_app_launch.setToolTip("Probar animación de apertura de Discord en la isla")
+            self.btn_test_app_launch.clicked.connect(lambda: self._on_preview_app_launch("discord"))
+            lrl.addWidget(self.btn_test_app_launch)
+        g_fx.add_row(
+            "Cierre de animación de apertura",
+            lr_box,
+            "TV CRT apaga con línea fosforescente (juegos/fullscreen se quedan ocultos)",
+        )
 
         op_box = QWidget()
         op_lay = QHBoxLayout(op_box)
@@ -1316,6 +1360,46 @@ class SettingsTab(QWidget):
             "Preguntar si colgar al cerrar juego",
             self._discord_exit_sw,
             "Al cerrar el juego pregunta [Colgar] / [Quedarme] si sigues en llamada",
+        )
+
+        from app.services.discord_service import (
+            is_discord_windows_startup_enabled,
+            set_discord_windows_startup_enabled,
+        )
+
+        def _toggle_discord_only_from_ailand(only_from_ailand: bool) -> None:
+            ok = set_discord_windows_startup_enabled(not bool(only_from_ailand))
+            if not ok:
+                self._discord_no_autostart_sw.blockSignals(True)
+                self._discord_no_autostart_sw.setChecked(not bool(only_from_ailand))
+                self._discord_no_autostart_sw.blockSignals(False)
+                self._on_toast("Discord", "No se pudo actualizar el inicio automático en Windows.")
+                return
+            msg = (
+                "Discord ya no iniciará con Windows (ábrelo desde Ailand)."
+                if only_from_ailand
+                else "Inicio automático de Discord restaurado."
+            )
+            self._on_toast("Discord", msg)
+
+        self._discord_no_autostart_sw = self._make_switch(
+            not is_discord_windows_startup_enabled(),
+            _toggle_discord_only_from_ailand,
+        )
+        gd.add_row(
+            "Abrir Discord solo desde Ailand",
+            self._discord_no_autostart_sw,
+            "Desactiva el inicio automático de Discord con Windows para no tenerlo en segundo plano",
+        )
+
+        self._discord_close_after_sw = self._make_switch(
+            bool(cfg.get("close_after_call", False)),
+            lambda v: self._discord_service.save_config(close_after_call=bool(v)),
+        )
+        gd.add_row(
+            "Cerrar Discord al colgar (si lo abrió Ailand)",
+            self._discord_close_after_sw,
+            "Al desconectarte de voz, cierra Discord automáticamente para liberar RAM",
         )
 
         self.discord_status_lbl = QLabel(

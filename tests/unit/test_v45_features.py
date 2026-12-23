@@ -122,9 +122,13 @@ class V45FeaturesTests(unittest.TestCase):
                 m_launch.assert_called_once()
                 self.assertTrue(any("Abriendo Discord" in msg for _, msg in events))
                 self.assertTrue(any(ok and "Conectado" in msg for ok, msg in events))
-                fake_client.command.assert_called_with(
-                    "SELECT_VOICE_CHANNEL", {"channel_id": "999888777", "force": True}
+                called_args, called_kwargs = fake_client.command.call_args
+                self.assertEqual(
+                    called_args,
+                    ("SELECT_VOICE_CHANNEL", {"channel_id": "999888777", "force": True}),
                 )
+                self.assertIn("timeout_sec", called_kwargs)
+                self.assertIn("cancel_event", called_kwargs)
         finally:
             svc.shutdown()
             st.close()
@@ -249,6 +253,10 @@ class V45FeaturesTests(unittest.TestCase):
                     ask_on_game_exit=True,
                 )
                 isl._on_heavy_game_changed(True, "cs2.exe")
+                if isl._state == "app_launch":
+                    self.assertEqual(isl.app_launch.exit_mode, "discord_handoff")
+                    isl.app_launch.anim.stop()
+                    isl.app_launch._on_finished()
                 self.assertTrue(isl._discord_game_hide_timer.isActive())
                 self.assertEqual(isl._toast_category, "discord")
                 self.assertIn("pordos", isl._toast_title)

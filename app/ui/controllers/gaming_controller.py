@@ -276,8 +276,95 @@ class GamingController(QObject):
             return
         close_launchers_for_game(self.pending_launcher_game, self._win.sys_monitor.active_game_path)
 
+    def finish_game_hide_with_crt(self) -> None:
+        """Cierra la isla con efecto CRT-off rápido (~340ms) antes de suspenderla durante el juego."""
+        w = self._win
+        w.contextual.discord_topmost_timer.stop()
+        w.contextual.discord_game_hide_timer.stop()
+        if w._shutdown_done or not self.auto_gamer_from_game or self.game_mode_action != "suspend_hide":
+            return
+        if w.app_launch.animations_enabled and w.app_launch.return_style == "crt" and w.isVisible():
+            w.app_launch.play_crt_hide_from_current(
+                accent_hex="#5865F2",
+                on_complete=self.finalize_delayed_game_hide,
+            )
+            return
+        self.finalize_delayed_game_hide()
+
+    def on_game_process_exited(self, exe_name: str, pid: int) -> None:
+        """Restaura por completo la isla (opacidad 1.0 y clicable) al cerrarse el proceso del juego."""
+        w = self._win
+        w.discord.cancel_pending_actions()
+        w._discord_game_hide_timer.stop()
+        w.contextual.discord_topmost_timer.stop()
+        w.app_launch.cancel(restore_compact=False)
+
+        self.paused_for_game = False
+        self.game_bar_over_paused_game = False
+        self.auto_gamer_from_game = False
+        self.game_session_started_mono = 0.0
+        self.gaming_mode_active = False
+        self.gamer_hub_mode = self.connected_controller_count > 0
+        self.manual_desktop_override = False
+        self.active_game_name = ""
+        self.active_game_pid = 0
+        w._discord_game_pending_name = ""
+        w._discord_hud_over_paused_game = False
+
+        w.vram_guard.set_active(False)
+        w.context_service.set_suspended(False)
+        w.app_launch.set_suspended(False)
+        w.media.set_game_suspended(False)
+        self.sync_gamer_isolation()
+        w._glass.clear()
+        w._glass.set_album_aura(w._aura_to_p, w._aura_to_s, w._aura_wash, tertiary=w._aura_to_t)
+        w._apply_theme_everywhere()
+        w._schedule_next_minute_tick()
+        if w.home_tab is not None and w.home_tab.isVisible():
+            w.home_tab.update_clock()
+            w.home_tab._clock_timer.start()
+        w.show()
+        if w._state != "toast":
+            w._position_window_for_state(
+                w._state if w._state in ("compact", "orb") else "compact",
+                snap_rect=True,
+            )
+        self.sync_gaming_opacity()
+        w._update_pulse_rate()
+        w.update()
+        w.contextual.on_game_process_exited(exe_name, pid)
+
+    def _start_discord_prompt_or_hide(self, exe_name: str, pretty_name: str, pid: int) -> None:
+        w = self._win
+        if w._shutdown_done or not self.auto_gamer_from_game or self.game_mode_action != "suspend_hide":
+            return
+        if pid > 0 and not w.sys_monitor.is_active_game_process_alive(pid):
+            self.auto_gamer_from_game = False
+            self.game_session_started_mono = 0.0
+            self.gaming_mode_active = False
+            self.gamer_hub_mode = self.connected_controller_count > 0
+            self.active_game_name = ""
+            self.active_game_pid = 0
+            w.vram_guard.set_active(False)
+            w.context_service.set_suspended(False)
+            w.app_launch.set_suspended(False)
+            self.sync_gamer_isolation()
+            w._state = "compact"
+            w._position_window_for_state("compact", snap_rect=True)
+            w._apply_theme_everywhere()
+            w.update()
+            return
+        if not w.contextual.prompt_discord_on_game_start(
+            exe_name,
+            pretty_name,
+            pid=pid,
+            force_over_launch=True,
+        ):
+            self.finish_game_hide_with_crt()
+
     def finalize_delayed_game_hide(self) -> None:
         w = self._win
+        w.contextual.discord_topmost_timer.stop()
         if w._shutdown_done or not self.auto_gamer_from_game:
             return
         if self.game_mode_action != "suspend_hide":
@@ -285,6 +372,8 @@ class GamingController(QObject):
         w._discord_game_pending_name = ""
         self.paused_for_game = True
         self.game_bar_over_paused_game = False
+        w.app_launch.cancel(restore_compact=False)
+        w.app_launch.set_suspended(True)
         w._morph_anim.stop()
         w._toast_timer.stop()
         w._toast_actions = []
@@ -295,7 +384,7 @@ class GamingController(QObject):
         w._telemetry_timer.stop()
         w._update_snow_state()
         w._hide_all_child_widgets()
-        if w._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast"):
+        if w._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast", "app_launch"):
             w._state = "compact"
         w.media.set_game_suspended(True)
         self.sync_gamer_isolation(force_trim=True)
@@ -345,12 +434,40 @@ class GamingController(QObject):
                 self.active_game_pid = int(getattr(w.sys_monitor, "active_game_pid", 0) or 0)
                 w.vram_guard.set_active(True)
                 w.context_service.set_suspended(True)
+                w.app_launch.set_suspended(True)
+
+                needs_discord = w.contextual.should_prompt_discord_for_game(
+                    exe_name,
+                    pretty_name,
+                    pid=self.active_game_pid,
+                )
+                if w.app_launch.animations_enabled:
+                    if needs_discord:
+                        w.app_launch.trigger_for_game(
+                            exe_name,
+                            w.sys_monitor.active_game_path,
+                            pretty_name,
+                            exit_mode="discord_handoff",
+                            on_complete=lambda e=exe_name, pn=pretty_name, gp=self.active_game_pid: (
+                                self._start_discord_prompt_or_hide(e, pn, gp)
+                            ),
+                        )
+                        return
+                    w.app_launch.trigger_for_game(
+                        exe_name,
+                        w.sys_monitor.active_game_path,
+                        pretty_name,
+                        exit_mode="crt_hide",
+                        on_complete=self.finalize_delayed_game_hide,
+                    )
+                    return
 
                 if w.contextual.prompt_discord_on_game_start(exe_name, pretty_name, pid=self.active_game_pid):
                     return
 
                 self.paused_for_game = True
                 self.game_bar_over_paused_game = False
+                w.app_launch.cancel(restore_compact=False)
                 w._morph_anim.stop()
                 w._toast_timer.stop()
                 self.toast_phase_timer.stop()
@@ -360,7 +477,7 @@ class GamingController(QObject):
                 w._telemetry_timer.stop()
                 w._update_snow_state()
                 w._hide_all_child_widgets()
-                if w._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast"):
+                if w._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast", "app_launch"):
                     w._state = "compact"
                 w.media.set_game_suspended(True)
                 self.sync_gamer_isolation(force_trim=True)
@@ -370,14 +487,19 @@ class GamingController(QObject):
                 w.hide()
                 w.telemetry.trim_memory()
         else:
-            w._discord_game_hide_timer.stop()
-            w._discord_hud_over_paused_game = False
-            was_in_delayed_prompt = bool(w._discord_game_pending_name)
-            pending_prev_game = w._discord_game_pending_name
-            w._discord_game_pending_name = ""
             last_pid = int(self.active_game_pid or 0)
             game_still_alive = last_pid > 0 and w.sys_monitor.is_active_game_process_alive(last_pid)
-            if was_in_delayed_prompt and not self.paused_for_game:
+            was_in_delayed_prompt = bool(w._discord_game_pending_name)
+            # Evita cancelar la animación de juego o el aviso de Discord por parpadeo de foco (ej. CS2)
+            if (was_in_delayed_prompt or w.app_launch.is_game_launch_active) and game_still_alive:
+                return
+            w._discord_game_hide_timer.stop()
+            w.contextual.discord_topmost_timer.stop()
+            w._discord_hud_over_paused_game = False
+            pending_prev_game = w._discord_game_pending_name
+            w._discord_game_pending_name = ""
+            if (was_in_delayed_prompt or w.app_launch.is_game_launch_active) and not self.paused_for_game:
+                w.app_launch.cancel(restore_compact=True)
                 self.auto_gamer_from_game = False
                 self.game_session_started_mono = 0.0
                 self.gaming_mode_active = False
@@ -387,6 +509,7 @@ class GamingController(QObject):
                     self.active_game_pid = 0
                 w.vram_guard.set_active(False)
                 w.context_service.set_suspended(False)
+                w.app_launch.set_suspended(False)
                 self.sync_gamer_isolation()
                 w._glass.clear()
                 w._glass.set_album_aura(w._aura_to_p, w._aura_to_s, w._aura_wash, tertiary=w._aura_to_t)
@@ -423,16 +546,27 @@ class GamingController(QObject):
                 prev_game = self.active_game_name
                 self.paused_for_game = False
                 self.game_bar_over_paused_game = False
-                if self.auto_gamer_from_game:
-                    self.auto_gamer_from_game = False
-                    self.game_session_started_mono = 0.0
-                    self.gaming_mode_active = False
-                    self.gamer_hub_mode = self.connected_controller_count > 0
-                    self.active_game_name = ""
-                    if not game_still_alive:
-                        self.active_game_pid = 0
+                self.gaming_mode_active = False
+                if game_still_alive:
+                    # Alt+Tab con el juego vivo: mantener modo Gamer al abrir la isla, pero opacidad 1.0
+                    self.gamer_hub_mode = not self.manual_desktop_override
                     w.vram_guard.set_active(False)
                     w.context_service.set_suspended(False)
+                    w.app_launch.set_suspended(False)
+                    w._glass.clear()
+                    w._glass.set_album_aura(w._aura_to_p, w._aura_to_s, w._aura_wash, tertiary=w._aura_to_t)
+                    w._apply_theme_everywhere()
+                elif self.auto_gamer_from_game:
+                    w.discord.cancel_pending_actions()
+                    self.auto_gamer_from_game = False
+                    self.game_session_started_mono = 0.0
+                    self.gamer_hub_mode = self.connected_controller_count > 0
+                    self.manual_desktop_override = False
+                    self.active_game_name = ""
+                    self.active_game_pid = 0
+                    w.vram_guard.set_active(False)
+                    w.context_service.set_suspended(False)
+                    w.app_launch.set_suspended(False)
                     w._glass.clear()
                     w._glass.set_album_aura(w._aura_to_p, w._aura_to_s, w._aura_wash, tertiary=w._aura_to_t)
                     w._apply_theme_everywhere()
@@ -443,10 +577,11 @@ class GamingController(QObject):
                     w.home_tab.update_clock()
                     w.home_tab._clock_timer.start()
                 w.show()
-                w._position_window_for_state(
-                    w._state if w._state in ("compact", "orb") else "compact",
-                    snap_rect=True,
-                )
+                if w._state != "toast":
+                    w._position_window_for_state(
+                        w._state if w._state in ("compact", "orb") else "compact",
+                        snap_rect=True,
+                    )
                 self.sync_gaming_opacity()
                 w._update_pulse_rate()
                 w.update()
@@ -472,7 +607,10 @@ class GamingController(QObject):
 
     def sync_gaming_opacity(self) -> None:
         w = self._win
-        if self.gaming_mode_active:
+        if w._state in ("app_launch", "toast"):
+            # Nunca atenuar animaciones de apertura ni toasts activos (ej. aviso de Discord sobre CS2)
+            target = 1.0
+        elif self.gaming_mode_active:
             target = 0.94 if w._state in ("game_bar", "vram_alert") else OLED_GAMING_OPACITY
         elif w._state in ("game_bar", "vram_alert") or w._theme_id == "oled_dynamic":
             # En Modo Gaming / OLED Dinámico mantenemos opacidad 1.0 para negro puro #000000 sin coste extra
@@ -582,6 +720,7 @@ class GamingController(QObject):
             w.download_monitor.set_game_suspended(True)
             w.clipboard.set_suspended(True)
             w.context_service.set_suspended(True)
+            w.app_launch.set_suspended(in_real_game)
             w.audio_meter.release()
             if defer_trim:
                 QTimer.singleShot(320, self, _do_trim)
@@ -595,11 +734,13 @@ class GamingController(QObject):
             w.download_monitor.set_game_suspended(False)
             w.clipboard.set_suspended(not w._modules.get("clipboard", True))
             w.context_service.set_suspended(False)
+            w.app_launch.set_suspended(False)
             w._schedule_next_minute_tick()
             w._update_pulse_rate()
         elif want and force_trim:
             w.notifications.set_game_suspended(in_real_game)
             w.otp_reader.set_suspended(in_real_game)
+            w.app_launch.set_suspended(in_real_game)
             if defer_trim:
                 QTimer.singleShot(320, self, _do_trim)
             else:

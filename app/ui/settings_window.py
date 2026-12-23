@@ -242,6 +242,11 @@ class SettingsWindow(QWidget):
         on_contextual_mode: Optional[Callable[[bool], None]] = None,
         contextual_suggestions: bool = True,
         on_contextual_suggestions: Optional[Callable[[bool], None]] = None,
+        app_launch_animations: bool = True,
+        on_app_launch_animations: Optional[Callable[[bool], None]] = None,
+        app_launch_return_style: str = "crt",
+        on_app_launch_return_style: Optional[Callable[[str], None]] = None,
+        on_preview_app_launch: Optional[Callable[[str], None]] = None,
         discord_service=None,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -336,6 +341,11 @@ class SettingsWindow(QWidget):
             on_contextual_mode=on_contextual_mode,
             contextual_suggestions=contextual_suggestions,
             on_contextual_suggestions=on_contextual_suggestions,
+            app_launch_animations=app_launch_animations,
+            on_app_launch_animations=on_app_launch_animations,
+            app_launch_return_style=app_launch_return_style,
+            on_app_launch_return_style=on_app_launch_return_style,
+            on_preview_app_launch=on_preview_app_launch,
             discord_service=discord_service,
             parent=self,
         )

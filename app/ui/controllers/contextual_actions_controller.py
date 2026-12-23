@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -28,6 +29,33 @@ log = logging.getLogger("ailand.contextual")
 _IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
 _ARCHIVE_EXTS: frozenset[str] = frozenset({".rar", ".7z", ".tar", ".gz"})
 _INSTALLER_EXTS: frozenset[str] = frozenset({".exe", ".msi", ".msix"})
+
+
+@dataclass
+class _DeferredToast:
+    title: str
+    subtitle: str
+    duration_ms: int
+    category: str
+    badge_text: str
+    actions: list[ToastAction]
+    on_dismiss: Optional[Callable[[], None]]
+    priority: int
+
+
+def _toast_priority(category: str, has_actions: bool) -> int:
+    cat = (category or "info").strip().lower()
+    if cat == "otp":
+        return 100
+    if cat == "vram":
+        return 90
+    if cat == "discord" and has_actions:
+        return 70
+    if has_actions:
+        return 50
+    if cat in ("gamer", "gamepad", "display"):
+        return 35
+    return 10
 
 
 class ContextualActionsController(QObject):
@@ -68,6 +96,8 @@ class ContextualActionsController(QObject):
         self.toast_hover_paused: bool = False
         self.toast_started_mono: float = 0.0
         self.toast_duration_ms: int = 2800
+        self._discord_hud_active: bool = False
+        self._deferred_toast: Optional[_DeferredToast] = None
 
         self.bg_cancel_event = threading.Event()
         self.bg_threads: list[threading.Thread] = []
@@ -88,7 +118,64 @@ class ContextualActionsController(QObject):
         self.discord_game_hide_timer = QTimer(self)
         self.discord_game_hide_timer.setSingleShot(True)
         self.discord_game_hide_timer.setInterval(10_000)
-        self.discord_game_hide_timer.timeout.connect(window._finalize_delayed_game_hide)
+        self.discord_game_hide_timer.timeout.connect(self._on_discord_game_hide_timeout)
+
+        self.discord_topmost_timer = QTimer(self)
+        self.discord_topmost_timer.setInterval(350)
+        self.discord_topmost_timer.timeout.connect(self._reassert_discord_prompt_topmost)
+
+    def _on_discord_game_hide_timeout(self) -> None:
+        self.discord_topmost_timer.stop()
+        self._win.gaming.finish_game_hide_with_crt()
+
+    def _reassert_discord_prompt_topmost(self) -> None:
+        w = self._win
+        if w._shutdown_done or not self.discord_game_pending_name:
+            self.discord_topmost_timer.stop()
+            return
+        if w.isVisible():
+            w._raise_topmost()
+
+    def stash_current_toast_as_deferred(self) -> None:
+        """Guarda el toast accionable actual en la ranura única diferida al interrumpirlo por App Launch."""
+        w = self._win
+        if w._state != "toast" or not self.toast_actions:
+            return
+        rem = self.toast_timer.remainingTime() if self.toast_timer.isActive() else self.toast_paused_remaining_ms
+        if rem <= 400:
+            rem = max(2500, self.toast_duration_ms)
+        prio = _toast_priority(self.toast_category, True)
+        if self._deferred_toast is None or prio >= self._deferred_toast.priority:
+            self._deferred_toast = _DeferredToast(
+                title=self.toast_title,
+                subtitle=self.toast_subtitle,
+                duration_ms=int(rem),
+                category=self.toast_category,
+                badge_text=self.toast_badge,
+                actions=list(self.toast_actions),
+                on_dismiss=self.toast_dismiss_cb,
+                priority=prio,
+            )
+
+    def flush_deferred_toast(self) -> bool:
+        """Muestra la única notificación diferida pendiente cuando la isla vuelve a estar libre."""
+        w = self._win
+        pending = self._deferred_toast
+        if pending is None:
+            return False
+        if w._shutdown_done or w._paused_for_game or w._gaming_mode_active or w._state != "compact":
+            return False
+        self._deferred_toast = None
+        self.show_toast(
+            pending.title,
+            pending.subtitle,
+            duration_ms=pending.duration_ms,
+            category=pending.category,
+            badge_text=pending.badge_text,
+            actions=pending.actions or None,
+            on_dismiss=pending.on_dismiss,
+        )
+        return True
 
     # ── Toasts accionables e interacción ──────────────────────────────────────
     def hide_toast_banner(self) -> None:
@@ -105,9 +192,12 @@ class ContextualActionsController(QObject):
         badge_text: str = "",
         actions: Optional[list[ToastAction]] = None,
         on_dismiss: Optional[Callable[[], None]] = None,
+        force_over_launch: bool = False,
     ) -> None:
         w = self._win
         cat = category or "info"
+        has_acts = bool(actions)
+        prio = _toast_priority(cat, has_acts)
         if (w._gamer_isolated or w._gaming_mode_active) and cat not in (
             "gamepad",
             "gamer",
@@ -127,16 +217,38 @@ class ContextualActionsController(QObject):
             and cat not in ("otp", "discord", "gamer")
         ):
             return
-        allow_from_orb = bool(actions) and w._state == "orb"
-        if w._state in ("orb", "fullscreen_micro", "expanded", "quick_ask") and cat != "otp" and not allow_from_orb:
+
+        # Arbitraje con animaciones de apertura (OTP y force_over_launch ganan; el resto espera en ranura única)
+        if w._state == "app_launch":
+            if cat == "otp" or force_over_launch:
+                w.app_launch.cancel(restore_compact=False)
+            else:
+                if w.app_launch.exit_mode == "normal":
+                    if self._deferred_toast is None or prio >= self._deferred_toast.priority:
+                        self._deferred_toast = _DeferredToast(
+                            title=title,
+                            subtitle=subtitle,
+                            duration_ms=max(1, int(duration_ms)),
+                            category=cat,
+                            badge_text=badge_text or "",
+                            actions=list(actions) if actions else [],
+                            on_dismiss=on_dismiss,
+                            priority=prio,
+                        )
+                return
+
+        allow_from_orb = has_acts and w._state == "orb"
+        allow_discord_breakout = cat == "discord" and has_acts
+        allow_breakout = allow_from_orb or allow_discord_breakout
+        if w._state in ("orb", "fullscreen_micro", "expanded", "quick_ask") and cat != "otp" and not allow_breakout:
             if w._state == "expanded" and w._hub_container is not None:
                 msg = f"{title} — {subtitle}" if subtitle else title
                 w._toast_banner.setText(msg)
                 w._toast_banner.setVisible(True)
                 self.toast_banner_timer.start(max(1, int(duration_ms)))
             return
-        if (cat == "otp" or allow_from_orb) and w._state in ("expanded", "quick_ask", "orb", "fullscreen_micro"):
-            self._toast_return_to_orb = w._state == "orb"
+        if (cat == "otp" or allow_breakout) and w._state in ("expanded", "quick_ask", "orb", "fullscreen_micro"):
+            self._toast_return_to_orb = w._state == "orb" and not allow_discord_breakout
             w._hide_all_child_widgets()
         elif w._state != "toast":
             self._toast_return_to_orb = False
@@ -163,12 +275,15 @@ class ContextualActionsController(QObject):
         w._morph_kind = "toast"
         w._raw_morph_progress = 0.0
         w._overlap_fade_started = False
+        if not w.isVisible() and (allow_discord_breakout or cat == "otp"):
+            w.show()
+        w._sync_gaming_opacity()
         w._animate_oled_mix()
         w._update_pulse_rate()
         w._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         w._start_morph(200, QEasingCurve.Type.OutCubic)
         self.toast_timer.start(duration_ms)
-        if self.toast_actions and w.isVisible():
+        if (self.toast_actions or cat == "otp") and w.isVisible():
             w._raise_topmost()
             w.raise_()
 
@@ -180,6 +295,8 @@ class ContextualActionsController(QObject):
         return_to_orb = self._toast_return_to_orb
 
         self.toast_timer.stop()
+        self.discord_topmost_timer.stop()
+        self._discord_hud_active = False
         self.toast_actions = []
         self.toast_dismiss_cb = None
         self._toast_return_to_orb = False
@@ -195,7 +312,7 @@ class ContextualActionsController(QObject):
 
         if had_pending_game and run_cb:
             self.discord_game_hide_timer.stop()
-            w._finalize_delayed_game_hide()
+            w.gaming.finish_game_hide_with_crt()
             return
         if was_hud_over_paused:
             self.discord_hud_over_paused_game = False
@@ -249,12 +366,24 @@ class ContextualActionsController(QObject):
                 if a_rect.contains(pos):
                     chosen = act
                     break
+            # Si se hace clic rápido durante el morph de apertura, probar contra el rectángulo final
+            if chosen is None and w._target_rect.width() > 0:
+                target_rects = compute_toast_action_rects(w._target_rect, self.toast_actions, w._font_scale)
+                for act, a_rect in zip(self.toast_actions, target_rects):
+                    if a_rect.contains(pos):
+                        chosen = act
+                        break
             if chosen is None:
                 # Clic fuera de los botones descarta el toast en vez de ejecutar una acción inesperada
                 self._finish_toast_dismiss(run_cb=True)
                 return True
+            if self._discord_hud_active and chosen.id in ("mute", "deaf"):
+                if chosen.callback is not None:
+                    chosen.callback()
+                return True
             cb = chosen.callback
             self.toast_timer.stop()
+            self._discord_hud_active = False
             self.toast_actions = []
             self.toast_dismiss_cb = None
             return_to_orb = self._toast_return_to_orb
@@ -680,38 +809,60 @@ class ContextualActionsController(QObject):
             category="discord" if ok else "alert",
         )
 
-    def open_discord_voice_hud(self) -> None:
-        """Menú bajo demanda de voz en Discord (Ctrl+Alt+D). 0% CPU cuando no se usa."""
+    def _build_discord_hud_payload(self, st: DiscordVoiceState) -> tuple[str, str, list[ToastAction]]:
         w = self._win
-        if w._state == "toast" and self.toast_category == "discord" and self.discord_hud_over_paused_game:
-            self.toast_timer.stop()
-            self.end_toast()
-            return
-        was_paused = w._paused_for_game
-        if was_paused:
-            self.discord_hud_over_paused_game = True
-            w._paused_for_game = False
-            w.show()
-        w.discord.refresh_voice_state_async()
-        st: DiscordVoiceState = w.discord.last_voice_state
         target = w.discord.target_display_name()
 
         def _mute() -> None:
+            # Actualización optimista inmediata para que el HUD no se cierre ni se sienta lento
+            if self._discord_hud_active and self.toast_actions:
+                new_lbl = "Desmutear" if any(a.id == "mute" and a.label == "Mute" for a in self.toast_actions) else "Mute"
+                self.toast_actions = [
+                    ToastAction(a.id, new_lbl if a.id == "mute" else a.label, a.primary, a.callback)
+                    for a in self.toast_actions
+                ]
+                self.toast_started_mono = time.monotonic()
+                self.toast_duration_ms = 8500
+                if not self.toast_hover_paused:
+                    self.toast_timer.start(8500)
+                w.update()
             w.discord.toggle_mute_async()
-            self.maybe_rehide_after_discord_hud()
 
         def _deaf() -> None:
+            if self._discord_hud_active and self.toast_actions:
+                new_lbl = "Activar" if any(a.id == "deaf" and a.label == "Sordo" for a in self.toast_actions) else "Sordo"
+                self.toast_actions = [
+                    ToastAction(a.id, new_lbl if a.id == "deaf" else a.label, a.primary, a.callback)
+                    for a in self.toast_actions
+                ]
+                self.toast_started_mono = time.monotonic()
+                self.toast_duration_ms = 8500
+                if not self.toast_hover_paused:
+                    self.toast_timer.start(8500)
+                w.update()
             w.discord.toggle_deafen_async()
-            self.maybe_rehide_after_discord_hud()
 
         def _hangup() -> None:
             self.discord_joined_for_game = False
+            self._discord_hud_active = False
             w.discord.leave_voice_async()
             self.maybe_rehide_after_discord_hud()
 
         def _join() -> None:
             self.discord_joined_for_game = True
-            w.discord.join_target_channel_async()
+            self._discord_hud_active = False
+            if not w.discord.is_discord_running():
+                w.app_launch.service.suppress_app("discord", 25.0)
+            w.discord.join_target_channel_async(
+                auto_launch=True,
+                keep_minimized_over_game=bool(w._paused_for_game or w._gaming_mode_active),
+            )
+            self.maybe_rehide_after_discord_hud()
+
+        def _launch_only() -> None:
+            self._discord_hud_active = False
+            w.app_launch.service.suppress_app("discord", 25.0)
+            w.discord.launch_discord_only_async()
             self.maybe_rehide_after_discord_hud()
 
         if st.in_call or st.connected:
@@ -733,13 +884,42 @@ class ContextualActionsController(QObject):
             )
         else:
             title = f"Discord · {target}"
-            sub = "Controles rápidos • Ctrl+Alt+D"
+            sub = "Discord cerrado • Ábrelo aquí o con Ctrl+Alt+D"
             acts = [
-                ToastAction("join", "Unirme", True, _join),
-                ToastAction("mute", "Mute", False, _mute),
+                ToastAction("join", "Abrir y unir", True, _join),
+                ToastAction("launch", "Abrir Discord", False, _launch_only),
                 ToastAction("leave", "Colgar", False, _hangup),
             ]
-        self.show_toast(title, sub, duration_ms=6500, category="discord", actions=acts)
+        return title, sub, acts
+
+    def on_discord_voice_state_updated(self, state: object) -> None:
+        w = self._win
+        if w._shutdown_done or not isinstance(state, DiscordVoiceState):
+            return
+        if w._state == "toast" and self._discord_hud_active and self.toast_category == "discord":
+            title, sub, acts = self._build_discord_hud_payload(state)
+            self.toast_title = title
+            self.toast_subtitle = sub
+            self.toast_actions = acts
+            w.update()
+
+    def open_discord_voice_hud(self) -> None:
+        """Menú bajo demanda de voz en Discord (Ctrl+Alt+D). 0% CPU cuando no se usa."""
+        w = self._win
+        if w._state == "toast" and self.toast_category == "discord" and self._discord_hud_active:
+            self.toast_timer.stop()
+            self.end_toast()
+            return
+        was_paused = w._paused_for_game
+        if was_paused:
+            self.discord_hud_over_paused_game = True
+            w._paused_for_game = False
+            w.show()
+        w.discord.refresh_voice_state_async()
+        st: DiscordVoiceState = w.discord.last_voice_state
+        title, sub, acts = self._build_discord_hud_payload(st)
+        self._discord_hud_active = True
+        self.show_toast(title, sub, duration_ms=10_000, category="discord", actions=acts)
         if was_paused:
             w._paused_for_game = True
 
@@ -750,29 +930,47 @@ class ContextualActionsController(QObject):
             if w._paused_for_game:
                 w.hide()
 
-    def prompt_discord_on_game_start(self, exe_name: str, pretty_name: str, pid: int = 0) -> bool:
+    def should_prompt_discord_for_game(self, exe_name: str, pretty_name: str, pid: int = 0) -> bool:
+        """Comprobación pura (sin mutar estado) de si procede mostrar el aviso de voz de Discord."""
         w = self._win
         if not w.discord.should_prompt_for_game(exe_name, pretty_name):
             return False
         if self.discord_joined_for_game or w.discord.last_voice_state.in_call:
+            return False
+        exe_low = (exe_name or "").strip().lower()
+        pid_int = int(pid or 0)
+        if pid_int > 0:
+            if (exe_low, pid_int) in self._discord_prompted_sessions:
+                return False
+        else:
+            if time.monotonic() < self._discord_prompted_exe_until.get(exe_low, -1e9):
+                return False
+        return True
+
+    def prompt_discord_on_game_start(
+        self,
+        exe_name: str,
+        pretty_name: str,
+        pid: int = 0,
+        force_over_launch: bool = False,
+    ) -> bool:
+        w = self._win
+        if not self.should_prompt_discord_for_game(exe_name, pretty_name, pid=pid):
             return False
 
         exe_low = (exe_name or "").strip().lower()
         pid_int = int(pid or 0)
         now_m = time.monotonic()
         if pid_int > 0:
-            if (exe_low, pid_int) in self._discord_prompted_sessions:
-                return False
             self._discord_prompted_sessions.add((exe_low, pid_int))
         else:
-            if now_m < self._discord_prompted_exe_until.get(exe_low, -1e9):
-                return False
             self._discord_prompted_exe_until[exe_low] = now_m + 1800.0
         self._discord_active_game_session = (exe_low, pid_int)
 
         target = w.discord.target_display_name()
         self.discord_game_pending_name = pretty_name
         self.discord_game_hide_timer.start(10_000)
+        self.discord_topmost_timer.start(350)
         w._sync_gamer_isolation(force_trim=True)
         w._apply_theme_everywhere()
         w.show()
@@ -780,12 +978,16 @@ class ContextualActionsController(QObject):
         def _join_now() -> None:
             self.discord_joined_for_game = True
             self.discord_game_hide_timer.stop()
-            w.discord.join_target_channel_async(auto_launch=True)
-            w._finalize_delayed_game_hide()
+            self.discord_topmost_timer.stop()
+            if not w.discord.is_discord_running():
+                w.app_launch.service.suppress_app("discord", 25.0)
+            w.discord.join_target_channel_async(auto_launch=True, keep_minimized_over_game=True)
+            w.gaming.finish_game_hide_with_crt()
 
         def _skip_now() -> None:
             self.discord_game_hide_timer.stop()
-            w._finalize_delayed_game_hide()
+            self.discord_topmost_timer.stop()
+            w.gaming.finish_game_hide_with_crt()
 
         discord_open = w.discord.is_discord_running()
         prompt_title = (
@@ -805,7 +1007,11 @@ class ContextualActionsController(QObject):
                 ToastAction("skip_discord", "Ahora no", False, _skip_now),
             ],
             on_dismiss=_skip_now,
+            force_over_launch=force_over_launch,
         )
+        w._sync_gaming_opacity()
+        w._raise_topmost()
+        w.raise_()
         return True
 
     def on_game_process_exited(self, exe_name: str, pid: int) -> None:
@@ -828,25 +1034,45 @@ class ContextualActionsController(QObject):
             return False
         self.discord_joined_for_game = False
         target = w.discord.target_display_name()
+        if w.discord.launched_by_ailand:
+            acts = [
+                ToastAction(
+                    "hangup_close",
+                    "Colgar y cerrar",
+                    True,
+                    lambda: w.discord.leave_voice_async(close_discord=True),
+                ),
+                ToastAction(
+                    "hangup_discord",
+                    "Solo colgar",
+                    False,
+                    lambda: w.discord.leave_voice_async(close_discord=False),
+                ),
+                ToastAction("stay_discord", "Quedarme", False, None),
+            ]
+        else:
+            acts = [
+                ToastAction("hangup_discord", "Colgar", True, w.discord.leave_voice_async),
+                ToastAction("stay_discord", "Quedarme", False, None),
+            ]
         self.show_toast(
             f"{prev_game or 'Juego'} cerrado",
             f"¿Salir de llamada en {target}?",
             duration_ms=9000,
             category="discord",
-            actions=[
-                ToastAction("hangup_discord", "Colgar", True, w.discord.leave_voice_async),
-                ToastAction("stay_discord", "Quedarme", False, None),
-            ],
+            actions=acts,
         )
         return True
 
     # ── Ciclo de vida ─────────────────────────────────────────────────────────
     def shutdown(self) -> None:
+        self._deferred_toast = None
         for timer in (
             self.toast_timer,
             self.toast_banner_timer,
             self.ext_screenshot_timer,
             self.discord_game_hide_timer,
+            self.discord_topmost_timer,
         ):
             try:
                 timer.stop()

@@ -36,33 +36,47 @@ from app.ui.motion import SlidingNavCapsule
 
 
 def _round_cover(img: QImage, size: int, radius: int = 10) -> QPixmap:
+    dpr = 2
+    px_s = size * dpr
     src = QPixmap.fromImage(img).scaled(
-        size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
+        px_s, px_s, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
     )
-    out = QPixmap(size, size)
+    src.setDevicePixelRatio(dpr)
+    out = QPixmap(px_s, px_s)
+    out.setDevicePixelRatio(dpr)
     out.fill(Qt.GlobalColor.transparent)
     p = QPainter(out)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     clip = QPainterPath()
     clip.addRoundedRect(0, 0, size, size, radius, radius)
     p.setClipPath(clip)
-    p.drawPixmap((size - src.width()) // 2, (size - src.height()) // 2, src)
+    sw = src.width() / dpr
+    sh = src.height() / dpr
+    p.drawPixmap(int(round((size - sw) * 0.5)), int(round((size - sh) * 0.5)), src)
     p.end()
     return out
 
 
 def _round_cover_rect(img: QImage, w: int, h: int, radius: int = 10) -> QPixmap:
+    dpr = 2
+    pw, ph = w * dpr, h * dpr
     src = QPixmap.fromImage(img).scaled(
-        w, h, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
+        pw, ph, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
     )
-    out = QPixmap(w, h)
+    src.setDevicePixelRatio(dpr)
+    out = QPixmap(pw, ph)
+    out.setDevicePixelRatio(dpr)
     out.fill(Qt.GlobalColor.transparent)
     p = QPainter(out)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     clip = QPainterPath()
     clip.addRoundedRect(0, 0, w, h, radius, radius)
     p.setClipPath(clip)
-    p.drawPixmap((w - src.width()) // 2, (h - src.height()) // 2, src)
+    sw = src.width() / dpr
+    sh = src.height() / dpr
+    p.drawPixmap(int(round((w - sw) * 0.5)), int(round((h - sh) * 0.5)), src)
     p.end()
     return out
 
