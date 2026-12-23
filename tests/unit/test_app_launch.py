@@ -41,6 +41,12 @@ class AppLaunchAndDiscordTests(unittest.TestCase):
         clear_qt_warnings()
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
+        p_weather = mock.patch("app.services.weather_service.http_get_json", return_value=(200, {}))
+        p_lyrics = mock.patch("app.services.lyrics_service.http_get_json", return_value=(404, {}))
+        p_weather.start()
+        p_lyrics.start()
+        self.addCleanup(p_weather.stop)
+        self.addCleanup(p_lyrics.stop)
 
     def tearDown(self) -> None:
         self._td.cleanup()
@@ -456,6 +462,7 @@ class AppLaunchAndDiscordTests(unittest.TestCase):
             with (
                 mock.patch.object(isl.sys_monitor, "is_active_game_process_alive", return_value=True),
                 mock.patch.object(isl.telemetry, "trim_memory"),
+                mock.patch.object(isl.gamepad_monitor, "request_audio_battery_async"),
             ):
                 isl.gaming.on_heavy_game_changed(False, "")
                 self.assertFalse(isl.gaming.paused_for_game)
@@ -520,6 +527,12 @@ class AppLaunchAndDiscordTests(unittest.TestCase):
             isl.close()
             pump_events(0.05)
             st.close()
+
+        active_timers = [t for t in isl.findChildren(QTimer) if t.isActive()]
+        self.assertEqual(active_timers, [], f"Timers activos tras shutdown: {active_timers}")
+        alive_non_main = [t.name for t in threading.enumerate() if t is not threading.main_thread() and t.is_alive()]
+        self.assertEqual(alive_non_main, [], f"Hilos activos tras shutdown: {alive_non_main}")
+        self.assertEqual(qt_warnings, [], f"Warnings Qt: {qt_warnings}")
 
 
 if __name__ == "__main__":
