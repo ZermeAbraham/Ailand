@@ -712,6 +712,17 @@ def restore_clipboard_text_win32(prev_text: Optional[str]) -> bool:
                 if h_txt:
                     _kernel32.GlobalFree(h_txt)
                 return False
+            # Evitar que restauraciones (o tests) contaminen el historial Win+V o la nube
+            for fmt_name, val_bytes in (
+                ("CanIncludeInClipboardHistory", b"\x00\x00\x00\x00"),
+                ("CanUploadToCloudClipboard", b"\x00\x00\x00\x00"),
+                ("ExcludeClipboardContentFromMonitorProcessing", b"\x01\x00\x00\x00"),
+            ):
+                fmt = _user32.RegisterClipboardFormatW(fmt_name)
+                if fmt:
+                    h_flag = _alloc_clipboard_bytes(val_bytes)
+                    if h_flag and not _user32.SetClipboardData(fmt, h_flag):
+                        _kernel32.GlobalFree(h_flag)
         return True
     finally:
         _user32.CloseClipboard()
@@ -760,6 +771,7 @@ class OtpReader(QObject):
         self._active_source: str = ""
         self._target_hwnd: int = 0
         self._backup_clipboard: Optional[str] = None
+        self._backup_image = None
         self._clipboard_dirty = False
         self._paste_in_progress = False
         self._recent_salt = os.urandom(16)
@@ -944,11 +956,24 @@ class OtpReader(QObject):
             return False
 
         backup = read_clipboard_text_win32()
+        backup_img = None
+        if backup is None:
+            try:
+                from PySide6.QtGui import QGuiApplication
+
+                cb_q = QGuiApplication.clipboard()
+                if cb_q is not None and cb_q.mimeData() is not None and cb_q.mimeData().hasImage():
+                    img = cb_q.image()
+                    if img is not None and not img.isNull():
+                        backup_img = img.copy()
+            except Exception:
+                backup_img = None
         if not write_clipboard_excluded_from_history(code):
             return False
         self._paste_in_progress = True
         self._ttl_timer.stop()
         self._backup_clipboard = backup
+        self._backup_image = backup_img
         self._clipboard_dirty = True
 
         fg_now = 0
@@ -958,14 +983,15 @@ class OtpReader(QObject):
             fg_now = 0
 
         eff_hwnd = int(target_hwnd or 0) or self._target_hwnd or fg_now
+        already_focused = not eff_hwnd or eff_hwnd == fg_now
         if eff_hwnd and eff_hwnd != fg_now:
             try:
                 _user32.SetForegroundWindow(wintypes.HWND(eff_hwnd))
             except Exception as exc:
                 log.debug("SetForegroundWindow falló al pegar OTP: %s", exc)
 
-        self._paste_timer.start(60)
-        self._wipe_after_paste_timer.start(450)
+        self._paste_timer.start(20 if already_focused else 60)
+        self._wipe_after_paste_timer.start(400 if already_focused else 450)
         return True
 
     def _dispatch_paste(self) -> None:
@@ -981,11 +1007,19 @@ class OtpReader(QObject):
         self._prune_recent_codes()
         if self._clipboard_dirty:
             try:
-                restore_clipboard_text_win32(self._backup_clipboard)
+                if self._backup_image is not None:
+                    from PySide6.QtGui import QGuiApplication
+
+                    cb_q = QGuiApplication.clipboard()
+                    if cb_q is not None:
+                        cb_q.setImage(self._backup_image)
+                else:
+                    restore_clipboard_text_win32(self._backup_clipboard)
             except Exception as exc:
                 log.debug("No se pudo restaurar el portapapeles tras OTP: %s", exc)
             self._clipboard_dirty = False
         self._backup_clipboard = None
+        self._backup_image = None
 
         if self._active_code:
             # Sobrescritura explícita del código en RAM antes de liberar
@@ -1255,9 +1289,9 @@ class ImapOtpWatcher(QObject):
     status_changed = Signal(str, bool)  # status_text, is_connected
 
     _IDLE_RENEW_SEC = 22 * 60  # < 29 min límite RFC 2177
-    _IDLE_BROWSER_SEC = 6.0
-    _IDLE_LOGIN_SEC = 2.5
-    _FALLBACK_WAIT_SEC = 15.0
+    _IDLE_BROWSER_SEC = 4.0
+    _IDLE_LOGIN_SEC = 1.5
+    _FALLBACK_WAIT_SEC = 10.0
     _BACKOFF_STEPS = (2, 5, 15, 30, 60)
     _MAX_EMAIL_AGE_SEC = 600.0
     _MAX_BODY_BYTES = 131072
@@ -1340,7 +1374,7 @@ class ImapOtpWatcher(QObject):
                 return True
             self._last_instant_trigger_mono = now_m
             self._instant_check_requested = True
-            self._instant_followup_deadlines = [now_m + 0.9, now_m + 2.2]
+            self._instant_followup_deadlines = [now_m + 0.45, now_m + 1.1, now_m + 2.2]
             log.debug("Consulta instantánea IMAP solicitada (%s)", reason or "manual")
             self._signal_wake()
             return True
@@ -1650,7 +1684,6 @@ class ImapOtpWatcher(QObject):
 
         subject = _decode_mime_header(hdr_msg.get("Subject", ""))
         label = _imap_source_label(host)
-        # Vía rápida: si el asunto ya trae el código OTP, emitir sin esperar descarga de cuerpo
         if extract_otp_code(subject, ""):
             self.otp_email_arrived.emit(label, subject, "")
             return
@@ -1780,8 +1813,8 @@ class ImapOtpWatcher(QObject):
             if now_m >= idle_deadline:
                 reason = "pulse"
                 break
-            # Re-evaluar ventana adaptativa cada ~1.5s para acelerar si el usuario abre Chrome/login
-            if (now_m - last_adaptive_eval) >= 1.5:
+            # Re-evaluar ventana adaptativa cada ~0.75s para acelerar si el usuario abre Chrome/login
+            if (now_m - last_adaptive_eval) >= 0.75:
                 last_adaptive_eval = now_m
                 adaptive_dl = now_m + self._compute_idle_window_sec()
                 idle_deadline = min(idle_deadline, adaptive_dl)

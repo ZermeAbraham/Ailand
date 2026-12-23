@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon
 from app.services.notification_service import NotificationService
 from app.themes import SEMANTIC_PROGRESS, ThemeSpec, accent_foreground_color
-from app.ui.design_widgets import MinimalCheckBox, make_hairline_sep
+from app.ui.design_widgets import MinimalCheckBox, make_h_divider, make_hairline_sep
 
 
 class NotificationsTab(QWidget):
@@ -40,11 +40,11 @@ class NotificationsTab(QWidget):
         root.setContentsMargins(2, 2, 2, 2)
         root.setSpacing(8)
 
-        # Barra superior de controles
+        # Barra superior de controles (plana OLED)
         ctrl_card = QFrame()
-        ctrl_card.setObjectName("Card")
+        ctrl_card.setStyleSheet("background: transparent; border: none;")
         cl = QHBoxLayout(ctrl_card)
-        cl.setContentsMargins(10, 8, 10, 8)
+        cl.setContentsMargins(4, 4, 4, 4)
         cl.setSpacing(8)
 
         self.chk_dnd = MinimalCheckBox("No molestar")
@@ -74,11 +74,14 @@ class NotificationsTab(QWidget):
         cl.addWidget(btn_perms)
         cl.addWidget(btn_clear)
         root.addWidget(ctrl_card)
+        root.addWidget(make_h_divider(margin_x=2))
 
         self.perm_guide_banner = QFrame(self)
-        self.perm_guide_banner.setObjectName("CardAlt")
+        self.perm_guide_banner.setStyleSheet(
+            "QFrame { background: transparent; border: none; border-bottom: 1px solid rgba(255,255,255,18); }"
+        )
         pgl = QHBoxLayout(self.perm_guide_banner)
-        pgl.setContentsMargins(10, 7, 10, 7)
+        pgl.setContentsMargins(6, 6, 6, 6)
         pgl.setSpacing(8)
         pg_lbl = QLabel(
             "Para leer notificaciones externas de Windows: actívalo en Configuración → Integraciones "

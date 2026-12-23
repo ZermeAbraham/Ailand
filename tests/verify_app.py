@@ -1279,7 +1279,11 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         island._game_bar_widget.update_position(30_000, 120_000)
         assert island._game_bar_widget.m_progress.value() == 250
         island.gamepad_monitor.dpad_action.emit("tab_next")
+        assert island._game_bar_widget.current_tab() == "discord"
+        island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "perf"
+        island.gamepad_monitor.dpad_action.emit("tab_prev")
+        assert island._game_bar_widget.current_tab() == "discord"
         island.gamepad_monitor.dpad_action.emit("tab_prev")
         assert island._game_bar_widget.current_tab() == "media"
 
@@ -2623,11 +2627,6 @@ def test_otp_fase1_imap_idle(tmp_dir: Path) -> None:
 def test_otp_fase2_delivery_and_hotkey(tmp_dir: Path) -> None:
     from app.config import DEFAULT_OTP_PASTE_HOTKEY, parse_hotkey_spec
     from modules import otp_reader as otp_mod
-    from modules.otp_reader import (
-        is_clipboard_excluded_from_monitor,
-        read_clipboard_text_win32,
-        restore_clipboard_text_win32,
-    )
 
     # 1) Parser de atajos globales configurables
     p_def = parse_hotkey_spec(DEFAULT_OTP_PASTE_HOTKEY)
@@ -2644,9 +2643,30 @@ def test_otp_fase2_delivery_and_hotkey(tmp_dir: Path) -> None:
     QApplication.processEvents()
 
     sent_ctrl_v = []
+    fake_clip = {"text": "previo_usuario_123", "excluded": False}
     orig_send = otp_mod.send_ctrl_v_win32
-    orig_clip = read_clipboard_text_win32()
-    restore_clipboard_text_win32("previo_usuario_123")
+    orig_read = otp_mod.read_clipboard_text_win32
+    orig_write = otp_mod.write_clipboard_excluded_from_history
+    orig_restore = otp_mod.restore_clipboard_text_win32
+
+    def _fake_read():
+        return fake_clip["text"]
+
+    def _fake_write(txt: str) -> bool:
+        fake_clip["text"] = txt
+        fake_clip["excluded"] = True
+        return True
+
+    def _fake_restore(prev):
+        fake_clip["text"] = prev or ""
+        fake_clip["excluded"] = True
+        return True
+
+    otp_mod.read_clipboard_text_win32 = _fake_read
+    otp_mod.write_clipboard_excluded_from_history = _fake_write
+    otp_mod.restore_clipboard_text_win32 = _fake_restore
+    read_clipboard_text_win32 = _fake_read
+    is_clipboard_excluded_from_monitor = lambda: fake_clip["excluded"]
     otp_mod.send_ctrl_v_win32 = lambda: (sent_ctrl_v.append(True), True)[1]
     try:
         island.set_otp_reader_enabled(True)
@@ -2744,7 +2764,9 @@ def test_otp_fase2_delivery_and_hotkey(tmp_dir: Path) -> None:
             _ct.windll.user32.UnregisterHotKey = orig_unreg
     finally:
         otp_mod.send_ctrl_v_win32 = orig_send
-        restore_clipboard_text_win32(orig_clip)
+        otp_mod.read_clipboard_text_win32 = orig_read
+        otp_mod.write_clipboard_excluded_from_history = orig_write
+        otp_mod.restore_clipboard_text_win32 = orig_restore
         island.shutdown()
         island.close()
         QApplication.processEvents()
@@ -2945,7 +2967,7 @@ def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
     from app.ui.island_window import IslandWindow
     from modules.gamepad_monitor import _XINPUT_GAMEPAD, _parse_xinput_state, parse_dualsense_report
 
-    assert APP_VERSION == "4.5.0"
+    assert APP_VERSION == "4.6.0"
     assert (MINIMAL_HUB_W, MINIMAL_HUB_H) == (524, 188)
     assert (GAME_BAR_W, GAME_BAR_H) == (740, 348)
     assert len(THEMES) == 6

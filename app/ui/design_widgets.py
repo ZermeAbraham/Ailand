@@ -241,3 +241,35 @@ def make_hairline_sep(parent: Optional[QWidget] = None) -> QFrame:
     sep.setObjectName("HairlineSep")
     sep.setFixedHeight(1)
     return sep
+
+
+def make_h_divider(parent: Optional[QWidget] = None, margin_x: int = 0) -> QWidget:
+    """Divisor horizontal de 1 px (HairlineSep) opcionalmente sangrado para estilo plano OLED."""
+    if margin_x <= 0:
+        return make_hairline_sep(parent)
+    wrap = QWidget(parent)
+    wrap.setStyleSheet("background: transparent;")
+    from PySide6.QtWidgets import QHBoxLayout
+
+    hl = QHBoxLayout(wrap)
+    hl.setContentsMargins(int(margin_x), 0, int(margin_x), 0)
+    hl.setSpacing(0)
+    hl.addWidget(make_hairline_sep(wrap))
+    return wrap
+
+
+def make_v_divider(parent: Optional[QWidget] = None, margin_y: int = 10) -> QWidget:
+    """Divisor vertical sutil de 1 px (HairlineSep) para separar columnas sin cajas."""
+    wrap = QWidget(parent)
+    wrap.setFixedWidth(1)
+    wrap.setStyleSheet("background: transparent;")
+    from PySide6.QtWidgets import QVBoxLayout
+
+    vl = QVBoxLayout(wrap)
+    vl.setContentsMargins(0, int(margin_y), 0, int(margin_y))
+    vl.setSpacing(0)
+    line = QFrame(wrap)
+    line.setObjectName("HairlineSep")
+    line.setFixedWidth(1)
+    vl.addWidget(line, 1)
+    return wrap

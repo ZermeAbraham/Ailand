@@ -1,4 +1,4 @@
-"""Modo Gamer HUD (740x348) en 5 pestañas OLED Obsidian Minimal sin bordes de neón ni recortes, más Alerta de Recursos."""
+"""Modo Gamer HUD (740x348) en 6 pestañas OLED planas (incluye Discord) sin cajas difuminadas, más Alerta de Recursos."""
 
 from __future__ import annotations
 
@@ -25,7 +25,13 @@ from PySide6.QtWidgets import (
 from app.icons import draw_battery_pixmap, get_icon
 from app.services.media_service import MediaSnapshot
 from app.themes import SEMANTIC_HIGH, SEMANTIC_LOW, SEMANTIC_MEDIUM, SEMANTIC_PROGRESS, ThemeSpec
-from app.ui.design_widgets import AuraCoverWidget, ElidedLabel, make_hairline_sep
+from app.ui.design_widgets import (
+    AuraCoverWidget,
+    ElidedLabel,
+    make_h_divider,
+    make_hairline_sep,
+    make_v_divider,
+)
 from app.ui.motion import SlidingNavCapsule
 
 
@@ -89,7 +95,8 @@ def _clear_layout_widgets(lay: QVBoxLayout, keep_trailing_stretch: bool = True) 
             w.deleteLater()
 
 
-_THERMAL_CARD_QSS = "QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }"
+_THERMAL_CARD_QSS = "QFrame#Card { background-color: transparent; border: none; border-radius: 0px; }"
+_FLAT_SECTION_QSS = "QFrame { background-color: transparent; border: none; border-radius: 0px; }"
 
 
 def _apply_cached_style(widget: QWidget, key: object, qss: str) -> None:
@@ -109,7 +116,7 @@ def _apply_cached_icon(btn: QPushButton, key: object, icon_name: str, size: int,
 class GamerHubWidget(QWidget):
     """Dashboard Modo Gamer (740x348) OLED Obsidian Minimal con navegación L1/R1 (LB/RB) y D-Pad."""
 
-    TABS_ORDER: tuple[str, ...] = ("perf", "games", "display", "devices", "media")
+    TABS_ORDER: tuple[str, ...] = ("perf", "games", "display", "devices", "media", "discord")
 
     def __init__(
         self,
@@ -127,6 +134,12 @@ class GamerHubWidget(QWidget):
         on_toggle_hdr: Optional[Callable[[Optional[int]], None]] = None,
         on_quick_capture_profile: Optional[Callable[[], None]] = None,
         on_open_display_settings: Optional[Callable[[], None]] = None,
+        on_discord_join: Optional[Callable[[], None]] = None,
+        on_discord_mute: Optional[Callable[[], None]] = None,
+        on_discord_deafen: Optional[Callable[[], None]] = None,
+        on_discord_leave: Optional[Callable[[], None]] = None,
+        on_discord_refresh: Optional[Callable[[], None]] = None,
+        on_open_discord_settings: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -144,6 +157,16 @@ class GamerHubWidget(QWidget):
         self._on_toggle_hdr = on_toggle_hdr
         self._on_quick_capture_profile = on_quick_capture_profile
         self._on_open_display_settings = on_open_display_settings
+        self._on_discord_join = on_discord_join
+        self._on_discord_mute = on_discord_mute
+        self._on_discord_deafen = on_discord_deafen
+        self._on_discord_leave = on_discord_leave
+        self._on_discord_refresh = on_discord_refresh
+        self._on_open_discord_settings = on_open_discord_settings
+        self._discord_in_call = False
+        self._discord_muted = False
+        self._discord_deafened = False
+        self._discord_enabled = False
         self._games_entries: list = []
         self._game_card_btns: set[QPushButton] = set()
         self._hdr_entries: list[tuple[QPushButton, Callable[[], None], bool]] = []
@@ -198,14 +221,15 @@ class GamerHubWidget(QWidget):
         self.tab_capsule.installEventFilter(self)
         tc_lay = QHBoxLayout(self.tab_capsule)
         tc_lay.setContentsMargins(0, 0, 0, 0)
-        tc_lay.setSpacing(6)
+        tc_lay.setSpacing(2)
 
         tabs_meta = (
             ("perf", "Rendimiento"),
             ("games", "Juegos"),
             ("display", "Pantallas"),
             ("devices", "Dispositivos"),
-            ("media", "Reproductor"),
+            ("media", "Música"),
+            ("discord", "Discord"),
         )
         for tid, label in tabs_meta:
             btn = QPushButton(label, self.tab_capsule)
@@ -269,13 +293,14 @@ class GamerHubWidget(QWidget):
         root.addLayout(hdr)
         root.addWidget(make_hairline_sep(self))
 
-        # ── Contenido de 5 pestañas ──────────────────────────────────────────
+        # ── Contenido de 6 pestañas planas OLED ──────────────────────────────
         self.stack = QStackedWidget(self)
         self._build_perf_page()
         self._build_games_page()
         self._build_display_page()
         self._build_devices_page()
         self._build_media_page()
+        self._build_discord_page()
         root.addWidget(self.stack, 1)
 
         # ── Barra inferior discreta de ayuda ─────────────────────────────────
@@ -333,9 +358,9 @@ class GamerHubWidget(QWidget):
         ):
             tcard = QFrame(sc_body)
             tcard.setObjectName("Card")
-            tcard.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+            tcard.setStyleSheet(_THERMAL_CARD_QSS)
             tcl = QVBoxLayout(tcard)
-            tcl.setContentsMargins(14, 11, 14, 11)
+            tcl.setContentsMargins(6, 6, 6, 6)
             tcl.setSpacing(4)
 
             top_t = QHBoxLayout()
@@ -374,15 +399,17 @@ class GamerHubWidget(QWidget):
             self._temp_badges[key] = big_lbl
             self._temp_status_lbls[key] = st_lbl
             self._temp_detail_lbls[key] = det_lbl
+            if key == "cpu":
+                thermals_row.addWidget(make_v_divider(sc_body, margin_y=8))
             thermals_row.addWidget(tcard, 1)
 
         vl.addLayout(thermals_row)
+        vl.addWidget(make_h_divider(sc_body, margin_x=4))
 
         mem_card = QFrame(sc_body)
-        mem_card.setObjectName("Card")
-        mem_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        mem_card.setStyleSheet(_FLAT_SECTION_QSS)
         ml = QVBoxLayout(mem_card)
-        ml.setContentsMargins(14, 11, 14, 11)
+        ml.setContentsMargins(6, 6, 6, 6)
         ml.setSpacing(8)
 
         self._metric_rows: dict[str, tuple[QLabel, QProgressBar, QLabel]] = {}
@@ -415,12 +442,12 @@ class GamerHubWidget(QWidget):
         vl.addStretch()
         self.perf_scroll.setWidget(sc_body)
         outer.addWidget(self.perf_scroll, 1)
+        outer.addWidget(make_h_divider(page, margin_x=2))
 
         footer_card = QFrame(page)
-        footer_card.setObjectName("Card")
-        footer_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        footer_card.setStyleSheet(_FLAT_SECTION_QSS)
         fl = QHBoxLayout(footer_card)
-        fl.setContentsMargins(14, 9, 12, 9)
+        fl.setContentsMargins(6, 6, 4, 4)
         fl.setSpacing(8)
 
         stat_col = QVBoxLayout()
@@ -594,10 +621,9 @@ class GamerHubWidget(QWidget):
         vl.setSpacing(8)
 
         prof_card = QFrame(page)
-        prof_card.setObjectName("Card")
-        prof_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        prof_card.setStyleSheet(_FLAT_SECTION_QSS)
         pl = QVBoxLayout(prof_card)
-        pl.setContentsMargins(14, 11, 14, 12)
+        pl.setContentsMargins(6, 6, 6, 8)
         pl.setSpacing(8)
 
         hdr = QHBoxLayout()
@@ -651,12 +677,12 @@ class GamerHubWidget(QWidget):
         el.addLayout(ebtns)
         pl.addWidget(self._empty_prof_box)
         vl.addWidget(prof_card, 1)
+        vl.addWidget(make_h_divider(page, margin_x=2))
 
         hdr_card = QFrame(page)
-        hdr_card.setObjectName("Card")
-        hdr_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        hdr_card.setStyleSheet(_FLAT_SECTION_QSS)
         hl = QHBoxLayout(hdr_card)
-        hl.setContentsMargins(14, 8, 14, 8)
+        hl.setContentsMargins(6, 6, 6, 6)
         hl.setSpacing(10)
         h_lbl = QLabel("HDR", hdr_card)
         h_lbl.setStyleSheet("color: rgba(255,255,255,180); font-size: 12px; font-weight: 500; background: transparent;")
@@ -667,12 +693,12 @@ class GamerHubWidget(QWidget):
         self._hdr_btns_lay.setSpacing(6)
         hl.addLayout(self._hdr_btns_lay, 1)
         vl.addWidget(hdr_card)
+        vl.addWidget(make_h_divider(page, margin_x=2))
 
         audio_card = QFrame(page)
-        audio_card.setObjectName("Card")
-        audio_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        audio_card.setStyleSheet(_FLAT_SECTION_QSS)
         al = QHBoxLayout(audio_card)
-        al.setContentsMargins(14, 8, 14, 8)
+        al.setContentsMargins(6, 6, 6, 6)
         al.setSpacing(8)
 
         a_lbl = QLabel("Audio rápido del sistema", audio_card)
@@ -801,12 +827,11 @@ class GamerHubWidget(QWidget):
         vl.setContentsMargins(0, 2, 0, 0)
         vl.setSpacing(8)
 
-        # Franja resumen superior
+        # Franja resumen superior (plana OLED)
         sum_card = QFrame(page)
-        sum_card.setObjectName("Card")
-        sum_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        sum_card.setStyleSheet(_FLAT_SECTION_QSS)
         sl = QHBoxLayout(sum_card)
-        sl.setContentsMargins(14, 9, 14, 9)
+        sl.setContentsMargins(6, 5, 6, 5)
         sl.setSpacing(10)
 
         gp_ico = QLabel(sum_card)
@@ -848,16 +873,16 @@ class GamerHubWidget(QWidget):
         sl.addWidget(self.audio_pct_lbl)
         sl.addWidget(self.audio_bat_ico)
         vl.addWidget(sum_card)
+        vl.addWidget(make_h_divider(page, margin_x=2))
 
         cols = QHBoxLayout()
         cols.setSpacing(10)
 
         ctrl_card = QFrame(page)
-        ctrl_card.setObjectName("Card")
-        ctrl_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        ctrl_card.setStyleSheet(_FLAT_SECTION_QSS)
         ccl = QVBoxLayout(ctrl_card)
-        ccl.setContentsMargins(14, 11, 14, 11)
-        ccl.setSpacing(8)
+        ccl.setContentsMargins(6, 6, 6, 6)
+        ccl.setSpacing(6)
         c_hdr = QLabel("Controles conectados", ctrl_card)
         c_hdr.setStyleSheet("font-size: 13px; font-weight: 600; color: #F5F5F7; background: transparent;")
         ccl.addWidget(c_hdr)
@@ -870,18 +895,18 @@ class GamerHubWidget(QWidget):
         self._ctrl_list_container.setStyleSheet("background: transparent;")
         self._ctrl_list_lay = QVBoxLayout(self._ctrl_list_container)
         self._ctrl_list_lay.setContentsMargins(0, 0, 2, 0)
-        self._ctrl_list_lay.setSpacing(6)
+        self._ctrl_list_lay.setSpacing(0)
         self._ctrl_list_lay.addStretch()
         ctrl_scroll.setWidget(self._ctrl_list_container)
         ccl.addWidget(ctrl_scroll, 1)
         cols.addWidget(ctrl_card, 1)
+        cols.addWidget(make_v_divider(page, margin_y=6))
 
         bt_card = QFrame(page)
-        bt_card.setObjectName("Card")
-        bt_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        bt_card.setStyleSheet(_FLAT_SECTION_QSS)
         bcl = QVBoxLayout(bt_card)
-        bcl.setContentsMargins(14, 11, 14, 11)
-        bcl.setSpacing(8)
+        bcl.setContentsMargins(6, 6, 6, 6)
+        bcl.setSpacing(6)
         b_hdr = QLabel("Dispositivos Bluetooth", bt_card)
         b_hdr.setStyleSheet("font-size: 13px; font-weight: 600; color: #F5F5F7; background: transparent;")
         bcl.addWidget(b_hdr)
@@ -894,13 +919,14 @@ class GamerHubWidget(QWidget):
         self._bt_list_container.setStyleSheet("background: transparent;")
         self._bt_list_lay = QVBoxLayout(self._bt_list_container)
         self._bt_list_lay.setContentsMargins(0, 0, 2, 0)
-        self._bt_list_lay.setSpacing(6)
+        self._bt_list_lay.setSpacing(0)
         self._bt_list_lay.addStretch()
         bt_scroll.setWidget(self._bt_list_container)
         bcl.addWidget(bt_scroll, 1)
         cols.addWidget(bt_card, 1)
 
         vl.addLayout(cols, 1)
+        vl.addWidget(make_h_divider(page, margin_x=2))
 
         act_row = QHBoxLayout()
         act_row.setSpacing(10)
@@ -938,10 +964,9 @@ class GamerHubWidget(QWidget):
         vl.setSpacing(10)
 
         hero = QFrame(page)
-        hero.setObjectName("Card")
-        hero.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        hero.setStyleSheet(_FLAT_SECTION_QSS)
         hl = QHBoxLayout(hero)
-        hl.setContentsMargins(16, 12, 18, 12)
+        hl.setContentsMargins(8, 8, 8, 8)
         hl.setSpacing(14)
 
         self.m_cover = AuraCoverWidget(cover_size=104, glow_pad=12, radius=13, parent=hero)
@@ -988,12 +1013,12 @@ class GamerHubWidget(QWidget):
         info.addStretch()
         hl.addLayout(info, 1)
         vl.addWidget(hero, 1)
+        vl.addWidget(make_h_divider(page, margin_x=2))
 
         ctrl_card = QFrame(page)
-        ctrl_card.setObjectName("Card")
-        ctrl_card.setStyleSheet("QFrame#Card { background-color: #0A0A0D; border: none; border-radius: 14px; }")
+        ctrl_card.setStyleSheet(_FLAT_SECTION_QSS)
         cl = QHBoxLayout(ctrl_card)
-        cl.setContentsMargins(14, 9, 14, 9)
+        cl.setContentsMargins(8, 6, 8, 4)
         cl.setSpacing(8)
 
         # Controles circulares reales (iconos vectoriales, nunca emojis ni blanco sobre blanco)
@@ -1046,6 +1071,162 @@ class GamerHubWidget(QWidget):
             (self.btn_m_open_app, self._focus_media_target),
         ]
 
+    # ── Pestaña 6: Discord (plana OLED con divisores finos) ──────────────────
+    def _build_discord_page(self) -> None:
+        page = QWidget(self.stack)
+        vl = QVBoxLayout(page)
+        vl.setContentsMargins(4, 4, 4, 2)
+        vl.setSpacing(8)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(10)
+        self.disc_dot = QLabel(page)
+        self.disc_dot.setFixedSize(10, 10)
+        self.disc_dot.setStyleSheet("background-color: rgba(255,255,255,70); border-radius: 5px;")
+        status_row.addWidget(self.disc_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(2)
+        self.disc_title_lbl = ElidedLabel("Discord Voz", Qt.TextElideMode.ElideRight, page)
+        self.disc_title_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #F5F5F7; background: transparent;")
+        self.disc_sub_lbl = ElidedLabel("Desconectado • Local RPC bajo demanda", Qt.TextElideMode.ElideRight, page)
+        self.disc_sub_lbl.setStyleSheet("font-size: 12px; color: rgba(255,255,255,140); background: transparent;")
+        info_col.addWidget(self.disc_title_lbl)
+        info_col.addWidget(self.disc_sub_lbl)
+        status_row.addLayout(info_col, 1)
+
+        self.disc_mic_badge = QLabel("Mic activo", page)
+        self.disc_mic_badge.setStyleSheet(
+            "background: rgba(255,255,255,14); color: rgba(255,255,255,190); "
+            "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 600;"
+        )
+        self.disc_audio_badge = QLabel("Audio OK", page)
+        self.disc_audio_badge.setStyleSheet(
+            "background: rgba(255,255,255,14); color: rgba(255,255,255,190); "
+            "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 600;"
+        )
+        status_row.addWidget(self.disc_mic_badge)
+        status_row.addWidget(self.disc_audio_badge)
+        vl.addLayout(status_row)
+        vl.addWidget(make_h_divider(page, margin_x=2))
+
+        self.disc_hint_lbl = QLabel(
+            "Usa Ctrl+Alt+D en cualquier momento para controlar tu llamada sobre el juego.",
+            page,
+        )
+        self.disc_hint_lbl.setObjectName("Muted")
+        self.disc_hint_lbl.setWordWrap(True)
+        vl.addWidget(self.disc_hint_lbl)
+        vl.addStretch(1)
+        vl.addWidget(make_h_divider(page, margin_x=2))
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_disc_join = QPushButton("Unirme", page)
+        self.btn_disc_mute = QPushButton("Mute", page)
+        self.btn_disc_deaf = QPushButton("Sordo", page)
+        self.btn_disc_leave = QPushButton("Colgar", page)
+        self.btn_disc_refresh = QPushButton("Actualizar", page)
+        self.btn_disc_settings = QPushButton("Ajustes", page)
+
+        for b in (
+            self.btn_disc_join,
+            self.btn_disc_mute,
+            self.btn_disc_deaf,
+            self.btn_disc_leave,
+            self.btn_disc_refresh,
+            self.btn_disc_settings,
+        ):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setFixedHeight(32)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.btn_disc_join.clicked.connect(lambda: self._on_discord_join() if self._on_discord_join else None)
+        self.btn_disc_mute.clicked.connect(lambda: self._on_discord_mute() if self._on_discord_mute else None)
+        self.btn_disc_deafen = self.btn_disc_deaf
+        self.btn_disc_deaf.clicked.connect(lambda: self._on_discord_deafen() if self._on_discord_deafen else None)
+        self.btn_disc_leave.clicked.connect(lambda: self._on_discord_leave() if self._on_discord_leave else None)
+        self.btn_disc_refresh.clicked.connect(lambda: self._on_discord_refresh() if self._on_discord_refresh else None)
+        self.btn_disc_settings.clicked.connect(
+            lambda: self._on_open_discord_settings() if self._on_open_discord_settings else None
+        )
+
+        btn_row.addWidget(self.btn_disc_join, 1)
+        btn_row.addWidget(self.btn_disc_mute)
+        btn_row.addWidget(self.btn_disc_deaf)
+        btn_row.addWidget(self.btn_disc_leave)
+        btn_row.addWidget(self.btn_disc_refresh)
+        btn_row.addWidget(self.btn_disc_settings)
+        vl.addLayout(btn_row)
+
+        self._tab_indices["discord"] = self.stack.addWidget(page)
+        self._tab_nav_entries["discord"] = [
+            (self.btn_disc_join, lambda: self._on_discord_join() if self._on_discord_join else None),
+            (self.btn_disc_mute, lambda: self._on_discord_mute() if self._on_discord_mute else None),
+            (self.btn_disc_deaf, lambda: self._on_discord_deafen() if self._on_discord_deafen else None),
+            (self.btn_disc_leave, lambda: self._on_discord_leave() if self._on_discord_leave else None),
+            (self.btn_disc_refresh, lambda: self._on_discord_refresh() if self._on_discord_refresh else None),
+            (self.btn_disc_settings, lambda: self._on_open_discord_settings() if self._on_open_discord_settings else None),
+        ]
+
+    def update_discord_state(
+        self,
+        state: object,
+        target_name: str = "",
+        enabled: bool = False,
+        message: str = "",
+    ) -> None:
+        self._discord_enabled = bool(enabled)
+        connected = bool(getattr(state, "connected", False))
+        in_call = bool(getattr(state, "in_call", False))
+        muted = bool(getattr(state, "muted", False))
+        deafened = bool(getattr(state, "deafened", False))
+        ch_name = str(getattr(state, "channel_name", "") or "")
+        g_name = str(getattr(state, "guild_name", "") or "")
+        self._discord_in_call = in_call
+        self._discord_muted = muted
+        self._discord_deafened = deafened
+
+        target = target_name or "Discord"
+        if in_call:
+            display_ch = f"{g_name} · {ch_name}" if (g_name and ch_name) else (ch_name or target)
+            self.disc_title_lbl.setText(f"En llamada · {display_ch}")
+            self.disc_sub_lbl.setText(message or "Conectado por Discord Local RPC")
+            self.disc_dot.setStyleSheet(f"background-color: {SEMANTIC_LOW}; border-radius: 5px;")
+        elif connected:
+            self.disc_title_lbl.setText(f"Discord listo · {target}")
+            self.disc_sub_lbl.setText(message or "Canal objetivo preparado • Pulsa [Unirme]")
+            self.disc_dot.setStyleSheet("background-color: #6BA4C8; border-radius: 5px;")
+        elif enabled:
+            self.disc_title_lbl.setText(f"Discord · {target}")
+            self.disc_sub_lbl.setText(message or "Sin conexión RPC activa • Pulsa Actualizar o Unirme")
+            self.disc_dot.setStyleSheet(f"background-color: {SEMANTIC_MEDIUM}; border-radius: 5px;")
+        else:
+            self.disc_title_lbl.setText("Discord desactivado")
+            self.disc_sub_lbl.setText(message or "Configúralo en Ajustes → Integraciones → Discord")
+            self.disc_dot.setStyleSheet("background-color: rgba(255,255,255,70); border-radius: 5px;")
+
+        self.btn_disc_join.setText("Unirme" if (connected or in_call) else "Abrir y unir")
+        self.btn_disc_mute.setText("Desmutear" if muted else "Mute")
+        self.btn_disc_deaf.setText("Activar" if deafened else "Sordo")
+        self.disc_mic_badge.setText("Mic mutado" if muted else "Mic activo")
+        self.disc_audio_badge.setText("Ensordecido" if deafened else "Audio OK")
+        self.disc_mic_badge.setStyleSheet(
+            f"background: {'rgba(229,115,115,32)' if muted else 'rgba(255,255,255,14)'}; "
+            f"color: {SEMANTIC_HIGH if muted else 'rgba(255,255,255,190)'}; "
+            "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 600;"
+        )
+        self.disc_audio_badge.setStyleSheet(
+            f"background: {'rgba(229,115,115,32)' if deafened else 'rgba(255,255,255,14)'}; "
+            f"color: {SEMANTIC_HIGH if deafened else 'rgba(255,255,255,190)'}; "
+            "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 600;"
+        )
+        self.btn_disc_join.setEnabled(bool(enabled))
+        self.btn_disc_mute.setEnabled(bool(enabled))
+        self.btn_disc_deaf.setEnabled(bool(enabled))
+        self.btn_disc_leave.setEnabled(bool(enabled and (in_call or connected)))
+        self._refresh_focus_styles()
+
     # ── Gestión de pestañas y eventos ────────────────────────────────────────
     def current_tab(self) -> str:
         return self._current_tab
@@ -1064,6 +1245,8 @@ class GamerHubWidget(QWidget):
         self._nav_items = [b for b, _ in self._nav_entries]
         self._focus_idx = 0
         self._refresh_focus_styles()
+        if tab_id == "discord" and self._on_discord_refresh is not None and self._discord_enabled:
+            self._on_discord_refresh()
 
     def step_tab(self, delta: int) -> None:
         idx = self.TABS_ORDER.index(self._current_tab) if self._current_tab in self.TABS_ORDER else 0
@@ -1424,9 +1607,9 @@ class GamerHubWidget(QWidget):
         percent: Optional[int],
     ) -> QFrame:
         row = QFrame(parent)
-        row.setStyleSheet("QFrame { background: rgba(255,255,255,10); border: none; border-radius: 10px; }")
+        row.setObjectName("FlatRow")
         rl = QHBoxLayout(row)
-        rl.setContentsMargins(10, 7, 10, 7)
+        rl.setContentsMargins(6, 7, 6, 7)
         rl.setSpacing(10)
 
         ico = QLabel(row)
@@ -1470,9 +1653,13 @@ class GamerHubWidget(QWidget):
             empty_c.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._ctrl_list_lay.insertWidget(0, empty_c)
         else:
+            ins_c = 0
             for c in ctrls:
                 if not isinstance(c, dict):
                     continue
+                if ins_c > 0:
+                    self._ctrl_list_lay.insertWidget(ins_c, make_hairline_sep(self._ctrl_list_container))
+                    ins_c += 1
                 name = str(c.get("name") or "Control")
                 transport = str(c.get("transport") or c.get("connection") or "").upper()
                 pct = c.get("percent")
@@ -1494,7 +1681,8 @@ class GamerHubWidget(QWidget):
                     badge,
                     int(pct) if pct is not None else None,
                 )
-                self._ctrl_list_lay.insertWidget(max(0, self._ctrl_list_lay.count() - 1), row)
+                self._ctrl_list_lay.insertWidget(ins_c, row)
+                ins_c += 1
 
         bt_list = payload.get("bluetooth_devices") if isinstance(payload, dict) else None
         if not isinstance(bt_list, list):
@@ -1507,9 +1695,13 @@ class GamerHubWidget(QWidget):
             empty_b.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._bt_list_lay.insertWidget(0, empty_b)
         else:
+            ins_b = 0
             for b in bt_list:
                 if not isinstance(b, dict):
                     continue
+                if ins_b > 0:
+                    self._bt_list_lay.insertWidget(ins_b, make_hairline_sep(self._bt_list_container))
+                    ins_b += 1
                 name = str(b.get("name") or "Dispositivo BT")
                 kind = str(b.get("kind") or b.get("category") or "Bluetooth")
                 pct = b.get("percent")
@@ -1523,7 +1715,8 @@ class GamerHubWidget(QWidget):
                     badge,
                     int(pct) if pct is not None else None,
                 )
-                self._bt_list_lay.insertWidget(max(0, self._bt_list_lay.count() - 1), row)
+                self._bt_list_lay.insertWidget(ins_b, row)
+                ins_b += 1
 
     def update_batteries(self, payload: dict) -> None:
         self._last_batteries = dict(payload or {}) if isinstance(payload, dict) else {}
@@ -1642,7 +1835,7 @@ class GamerHubWidget(QWidget):
                 tbtn,
                 ("tab", is_act),
                 f"QPushButton {{ background-color: transparent; color: {col}; "
-                f"border: none; padding: 2px 5px 7px 5px; font-weight: {weight}; font-size: 12px; }}"
+                f"border: none; padding: 2px 4px 7px 4px; font-weight: {weight}; font-size: 11px; }}"
                 "QPushButton:hover { color: #FFFFFF; }",
             )
         self.tab_capsule.sync_to_active()

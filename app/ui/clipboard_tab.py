@@ -9,7 +9,6 @@ from typing import Callable, Optional
 from PySide6.QtCore import QMimeData, QPoint, QRectF, QTimer, QUrl, Qt
 from PySide6.QtGui import QColor, QDrag, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -24,7 +23,7 @@ from app.icons import get_icon
 from app.services.clipboard_service import ClipboardService
 from app.services.screenshot_service import ScreenshotService
 from app.themes import ThemeSpec, accent_foreground_color
-from app.ui.design_widgets import ElidedLabel, make_hairline_sep
+from app.ui.design_widgets import ElidedLabel, make_h_divider, make_hairline_sep
 from app.ui.motion import SlidingNavCapsule
 from app.ui.thumbs import load_thumb
 
@@ -129,6 +128,7 @@ class ClipboardTab(QWidget):
         on_dialog_state: Callable[[bool], None],
         on_drag_state: Optional[Callable[[bool], None]] = None,
         on_edit_image: Optional[Callable[[str], None]] = None,
+        on_preview_image: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -140,6 +140,8 @@ class ClipboardTab(QWidget):
         self._on_dialog_state = on_dialog_state
         self._on_drag_state = on_drag_state
         self._on_edit_image = on_edit_image
+        self._on_preview_image = on_preview_image
+        self._preview_win: Optional[QWidget] = None
         self._filter = "all"
         self._theme: Optional[ThemeSpec] = None
 
@@ -148,9 +150,9 @@ class ClipboardTab(QWidget):
         root.setSpacing(10)
 
         cap_card = QFrame()
-        cap_card.setObjectName("Card")
+        cap_card.setStyleSheet("background: transparent; border: none;")
         cl = QHBoxLayout(cap_card)
-        cl.setContentsMargins(12, 9, 12, 9)
+        cl.setContentsMargins(2, 4, 2, 4)
         cl.setSpacing(8)
 
         self.btn_region = QPushButton("  Capturar Región (Alt+Shift+S)")
@@ -186,6 +188,7 @@ class ClipboardTab(QWidget):
         cl.addStretch()
         cl.addWidget(btn_folder)
         root.addWidget(cap_card)
+        root.addWidget(make_h_divider(margin_x=2))
 
         filt_row = QHBoxLayout()
         filt_row.setContentsMargins(2, 0, 2, 0)
@@ -291,20 +294,33 @@ class ClipboardTab(QWidget):
     def _preview_image(self, img_path: str) -> None:
         if not img_path or not Path(img_path).exists():
             return
-        self._on_dialog_state(True)
-        try:
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Vista previa de imagen")
-            dlg.resize(560, 400)
-            vl = QVBoxLayout(dlg)
-            lbl = QLabel()
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            px = load_thumb(img_path, 520, 350)
-            lbl.setPixmap(px)
-            vl.addWidget(lbl)
-            dlg.exec()
-        finally:
-            self._on_dialog_state(False)
+        if self._on_preview_image is not None:
+            cb = self._on_preview_image
+            QTimer.singleShot(0, lambda fn=cb, p=img_path: fn(p))
+            return
+        from app.ui.screenshot_editor import ImagePreviewDialog
+
+        if self._preview_win is not None:
+            try:
+                self._preview_win.close()
+            except RuntimeError:
+                pass
+            self._preview_win = None
+        dlg = ImagePreviewDialog(img_path)
+        if self._on_edit_image is not None:
+            edit_cb = self._on_edit_image
+            dlg.edit_requested.connect(lambda p, fn=edit_cb: QTimer.singleShot(0, lambda: fn(p)))
+        dlg.closed.connect(lambda d=dlg: setattr(self, "_preview_win", None) if self._preview_win is d else None)
+        self._preview_win = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _edit_image_deferred(self, img_path: str) -> None:
+        if self._on_edit_image is None or not img_path:
+            return
+        cb = self._on_edit_image
+        QTimer.singleShot(0, lambda fn=cb, p=img_path: fn(p))
 
     def refresh(self) -> None:
         while self.items_layout.count() > 1:
@@ -373,7 +389,7 @@ class ClipboardTab(QWidget):
                     btn_edit.setFixedHeight(26)
                     btn_edit.setStyleSheet("border-radius: 13px; padding: 0px 10px;")
                     btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
-                    btn_edit.clicked.connect(lambda _=False, p=img_path: self._on_edit_image(p))
+                    btn_edit.clicked.connect(lambda _=False, p=img_path: self._edit_image_deferred(p))
                     hl.addWidget(btn_edit)
 
                 btn_view = QPushButton("Ver")

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from app.services.pomodoro_service import PomodoroService
 from app.storage import StorageManager
 from app.themes import SEMANTIC_HIGH, ThemeSpec, parse_css_color
+from app.ui.design_widgets import make_v_divider
 
 
 class PomodoroRingWidget(QWidget):
@@ -95,11 +96,11 @@ class PomodoroTab(QWidget):
         root.setContentsMargins(2, 2, 2, 2)
         root.setSpacing(12)
 
-        # Panel izquierdo: Anillo + botones
+        # Panel izquierdo: Anillo + botones (plano OLED)
         left_card = QFrame()
-        left_card.setObjectName("Card")
+        left_card.setStyleSheet("background: transparent; border: none;")
         ll = QVBoxLayout(left_card)
-        ll.setContentsMargins(14, 12, 14, 12)
+        ll.setContentsMargins(10, 10, 10, 10)
         ll.setSpacing(10)
 
         mode_row = QHBoxLayout()
@@ -138,12 +139,13 @@ class PomodoroTab(QWidget):
         ll.addLayout(ctrl_row)
 
         root.addWidget(left_card, 1)
+        root.addWidget(make_v_divider(margin_y=12))
 
-        # Panel derecho: Tarea vinculada, racha y duraciones
+        # Panel derecho: Tarea vinculada, racha y duraciones (plano OLED)
         right_card = QFrame()
-        right_card.setObjectName("Card")
+        right_card.setStyleSheet("background: transparent; border: none;")
         rl = QVBoxLayout(right_card)
-        rl.setContentsMargins(14, 14, 14, 14)
+        rl.setContentsMargins(10, 12, 10, 12)
         rl.setSpacing(10)
 
         t_lbl = QLabel("Enfoque actual")

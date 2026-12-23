@@ -659,7 +659,9 @@ class LiquidGlassRenderer:
             painter.restore()
             return
 
-        # OLED Dinámico: píldora compacta intacta; paneles expandidos en negro puro + resplandor difuso del álbum
+        is_idle_wine = self._aura_wash is None and not audio_reactive
+
+        # OLED Dinámico: píldora compacta en negro puro con sutil borde vino; expandido intacto
         if not theme.is_translucent and theme.is_album_aura:
             painter.fillPath(clip_path, QColor(0, 0, 0, 255))
             if not is_compact:
@@ -694,13 +696,18 @@ class LiquidGlassRenderer:
                 painter.restore()
                 return
             edge = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            c1 = QColor(self._aura_primary).lighter(138)
-            c1.setAlpha(min(230, int((170 if aura_strength >= 0.4 else 88) * edge_boost)))
-            c2 = QColor(self._aura_secondary).lighter(132)
-            c2.setAlpha(min(210, int((135 if aura_strength >= 0.4 else 68) * edge_boost)))
-            edge.setColorAt(0.0, c1)
-            edge.setColorAt(1.0, c2)
-            painter.setPen(QPen(edge, 1.3))
+            if is_idle_wine:
+                edge.setColorAt(0.0, QColor(168, 36, 62, 68))
+                edge.setColorAt(1.0, QColor(96, 16, 36, 46))
+                painter.setPen(QPen(edge, 1.05))
+            else:
+                c1 = QColor(self._aura_primary).lighter(138)
+                c1.setAlpha(min(230, int((170 if aura_strength >= 0.4 else 88) * edge_boost)))
+                c2 = QColor(self._aura_secondary).lighter(132)
+                c2.setAlpha(min(210, int((135 if aura_strength >= 0.4 else 68) * edge_boost)))
+                edge.setColorAt(0.0, c1)
+                edge.setColorAt(1.0, c2)
+                painter.setPen(QPen(edge, 1.3))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
             painter.restore()
@@ -731,22 +738,29 @@ class LiquidGlassRenderer:
 
                     if aura_strength > 0.001:
                         painter.setOpacity(aura_strength)
-                        base_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-                        p_col = QColor(
-                            min(255, 12 + self._aura_primary.red() // 7),
-                            min(255, 8 + self._aura_primary.green() // 9),
-                            min(255, 11 + self._aura_primary.blue() // 8),
-                            base_alpha,
-                        )
-                        s_col = QColor(
-                            min(255, 8 + self._aura_secondary.red() // 8),
-                            min(255, 6 + self._aura_secondary.green() // 10),
-                            min(255, 9 + self._aura_secondary.blue() // 9),
-                            min(244, base_alpha + 14),
-                        )
-                        base_grad.setColorAt(0.0, p_col)
-                        base_grad.setColorAt(1.0, s_col)
-                        painter.fillRect(rect, base_grad)
+                        if is_compact and is_idle_wine:
+                            # Píldora compacta en reposo: negro OLED dominante con dos sutiles destellos vino
+                            base_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+                            base_grad.setColorAt(0.0, QColor(0, 0, 0, 250))
+                            base_grad.setColorAt(1.0, QColor(3, 1, 2, 252))
+                            painter.fillRect(rect, base_grad)
+                        else:
+                            base_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+                            p_col = QColor(
+                                min(255, 12 + self._aura_primary.red() // 7),
+                                min(255, 8 + self._aura_primary.green() // 9),
+                                min(255, 11 + self._aura_primary.blue() // 8),
+                                base_alpha,
+                            )
+                            s_col = QColor(
+                                min(255, 8 + self._aura_secondary.red() // 8),
+                                min(255, 6 + self._aura_secondary.green() // 10),
+                                min(255, 9 + self._aura_secondary.blue() // 9),
+                                min(244, base_alpha + 14),
+                            )
+                            base_grad.setColorAt(0.0, p_col)
+                            base_grad.setColorAt(1.0, s_col)
+                            painter.fillRect(rect, base_grad)
 
                         if not is_compact:
                             # Glass Adaptado expandido: base obsidian ahumada con tinte vino sutil + luz difusa del aura
@@ -795,6 +809,23 @@ class LiquidGlassRenderer:
                                     strength=aura_strength,
                                     is_oled_music=False,
                                     intensity=audio_intensity,
+                                )
+                            elif is_idle_wine:
+                                self._fill_soft_spot(
+                                    painter,
+                                    rect,
+                                    QPointF(rect.left() + rect.width() * 0.12, rect.bottom()),
+                                    rect.width() * 0.24,
+                                    QColor(138, 18, 40),
+                                    22,
+                                )
+                                self._fill_soft_spot(
+                                    painter,
+                                    rect,
+                                    QPointF(rect.right() - rect.width() * 0.10, rect.bottom()),
+                                    rect.width() * 0.22,
+                                    QColor(96, 12, 30),
+                                    16,
                                 )
                             else:
                                 self._fill_soft_spot(
@@ -846,14 +877,20 @@ class LiquidGlassRenderer:
                     spec.setColorAt(1.0, QColor(255, 255, 255, 36))
                     painter.setPen(QPen(spec, 1.0))
                 elif theme.is_album_aura and aura_strength >= 0.5:
-                    c_edge = QColor(self._aura_primary).lighter(142)
-                    c_edge.setAlpha(min(220, int(160 * (1.0 - oled_mix) * edge_boost)))
-                    spec.setColorAt(0.0, c_edge)
-                    spec.setColorAt(0.5, QColor(255, 224, 232, min(96, int(48 * (1.0 - oled_mix) * edge_boost))))
-                    c_edge2 = QColor(self._aura_secondary).lighter(148)
-                    c_edge2.setAlpha(min(205, int(130 * (1.0 - oled_mix) * edge_boost)))
-                    spec.setColorAt(1.0, c_edge2)
-                    painter.setPen(QPen(spec, 1.15))
+                    if is_idle_wine:
+                        spec.setColorAt(0.0, QColor(168, 36, 62, 62))
+                        spec.setColorAt(0.5, QColor(255, 255, 255, 18))
+                        spec.setColorAt(1.0, QColor(118, 20, 42, 48))
+                        painter.setPen(QPen(spec, 1.0))
+                    else:
+                        c_edge = QColor(self._aura_primary).lighter(142)
+                        c_edge.setAlpha(min(220, int(160 * (1.0 - oled_mix) * edge_boost)))
+                        spec.setColorAt(0.0, c_edge)
+                        spec.setColorAt(0.5, QColor(255, 224, 232, min(96, int(48 * (1.0 - oled_mix) * edge_boost))))
+                        c_edge2 = QColor(self._aura_secondary).lighter(148)
+                        c_edge2.setAlpha(min(205, int(130 * (1.0 - oled_mix) * edge_boost)))
+                        spec.setColorAt(1.0, c_edge2)
+                        painter.setPen(QPen(spec, 1.15))
                 else:
                     spec.setColorAt(0.0, QColor(255, 255, 255, int(108 * (1.0 - oled_mix))))
                     spec.setColorAt(0.5, QColor(255, 255, 255, int(28 * (1.0 - oled_mix))))

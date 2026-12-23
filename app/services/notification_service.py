@@ -558,7 +558,7 @@ class NotificationService(QObject):
                             log.debug("Iteración UserNotificationListener: %s", exc)
                     if stop_ev.is_set() or self._stop_flag or not self.listener_enabled:
                         break
-                    interval = 8.0 if self._game_suspended else (0.35 if self._fast_poll else 2.0)
+                    interval = 8.0 if self._game_suspended else (0.18 if self._fast_poll else 2.0)
                     try:
                         await asyncio.wait_for(wake_ev.wait(), timeout=interval)
                     except asyncio.TimeoutError:

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from app.icons import draw_file_type_pixmap, get_icon
 from app.services.shelf_ocr_service import ShelfItem, ShelfOcrService
 from app.themes import ThemeSpec
+from app.ui.design_widgets import make_h_divider, make_hairline_sep
 from app.ui.thumbs import load_thumb
 
 
@@ -47,7 +48,7 @@ class _DraggableShelfCard(QFrame):
         self._item_path = item.path
         self._on_drag_state = on_drag_state
         self._drag_start = None
-        self.setObjectName("CardAlt")
+        self.setObjectName("FlatRow")
         self.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def _build_drag_pixmap(self) -> QPixmap:
@@ -134,9 +135,9 @@ class ShelfTab(QWidget):
         root.setSpacing(8)
 
         drop_card = QFrame()
-        drop_card.setObjectName("Card")
+        drop_card.setStyleSheet("background: transparent; border: none;")
         dl = QHBoxLayout(drop_card)
-        dl.setContentsMargins(14, 10, 14, 10)
+        dl.setContentsMargins(4, 4, 4, 4)
         dl.setSpacing(10)
 
         drop_hint = QLabel(
@@ -151,14 +152,16 @@ class ShelfTab(QWidget):
         btn_clear.clicked.connect(self.shelf.clear_all)
         dl.addWidget(btn_clear)
         root.addWidget(drop_card)
+        root.addWidget(make_h_divider(margin_x=2))
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.items_container = QWidget()
+        self.items_container.setStyleSheet("background: transparent;")
         self.items_layout = QVBoxLayout(self.items_container)
         self.items_layout.setContentsMargins(0, 0, 4, 0)
-        self.items_layout.setSpacing(6)
+        self.items_layout.setSpacing(0)
         self.items_layout.addStretch()
         scroll.setWidget(self.items_container)
         root.addWidget(scroll, 1)
@@ -211,10 +214,14 @@ class ShelfTab(QWidget):
 
         is_dark = self._theme.is_dark if self._theme else True
         icon_col = "rgba(255,255,255,135)" if is_dark else "#4B5563"
+        ins = 0
         for idx, item in enumerate(self.shelf.items):
+            if idx > 0:
+                self.items_layout.insertWidget(ins, make_hairline_sep())
+                ins += 1
             card = _DraggableShelfCard(item, on_drag_state=self._on_drag_state)
             hl = QHBoxLayout(card)
-            hl.setContentsMargins(12, 8, 12, 8)
+            hl.setContentsMargins(8, 8, 8, 8)
             hl.setSpacing(10)
 
             p_obj = Path(item.path)
@@ -264,7 +271,8 @@ class ShelfTab(QWidget):
             btn_del.clicked.connect(lambda _=False, iid=item.id: self.shelf.remove_item(iid))
             hl.addWidget(btn_del)
 
-            self.items_layout.insertWidget(idx, card)
+            self.items_layout.insertWidget(ins, card)
+            ins += 1
 
     @staticmethod
     def _open_file(path: str) -> None:

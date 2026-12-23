@@ -9,9 +9,12 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import os
 import re
 import struct
+import subprocess
 import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -101,6 +104,49 @@ def parse_discord_channel_url(url: str) -> tuple[str, str]:
     if not m:
         return "", ""
     return m.group(1), m.group(2)
+
+
+def find_discord_launch_command() -> Optional[list[str]]:
+    """Localiza el ejecutable de Discord en %LOCALAPPDATA% para iniciarlo minimizado."""
+    local_app = Path(os.environ.get("LOCALAPPDATA", "") or (Path.home() / "AppData" / "Local"))
+    for folder, exe_name in (
+        ("Discord", "Discord.exe"),
+        ("DiscordPTB", "DiscordPTB.exe"),
+        ("DiscordCanary", "DiscordCanary.exe"),
+    ):
+        base = local_app / folder
+        upd = base / "Update.exe"
+        if upd.is_file():
+            return [str(upd), "--processStart", exe_name, "--process-start-args", "--start-minimized"]
+        app_dirs = sorted(
+            (p for p in base.glob("app-*") if (p / exe_name).is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        if app_dirs:
+            return [str(app_dirs[0] / exe_name), "--start-minimized"]
+    return None
+
+
+def launch_discord_minimized() -> bool:
+    """Inicia Discord minimizado en segundo plano (con fallback a discord://)."""
+    cmd = find_discord_launch_command()
+    if cmd:
+        try:
+            subprocess.Popen(
+                cmd,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+            )
+            return True
+        except OSError as exc:
+            log.warning("No se pudo iniciar Discord con %s: %s", cmd[0], exc)
+    try:
+        os.startfile("discord://")
+        return True
+    except OSError as exc:
+        log.warning("No se pudo abrir protocolo discord://: %s", exc)
+        return False
 
 
 def matches_discord_trigger_game(
@@ -392,7 +438,13 @@ class DiscordService(QObject):
         if target_channel_name is not None:
             self.storage.set_setting("discord_target_channel_name", target_channel_name.strip())
         if channel_url is not None:
-            self.storage.set_setting("discord_channel_url", channel_url.strip())
+            clean_url = channel_url.strip()
+            if not clean_url:
+                self.storage.set_setting("discord_channel_url", "")
+            elif parse_discord_channel_url(clean_url) != ("", ""):
+                self.storage.set_setting("discord_channel_url", clean_url)
+            else:
+                log.warning("URL de canal Discord inválida ignorada: %s", clean_url)
         if trigger_games is not None:
             clean = [g.strip() for g in trigger_games if g.strip()]
             self.storage.set_setting("discord_trigger_games", clean)
@@ -632,24 +684,73 @@ class DiscordService(QObject):
 
         self._spawn("ailand-discord-state", _job)
 
-    def join_target_channel_async(self) -> None:
+    def is_discord_running(self) -> bool:
+        """Comprobación rápida y no bloqueante de si la Named Pipe local de Discord está activa."""
+        client = _DiscordIpcClient()
+        try:
+            return client.connect()
+        finally:
+            client.close()
+
+    def join_target_channel_async(self, auto_launch: bool = True) -> None:
         def _job() -> None:
             g_id, ch_id = self._effective_channel_ids()
             if not ch_id:
                 self._safe_emit(self.action_finished, False, "Configura un canal de voz de Discord.", self.last_voice_state)
                 return
+
             client: Optional[_DiscordIpcClient] = None
+            launched = False
             try:
-                client = self._open_authenticated_client(allow_interactive_auth=False)
-                client.command("SELECT_VOICE_CHANNEL", {"channel_id": ch_id, "force": True})
+                if not self.is_discord_running():
+                    if not auto_launch:
+                        raise RuntimeError("Discord no está abierto en este equipo.")
+                    self._safe_emit(self.action_finished, True, "Abriendo Discord para unirte...", self.last_voice_state)
+                    if not launch_discord_minimized():
+                        raise RuntimeError("No se pudo iniciar Discord automáticamente.")
+                    launched = True
+                    deadline = time.monotonic() + 30.0
+                    last_err: Optional[Exception] = None
+                    while time.monotonic() < deadline:
+                        if self._stop_event.is_set():
+                            return
+                        try:
+                            client = self._open_authenticated_client(allow_interactive_auth=False)
+                            break
+                        except Exception as exc:
+                            last_err = exc
+                            msg_low = str(exc).lower()
+                            if "autoriza" in msg_low or "client id" in msg_low:
+                                raise
+                            if self._stop_event.wait(0.8):
+                                return
+                    if client is None:
+                        raise last_err or RuntimeError("Discord tardó demasiado en iniciar.")
+                else:
+                    client = self._open_authenticated_client(allow_interactive_auth=False)
+
+                last_join_err: Optional[Exception] = None
+                max_tries = 3 if launched else 1
+                for attempt in range(max_tries):
+                    if self._stop_event.is_set():
+                        return
+                    try:
+                        client.command("SELECT_VOICE_CHANNEL", {"channel_id": ch_id, "force": True})
+                        last_join_err = None
+                        break
+                    except Exception as exc:
+                        last_join_err = exc
+                        if attempt + 1 < max_tries and self._stop_event.wait(1.5):
+                            return
+                if last_join_err is not None:
+                    raise last_join_err
+
                 state = self._read_state_from_client(client)
                 self._safe_emit(self.voice_state_updated, state)
                 self._safe_emit(self.action_finished, True, f"Conectado a {self.target_display_name()}", state)
             except Exception as exc:
                 # Respaldo deep-link si el usuario pegó un enlace de canal pero no autorizó RPC
                 if g_id and ch_id:
-                    import os
-
                     try:
                         os.startfile(f"discord://-/channels/{g_id}/{ch_id}")
                         self._safe_emit(self.action_finished, True, f"Abriendo {self.target_display_name()} en Discord", self.last_voice_state)

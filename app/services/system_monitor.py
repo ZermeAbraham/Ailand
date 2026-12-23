@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import winreg
 from ctypes import byref, wintypes
@@ -349,8 +350,25 @@ def is_borderless_game(
     return False
 
 
-def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool]:
-    """Devuelve (exe_name_lower, exe_path_lower, cls_lower, is_fullscreen, has_caption, d3d_exclusive)."""
+def is_process_alive(pid: int) -> bool:
+    """Devuelve True si el proceso con ese PID sigue ejecutándose (STILL_ACTIVE=259)."""
+    if not pid or int(pid) <= 0:
+        return False
+    k32 = ctypes.windll.kernel32
+    h_proc = k32.OpenProcess(0x1000, False, int(pid))
+    if not h_proc:
+        return False
+    try:
+        code = wintypes.DWORD(0)
+        if k32.GetExitCodeProcess(h_proc, byref(code)):
+            return int(code.value) == 259
+        return False
+    finally:
+        k32.CloseHandle(h_proc)
+
+
+def _foreground_info(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool, int, bool]:
+    """Devuelve (exe_name, exe_path, cls_lower, is_fs, has_caption, d3d_fs, pid, is_own)."""
     u32 = ctypes.windll.user32
     d3d_fs = False
     try:
@@ -363,20 +381,24 @@ def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, str, str, bool, 
 
     hwnd = int(u32.GetForegroundWindow() or 0)
     if not hwnd or hwnd == own_hwnd:
-        return "", "", "", False, True, d3d_fs
+        return "", "", "", False, True, d3d_fs, 0, (hwnd == own_hwnd and hwnd != 0)
+
+    pid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(hwnd, byref(pid))
+    pid_val = int(pid.value or 0)
+    if pid_val and pid_val == os.getpid():
+        return "", "", "", False, True, d3d_fs, pid_val, True
 
     cls_buf = ctypes.create_unicode_buffer(128)
     u32.GetClassNameW(hwnd, cls_buf, 128)
     cls_val = cls_buf.value or ""
     if cls_val in _SHELL_IGNORE_CLASSES:
-        return "", "", "", False, True, d3d_fs
+        return "", "", "", False, True, d3d_fs, pid_val, False
 
     exe_name = ""
     exe_path = ""
-    pid = wintypes.DWORD(0)
-    u32.GetWindowThreadProcessId(hwnd, byref(pid))
-    if pid.value:
-        h_proc = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid.value))
+    if pid_val:
+        h_proc = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid_val)
         if h_proc:
             try:
                 sz = wintypes.DWORD(512)
@@ -418,7 +440,13 @@ def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, str, str, bool, 
     except Exception:
         pass
 
-    return exe_name, exe_path, cls_val.lower(), is_fs, has_caption, d3d_fs
+    return exe_name, exe_path, cls_val.lower(), is_fs, has_caption, d3d_fs, pid_val, False
+
+
+def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool]:
+    """Wrapper retrocompatible de 6 elementos: (exe, path, cls_lower, is_fs, has_caption, d3d_fs)."""
+    exe, exe_path, cls_low, is_fs, has_caption, d3d_fs, _pid, _is_own = _foreground_info(own_hwnd)
+    return exe, exe_path, cls_low, is_fs, has_caption, d3d_fs
 
 
 class SystemMonitorService(QObject):
@@ -426,6 +454,7 @@ class SystemMonitorService(QObject):
 
     fullscreen_changed = Signal(bool)
     heavy_game_changed = Signal(bool, str)
+    game_process_exited = Signal(str, int)
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -436,6 +465,9 @@ class SystemMonitorService(QObject):
         self._is_fullscreen: bool = False
         self._active_game: str = ""
         self._active_game_path: str = ""
+        self._active_game_pid: int = 0
+        self._tracked_game_exe: str = ""
+        self._tracked_game_pid: int = 0
         self._win_event_hook: int = 0
         self._win_event_cb = None
         self._stopped: bool = False
@@ -447,6 +479,14 @@ class SystemMonitorService(QObject):
     @property
     def active_game_path(self) -> str:
         return self._active_game_path
+
+    @property
+    def active_game_pid(self) -> int:
+        return self._active_game_pid
+
+    def is_active_game_process_alive(self, pid: int = 0) -> bool:
+        target = int(pid or self._active_game_pid or self._tracked_game_pid or 0)
+        return is_process_alive(target) if target > 0 else False
 
     def _install_foreground_hook(self) -> None:
         if self._win_event_hook:
@@ -522,6 +562,9 @@ class SystemMonitorService(QObject):
             if self._active_game:
                 self._active_game = ""
                 self._active_game_path = ""
+                self._active_game_pid = 0
+                self._tracked_game_exe = ""
+                self._tracked_game_pid = 0
                 self.heavy_game_changed.emit(False, "")
 
     def stop(self) -> None:
@@ -529,10 +572,28 @@ class SystemMonitorService(QObject):
         self._timer.stop()
         self._uninstall_foreground_hook()
 
+    def _check_tracked_game_exit(self) -> None:
+        if self._tracked_game_pid > 0 and not is_process_alive(self._tracked_game_pid):
+            dead_exe = self._tracked_game_exe
+            dead_pid = self._tracked_game_pid
+            self._tracked_game_exe = ""
+            self._tracked_game_pid = 0
+            if self._active_game_pid == dead_pid:
+                self._active_game_pid = 0
+            self.game_process_exited.emit(dead_exe, dead_pid)
+
     def _poll(self) -> None:
         if self._stopped or not (self._watch_fullscreen or self._watch_games):
             return
-        exe, exe_path, cls_low, is_fs, has_caption, d3d_fs = _foreground_exe_and_fullscreen(self._own_hwnd)
+
+        # Primero verificar si un juego previamente rastreado cerró realmente
+        if self._watch_games and self._tracked_game_pid > 0:
+            self._check_tracked_game_exit()
+
+        exe, exe_path, cls_low, is_fs, has_caption, d3d_fs, pid_val, is_own = _foreground_info(self._own_hwnd)
+        # No emitir falso heavy_game_changed(False) ni perder fullscreen al hacer clic en nuestra propia isla
+        if is_own:
+            return
 
         if self._watch_games:
             is_game = is_borderless_game(
@@ -548,9 +609,18 @@ class SystemMonitorService(QObject):
             if bool(new_game) != bool(self._active_game):
                 self._active_game = new_game
                 self._active_game_path = exe_path if new_game else ""
+                self._active_game_pid = pid_val if new_game else 0
+                if new_game and pid_val > 0:
+                    self._tracked_game_exe = new_game.lower()
+                    self._tracked_game_pid = pid_val
                 self.heavy_game_changed.emit(bool(new_game), new_game)
-            elif new_game and exe_path:
-                self._active_game_path = exe_path
+            elif new_game:
+                if exe_path:
+                    self._active_game_path = exe_path
+                if pid_val > 0:
+                    self._active_game_pid = pid_val
+                    self._tracked_game_exe = new_game.lower()
+                    self._tracked_game_pid = pid_val
         else:
             is_game = False
 

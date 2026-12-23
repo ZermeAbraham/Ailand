@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -17,9 +18,13 @@ from app.ui.mascot import get_idle_seconds
 log = logging.getLogger("ailand.context")
 
 _EVENT_SYSTEM_FOREGROUND = 0x0003
+_EVENT_OBJECT_NAMECHANGE = 0x800C
 _WINEVENT_OUTOFCONTEXT = 0x0000
 _WINEVENT_SKIPOWNPROCESS = 0x0002
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_FG_DEBOUNCE_MS = 420
+_IDLE_HYSTERESIS_MS = 8000
+_MEETING_CONFIRM_MS = 3500
 
 STUDY_DWELL_SEC = 180.0       # 3 min en estudio/código antes de sugerir Pomodoro
 LONG_SESSION_SEC = 3000.0     # 50 min de trabajo activo continuo antes de sugerir descanso
@@ -249,6 +254,8 @@ def _read_foreground_exe_and_title(own_hwnd: int = 0) -> tuple[str, str]:
 
         pid = wintypes.DWORD(0)
         u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value or 0) == os.getpid():
+            return "", ""
         exe_name = ""
         if pid.value:
             h_proc = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid.value))
@@ -287,18 +294,36 @@ class ContextService(QObject):
         self._stopped = False
 
         self._hook_handle: int = 0
+        self._name_hook_handle: int = 0
         self._win_event_cb = None
+        self._name_event_cb = None
 
         self._current_context: ActivityContext = IDLE_CONTEXT
         self._context_started_mono: float = time.monotonic()
         self._active_work_started_mono: Optional[float] = None
         self._last_any_suggestion_mono: float = -1e9
         self._cooldown_until: dict[str, float] = {}
+        self._pending_meeting_ctx: Optional[ActivityContext] = None
 
         self._dwell_timer = QTimer(self)
         self._dwell_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self._dwell_timer.setInterval(15_000)
         self._dwell_timer.timeout.connect(self._on_dwell_tick)
+
+        self._fg_debounce_timer = QTimer(self)
+        self._fg_debounce_timer.setSingleShot(True)
+        self._fg_debounce_timer.setInterval(_FG_DEBOUNCE_MS)
+        self._fg_debounce_timer.timeout.connect(self._poll_foreground)
+
+        self._idle_hysteresis_timer = QTimer(self)
+        self._idle_hysteresis_timer.setSingleShot(True)
+        self._idle_hysteresis_timer.setInterval(_IDLE_HYSTERESIS_MS)
+        self._idle_hysteresis_timer.timeout.connect(self._commit_idle_reset)
+
+        self._meeting_confirm_timer = QTimer(self)
+        self._meeting_confirm_timer.setSingleShot(True)
+        self._meeting_confirm_timer.setInterval(_MEETING_CONFIRM_MS)
+        self._meeting_confirm_timer.timeout.connect(self._emit_confirmed_meeting_suggestion)
 
     @property
     def current_context(self) -> ActivityContext:
@@ -347,8 +372,14 @@ class ContextService(QObject):
         self._sync_running_state()
 
     def set_suspended(self, suspended: bool) -> None:
+        was_suspended = self._suspended
         self._suspended = bool(suspended)
         self._sync_running_state()
+        if was_suspended and not self._suspended and not self._stopped:
+            try:
+                QTimer.singleShot(200, self, self._poll_foreground)
+            except RuntimeError:
+                pass
 
     def start(self) -> None:
         self._stopped = False
@@ -357,6 +388,10 @@ class ContextService(QObject):
     def stop(self) -> None:
         self._stopped = True
         self._dwell_timer.stop()
+        self._fg_debounce_timer.stop()
+        self._idle_hysteresis_timer.stop()
+        self._meeting_confirm_timer.stop()
+        self._pending_meeting_ctx = None
         self._uninstall_hook()
 
     def _sync_running_state(self) -> None:
@@ -370,7 +405,19 @@ class ContextService(QObject):
                 self._dwell_timer.stop()
         else:
             self._dwell_timer.stop()
+            self._fg_debounce_timer.stop()
+            self._idle_hysteresis_timer.stop()
+            self._meeting_confirm_timer.stop()
+            self._pending_meeting_ctx = None
             self._uninstall_hook()
+
+    def _schedule_fg_poll(self) -> None:
+        if self._stopped or self._suspended:
+            return
+        try:
+            self._fg_debounce_timer.start()
+        except RuntimeError:
+            pass
 
     def _install_hook(self) -> None:
         if self._hook_handle:
@@ -390,9 +437,18 @@ class ContextService(QObject):
             def _on_fg(_hook, _ev, _hwnd, _id_obj, _id_child, _tid, _ms) -> None:
                 if self._stopped or self._suspended or not self._hook_handle:
                     return
+                self._schedule_fg_poll()
+
+            def _on_name(_hook, _ev, hwnd, id_obj, id_child, _tid, _ms) -> None:
+                if self._stopped or self._suspended or not self._name_hook_handle:
+                    return
+                if int(id_obj) != 0 or int(id_child) != 0:
+                    return
                 try:
-                    QTimer.singleShot(0, self, self._poll_foreground)
-                except RuntimeError:
+                    fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                    if fg and int(hwnd or 0) == fg:
+                        self._schedule_fg_poll()
+                except Exception:
                     pass
 
             self._win_event_cb = cb_type(_on_fg)
@@ -406,10 +462,21 @@ class ContextService(QObject):
                 _WINEVENT_OUTOFCONTEXT | _WINEVENT_SKIPOWNPROCESS,
             )
             self._hook_handle = int(hook or 0)
+
+            self._name_event_cb = cb_type(_on_name)
+            nhook = ctypes.windll.user32.SetWinEventHook(
+                _EVENT_OBJECT_NAMECHANGE,
+                _EVENT_OBJECT_NAMECHANGE,
+                0,
+                self._name_event_cb,
+                0,
+                0,
+                _WINEVENT_OUTOFCONTEXT | _WINEVENT_SKIPOWNPROCESS,
+            )
+            self._name_hook_handle = int(nhook or 0)
         except Exception as exc:
             log.debug("ContextService hook no disponible: %s", exc)
-            self._hook_handle = 0
-            self._win_event_cb = None
+            self._uninstall_hook()
 
     def _uninstall_hook(self) -> None:
         if self._hook_handle:
@@ -419,6 +486,42 @@ class ContextService(QObject):
                 pass
             self._hook_handle = 0
             self._win_event_cb = None
+        if self._name_hook_handle:
+            try:
+                ctypes.windll.user32.UnhookWinEvent(wintypes.HANDLE(self._name_hook_handle))
+            except Exception:
+                pass
+            self._name_hook_handle = 0
+            self._name_event_cb = None
+
+    def _commit_idle_reset(self) -> None:
+        if self._current_context.kind == "idle":
+            self._active_work_started_mono = None
+
+    def _emit_confirmed_meeting_suggestion(self) -> None:
+        if self._stopped or self._suspended or not self._suggestions_enabled:
+            return
+        ctx = self._pending_meeting_ctx
+        self._pending_meeting_ctx = None
+        if ctx is None or self._current_context.kind != "meeting":
+            return
+        st = self._get_runtime_state()
+        if not bool(st.get("can_suggest", True)) or not bool(st.get("media_playing", False)):
+            return
+        now = time.monotonic()
+        if self._is_on_cooldown("meeting_pause_music", now):
+            return
+        sugg = ContextualSuggestion(
+            kind="meeting_pause_music",
+            title=f"Llamada en {ctx.app_display}",
+            subtitle="¿Pausar la música ahora?",
+            category="context_meeting",
+            primary_label="Pausar",
+            secondary_label="Ignorar",
+            action_id="pause_music",
+        )
+        self._mark_emitted(sugg.kind, now, counts_for_global_gap=False)
+        self.suggestion_ready.emit(sugg)
 
     def _poll_foreground(self) -> None:
         if self._stopped or self._suspended:
@@ -427,13 +530,27 @@ class ContextService(QObject):
         if not exe_name:
             return
         st = self._get_runtime_state()
-        self.process_foreground(
+        ctx = self.process_foreground(
             exe_name=exe_name,
             window_title=title,
             media_playing=bool(st.get("media_playing", False)),
             pomodoro_running=bool(st.get("pomodoro_running", False)),
             can_suggest=bool(st.get("can_suggest", True)),
+            _from_live_poll=True,
         )
+        if (
+            self._suggestions_enabled
+            and bool(st.get("can_suggest", True))
+            and ctx.kind == "meeting"
+            and bool(st.get("media_playing", False))
+            and not self._is_on_cooldown("meeting_pause_music", time.monotonic())
+        ):
+            self._pending_meeting_ctx = ctx
+            if not self._meeting_confirm_timer.isActive():
+                self._meeting_confirm_timer.start()
+        elif ctx.kind != "meeting":
+            self._pending_meeting_ctx = None
+            self._meeting_confirm_timer.stop()
 
     def _on_dwell_tick(self) -> None:
         if self._stopped or self._suspended or not self._suggestions_enabled:
@@ -469,6 +586,7 @@ class ContextService(QObject):
         media_playing: bool = False,
         pomodoro_running: bool = False,
         can_suggest: bool = True,
+        _from_live_poll: bool = False,
     ) -> ActivityContext:
         """Actualiza contexto a partir de una app en foco y evalúa sugerencias inmediatas."""
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -480,15 +598,21 @@ class ContextService(QObject):
             if kind_changed:
                 self._context_started_mono = now
             if ctx.kind in ("study", "coding", "creative", "writing"):
+                self._idle_hysteresis_timer.stop()
                 if self._active_work_started_mono is None:
                     self._active_work_started_mono = now
             elif ctx.kind == "idle":
-                self._active_work_started_mono = None
+                if _from_live_poll:
+                    if not self._idle_hysteresis_timer.isActive():
+                        self._idle_hysteresis_timer.start()
+                else:
+                    self._active_work_started_mono = None
             if self._enabled:
                 self.context_changed.emit(ctx)
 
         if (
-            self._suggestions_enabled
+            not _from_live_poll
+            and self._suggestions_enabled
             and can_suggest
             and ctx.kind == "meeting"
             and media_playing

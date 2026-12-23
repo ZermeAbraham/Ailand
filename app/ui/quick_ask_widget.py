@@ -120,13 +120,15 @@ class QuickAskWidget(QWidget):
 
         root.addLayout(bar)
 
-        # ── Tarjeta de conversión instantánea local (estilo Nusa) ────────────
+        # ── Conversor instantáneo local (plano OLED con divisor fino) ───────
         self.conv_card = QFrame()
-        self.conv_card.setObjectName("CardAlt")
-        self.conv_card.setMinimumHeight(48)
+        self.conv_card.setStyleSheet(
+            "QFrame { background: transparent; border: none; border-top: 1px solid rgba(255,255,255,20); }"
+        )
+        self.conv_card.setMinimumHeight(46)
         self.conv_card.setVisible(False)
         cl = QHBoxLayout(self.conv_card)
-        cl.setContentsMargins(12, 8, 10, 8)
+        cl.setContentsMargins(6, 8, 6, 6)
         cl.setSpacing(10)
 
         self.conv_val_lbl = QLabel("")
@@ -142,13 +144,15 @@ class QuickAskWidget(QWidget):
         cl.addWidget(self.btn_copy_conv)
         root.addWidget(self.conv_card)
 
-        # ── Tarjeta de respuesta rápida Gemini ───────────────────────────────
+        # ── Respuesta rápida Gemini (plana OLED con divisor fino) ────────────
         self.reply_card = QFrame()
-        self.reply_card.setObjectName("CardAlt")
-        self.reply_card.setMinimumHeight(144)
+        self.reply_card.setStyleSheet(
+            "QFrame { background: transparent; border: none; border-top: 1px solid rgba(255,255,255,20); }"
+        )
+        self.reply_card.setMinimumHeight(140)
         self.reply_card.setVisible(False)
         rl = QVBoxLayout(self.reply_card)
-        rl.setContentsMargins(12, 8, 12, 8)
+        rl.setContentsMargins(6, 8, 6, 4)
         rl.setSpacing(6)
 
         self.reply_scroll = QScrollArea()

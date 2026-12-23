@@ -24,6 +24,7 @@ from app.services.discord_service import (
     DiscordVoiceState,
     decode_ipc_frame,
     encode_ipc_frame,
+    find_discord_launch_command,
     matches_discord_trigger_game,
     parse_discord_channel_url,
 )
@@ -67,6 +68,66 @@ class V45FeaturesTests(unittest.TestCase):
         self.assertTrue(matches_discord_trigger_game("cs2.exe", "Counter-Strike 2", games))
         self.assertTrue(matches_discord_trigger_game("VALORANT-Win64-Shipping.exe", "Valorant", games))
         self.assertFalse(matches_discord_trigger_game("eldenring.exe", "Elden Ring", games))
+
+    def test_discord_auto_launch_command_and_closed_prompt(self) -> None:
+        fake_local = self.tmp / "LocalApp"
+        upd = fake_local / "Discord" / "Update.exe"
+        upd.parent.mkdir(parents=True, exist_ok=True)
+        upd.write_bytes(b"MZ")
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(fake_local)}):
+            cmd = find_discord_launch_command()
+        self.assertEqual(
+            cmd,
+            [str(upd), "--processStart", "Discord.exe", "--process-start-args", "--start-minimized"],
+        )
+
+        # Fallback a app-*/Discord.exe si no existe Update.exe
+        upd.unlink()
+        app_exe = fake_local / "Discord" / "app-1.0.9999" / "Discord.exe"
+        app_exe.parent.mkdir(parents=True, exist_ok=True)
+        app_exe.write_bytes(b"MZ")
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(fake_local)}):
+            cmd2 = find_discord_launch_command()
+        self.assertEqual(cmd2, [str(app_exe), "--start-minimized"])
+
+        # join_target_channel_async(auto_launch=True) abre Discord si está cerrado y reintenta hasta conectar
+        st = StorageManager(self.tmp / "disc_autolaunch.db")
+        svc = DiscordService(st)
+        events: list[tuple[bool, str]] = []
+        svc.action_finished.connect(lambda ok, msg, _s: events.append((ok, msg)))
+        try:
+            svc.save_config(
+                enabled=True,
+                client_id="123456",
+                target_guild_name="pordos",
+                target_channel_id="999888777",
+                target_channel_name="General",
+            )
+            fake_client = mock.MagicMock()
+            fake_state = DiscordVoiceState(connected=True, in_call=True, channel_id="999888777", channel_name="General")
+            with (
+                mock.patch.object(svc, "is_discord_running", return_value=False),
+                mock.patch("app.services.discord_service.launch_discord_minimized", return_value=True) as m_launch,
+                mock.patch.object(
+                    svc,
+                    "_open_authenticated_client",
+                    side_effect=[RuntimeError("Discord no está abierto"), fake_client],
+                ),
+                mock.patch.object(svc, "_read_state_from_client", return_value=fake_state),
+            ):
+                svc.join_target_channel_async(auto_launch=True)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not any("Conectado" in msg for _, msg in events):
+                    pump_events(0.03)
+                m_launch.assert_called_once()
+                self.assertTrue(any("Abriendo Discord" in msg for _, msg in events))
+                self.assertTrue(any(ok and "Conectado" in msg for ok, msg in events))
+                fake_client.command.assert_called_with(
+                    "SELECT_VOICE_CHANNEL", {"channel_id": "999888777", "force": True}
+                )
+        finally:
+            svc.shutdown()
+            st.close()
 
     def test_discord_secret_dpapi_storage(self) -> None:
         st = StorageManager(self.tmp / "disc.db")
@@ -217,6 +278,56 @@ class V45FeaturesTests(unittest.TestCase):
                 isl._on_heavy_game_changed(False, "")
                 self.assertEqual(isl._toast_category, "discord")
                 self.assertEqual([a.id for a in isl._toast_actions], ["hangup_discord", "stay_discord"])
+
+                # Sesión con PID no vuelve a preguntar tras haber preguntado para ese (exe, pid)
+                isl._discord_joined_for_game = False
+                isl.contextual._discord_prompted_sessions.clear()
+                isl.contextual._discord_prompted_exe_until.clear()
+                with mock.patch.object(isl.discord, "is_discord_running", return_value=False):
+                    self.assertTrue(isl.contextual.prompt_discord_on_game_start("cs2.exe", "Counter-Strike 2", pid=4242))
+                    self.assertIn("Abrir Discord", isl._toast_title)
+                    self.assertEqual(isl._toast_actions[0].label, "Abrir y unir")
+                isl.contextual._finish_toast_dismiss(run_cb=True)
+                self.assertFalse(isl.contextual.prompt_discord_on_game_start("cs2.exe", "Counter-Strike 2", pid=4242))
+
+                # Clic en zona vacía de toast accionable NO dispara acción primaria, solo descarta
+                fired: list[str] = []
+                dismissed: list[bool] = []
+                isl.show_toast(
+                    "Prueba",
+                    "Sub",
+                    duration_ms=5000,
+                    category="info",
+                    actions=[ToastAction("go", "Aceptar", True, lambda: fired.append("go"))],
+                    on_dismiss=lambda: dismissed.append(True),
+                )
+                from PySide6.QtCore import QPointF
+
+                isl.contextual.handle_toast_action_click(QPointF(-50.0, -50.0))
+                self.assertEqual(fired, [])
+                self.assertEqual(dismissed, [True])
+
+                # URL Discord inválida rechazada en save_config()
+                isl.discord.save_config(channel_url="http://127.0.0.1")
+                self.assertEqual(isl.discord.get_config()["channel_url"], "")
+
+                # GamerHubWidget incluye pestaña 'discord' y actualiza estado
+                isl.open_game_bar(force_over_game=True)
+                pump_events(0.05)
+                gb = isl._game_bar_widget
+                self.assertIsNotNone(gb)
+                self.assertIn("discord", gb.TABS_ORDER)
+                gb.switch_tab("discord")
+                self.assertEqual(gb.current_tab(), "discord")
+                gb.update_discord_state(
+                    DiscordVoiceState(connected=True, in_call=True, channel_name="General", guild_name="pordos", muted=True),
+                    target_name="pordos · General",
+                    enabled=True,
+                )
+                self.assertIn("General", gb.disc_title_lbl.full_text())
+                self.assertEqual(gb.btn_disc_mute.text(), "Desmutear")
+                isl.collapse_game_bar()
+                pump_events(0.05)
             finally:
                 isl.shutdown()
                 isl.close()

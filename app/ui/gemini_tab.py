@@ -25,6 +25,7 @@ from app.icons import get_icon
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.gemini_service import GeminiService
 from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet
+from app.ui.design_widgets import make_h_divider
 
 
 def _md_to_rich_html(text: str) -> str:
@@ -105,9 +106,10 @@ class GeminiTab(QWidget):
         root.addLayout(top_row)
 
         self.key_missing_banner = QFrame(self)
-        self.key_missing_banner.setObjectName("CardAlt")
+        self.key_missing_banner.setObjectName("FlatRow")
+        self.key_missing_banner.setStyleSheet("QFrame#FlatRow { background: transparent; border-bottom: 1px solid rgba(255,255,255,18); border-radius: 0px; }")
         kbl = QHBoxLayout(self.key_missing_banner)
-        kbl.setContentsMargins(10, 7, 10, 7)
+        kbl.setContentsMargins(6, 6, 6, 6)
         kbl.setSpacing(8)
         kb_lbl = QLabel(
             "Falta tu API Key de Google AI Studio para usar Gemini. El conversor y calculadora locales siguen funcionando sin clave."
@@ -122,24 +124,26 @@ class GeminiTab(QWidget):
         root.addWidget(self.key_missing_banner)
         self.key_missing_banner.setVisible(not bool(self.gemini.get_api_key()))
 
-        # ── Área amplia de conversación ──────────────────────────────────────
+        # ── Área amplia de conversación (plana OLED con divisores finos) ──────
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.msgs_container = QWidget()
+        self.msgs_container.setStyleSheet("background: transparent;")
         self.msgs_layout = QVBoxLayout(self.msgs_container)
-        self.msgs_layout.setContentsMargins(4, 4, 8, 4)
-        self.msgs_layout.setSpacing(8)
+        self.msgs_layout.setContentsMargins(4, 2, 8, 4)
+        self.msgs_layout.setSpacing(0)
         self.msgs_layout.addStretch()
         self.scroll.setWidget(self.msgs_container)
         root.addWidget(self.scroll, 1)
 
         # ── Banda de Conversor Instantáneo (estilo Nusa) + Adjunto ───────────
         self.conv_strip = QFrame()
-        self.conv_strip.setObjectName("CardAlt")
+        self.conv_strip.setObjectName("FlatRow")
+        self.conv_strip.setStyleSheet("QFrame#FlatRow { background: transparent; border-top: 1px solid rgba(255,255,255,18); border-radius: 0px; }")
         self.conv_strip.setVisible(False)
         csl = QHBoxLayout(self.conv_strip)
-        csl.setContentsMargins(12, 6, 10, 6)
+        csl.setContentsMargins(8, 6, 8, 6)
         csl.setSpacing(10)
         self.conv_val_lbl = QLabel("")
         self.conv_val_lbl.setObjectName("TitleMd")
@@ -380,22 +384,33 @@ class GeminiTab(QWidget):
 
     def _create_bubble(self, role: str, text: str, model_tag: str = "") -> QFrame:
         card = QFrame()
-        card.setObjectName("Card" if role == "user" else "CardAlt")
+        if role == "user":
+            accent = self._theme.accent if self._theme else "#E0526D"
+            card.setStyleSheet(
+                f"QFrame {{ background: transparent; border: none; border-left: 2px solid {accent}; border-radius: 0px; }}"
+            )
+        else:
+            card.setStyleSheet("QFrame { background: transparent; border: none; border-radius: 0px; }")
         vl = QVBoxLayout(card)
-        vl.setContentsMargins(12, 9, 12, 9)
+        vl.setContentsMargins(10 if role == "user" else 4, 8, 4, 8)
         vl.setSpacing(4)
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
         label_txt = "Tú" if role == "user" else ("Aviso" if role == "error" else (model_tag or "Gemini"))
         tag = QLabel(label_txt)
-        tag.setObjectName("Badge" if role != "error" else "Muted")
+        tag.setObjectName("Muted")
+        tag.setStyleSheet(
+            "font-size: 11px; font-weight: 700; letter-spacing: 0.3px; background: transparent; border: none;"
+        )
         hdr.addWidget(tag)
         hdr.addStretch()
 
         if role == "model" and not text.startswith("Pensando con "):
             btn_copy = QPushButton("Copiar")
-            btn_copy.setObjectName("ChipBtn")
+            btn_copy.setObjectName("GhostBtn")
+            btn_copy.setFixedHeight(22)
+            btn_copy.setStyleSheet("font-size: 11px; padding: 1px 7px; border-radius: 6px;")
             btn_copy.clicked.connect(lambda _=False, t=text: self._copy_bubble_text(t))
             hdr.addWidget(btn_copy)
 
@@ -406,7 +421,9 @@ class GeminiTab(QWidget):
         body.setTextFormat(Qt.TextFormat.RichText)
         body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         if role == "error" and self._theme:
-            body.setStyleSheet(f"color: {self._theme.danger};")
+            body.setStyleSheet(f"color: {self._theme.danger}; background: transparent; border: none;")
+        else:
+            body.setStyleSheet("background: transparent; border: none;")
         vl.addWidget(body)
         card._tag_lbl = tag  # type: ignore[attr-defined]
         card._body_lbl = body  # type: ignore[attr-defined]
@@ -419,6 +436,8 @@ class GeminiTab(QWidget):
             self._on_toast("Copiado", f"{len(text)} caracteres copiados")
 
     def _append_bubble(self, role: str, text: str, model_tag: str = "", count_history: bool = True) -> None:
+        if self.msgs_layout.count() > 1:
+            self.msgs_layout.insertWidget(self.msgs_layout.count() - 1, make_h_divider(margin_x=2))
         card = self._create_bubble(role, text, model_tag=model_tag)
         self.msgs_layout.insertWidget(self.msgs_layout.count() - 1, card)
         if count_history:

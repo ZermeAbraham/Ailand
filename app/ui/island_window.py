@@ -960,6 +960,7 @@ class IslandWindow(QWidget):
             on_dialog_state=self._set_suppress_collapse,
             on_drag_state=self._set_outgoing_drag_state,
             on_edit_image=self.open_screenshot_editor,
+            on_preview_image=self.open_image_preview,
         )
         tab.refresh()
         self._clipboard_dirty = False
@@ -1145,6 +1146,7 @@ class IslandWindow(QWidget):
         self.clipboard.recent_captured.connect(self._on_recent_clip_captured)
 
         self.screenshot.prepare_capture.connect(self._on_prepare_screenshot)
+        self.screenshot.about_to_copy.connect(self.contextual._stamp_own_copy)
         self.screenshot.capture_finished.connect(self._on_screenshot_done)
         self.screenshot.capture_cancelled.connect(self._on_screenshot_cancelled)
 
@@ -1166,6 +1168,7 @@ class IslandWindow(QWidget):
 
         self.sys_monitor.fullscreen_changed.connect(self._on_fullscreen_changed)
         self.sys_monitor.heavy_game_changed.connect(self._on_heavy_game_changed)
+        self.sys_monitor.game_process_exited.connect(self.contextual.on_game_process_exited)
         self.context_service.context_changed.connect(self._on_context_changed)
         self.context_service.suggestion_ready.connect(self._on_contextual_suggestion)
         self.context_service.configure(self._contextual_mode, self._contextual_suggestions)
@@ -1671,8 +1674,11 @@ class IslandWindow(QWidget):
     def _add_file_to_shelf_with_toast(self, path: str) -> None:
         self.contextual.add_file_to_shelf_with_toast(path)
 
-    def open_screenshot_editor(self, image_path: str) -> None:
-        self.contextual.open_screenshot_editor(image_path)
+    def open_image_preview(self, image_path: str) -> None:
+        self.contextual.open_image_preview(image_path)
+
+    def open_screenshot_editor(self, image_path: str, image=None) -> None:
+        self.contextual.open_screenshot_editor(image_path, image=image)
 
     def _on_editor_image_saved(self, path: str, _img) -> None:
         self.contextual.on_editor_image_saved(path, _img)
@@ -2386,6 +2392,7 @@ class IslandWindow(QWidget):
         category: str = "info",
         badge_text: str = "",
         actions: Optional[list[ToastAction]] = None,
+        on_dismiss=None,
     ) -> None:
         self.contextual.show_toast(
             title,
@@ -2394,6 +2401,7 @@ class IslandWindow(QWidget):
             category=category,
             badge_text=badge_text,
             actions=actions,
+            on_dismiss=on_dismiss,
         )
 
     def _end_toast(self) -> None:
@@ -2727,8 +2735,12 @@ class IslandWindow(QWidget):
         if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             try:
                 msg = wintypes.MSG.from_address(int(message))
-                if msg.message == 0x0021 and self._state == "toast" and self._toast_category == "otp":
-                    # WM_MOUSEACTIVATE -> MA_NOACTIVATE (3): no robar foco de la ventana donde se va a pegar
+                if (
+                    msg.message == 0x0021
+                    and self._state == "toast"
+                    and (self._toast_category == "otp" or bool(self._toast_actions))
+                ):
+                    # WM_MOUSEACTIVATE -> MA_NOACTIVATE (3): no robar foco al juego ni a la app OTP
                     return True, 3
             except Exception:
                 pass
@@ -2934,7 +2946,7 @@ class IslandWindow(QWidget):
                     self._state == "compact"
                     and self.media.snapshot.source == "none"
                     and not (self._modules.get("pomodoro", True) and self.pomodoro.is_running)
-                    and event.position().x() <= self._current_rect.left() + 86.0
+                    and self._idle_left_zone_contains(event.position().x())
                 ):
                     ctx_kind = self._current_context.kind if self._contextual_mode else "idle"
                     if ctx_kind in ("study", "coding") and self._modules.get("pomodoro", True):
@@ -2949,6 +2961,18 @@ class IslandWindow(QWidget):
                 self.expand()
                 return
         super().mousePressEvent(event)
+
+    def _idle_left_zone_contains(self, x_pos: float) -> bool:
+        from app.ui.compact_pill import compute_idle_left_zone_width
+
+        ctx_lbl = self._current_context.label if self._contextual_mode else ""
+        left_w = compute_idle_left_zone_width(
+            context_label=ctx_lbl,
+            font_scale=self._font_scale,
+            gaming_mode=self._gaming_mode_active,
+            pending_todos=self._pending_todos_count,
+        )
+        return x_pos <= self._current_rect.left() + 14.0 + left_w
 
     def mouseMoveEvent(self, event) -> None:
         if self._drag_active:

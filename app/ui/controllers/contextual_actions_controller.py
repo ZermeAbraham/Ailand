@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from PySide6.QtCore import QEasingCurve, QObject, QRectF, QTimer, Qt
 
@@ -46,17 +46,23 @@ class ContextualActionsController(QObject):
         self.last_screenshot_toast_mono = 0.0
         self.pending_ext_screenshot: Optional[dict] = None
         self.screenshot_editor = None
+        self.image_preview = None
         self.active_download: Optional[DownloadProgress] = None
 
         self.discord_joined_for_game = False
         self.discord_hud_over_paused_game = False
         self.discord_game_pending_name = ""
+        self._discord_prompted_sessions: set[tuple[str, int]] = set()
+        self._discord_prompted_exe_until: dict[str, float] = {}
+        self._discord_active_game_session: tuple[str, int] = ("", 0)
 
         self.toast_title: str = ""
         self.toast_subtitle: str = ""
         self.toast_category: str = "info"
         self.toast_badge: str = ""
         self.toast_actions: list[ToastAction] = []
+        self.toast_dismiss_cb: Optional[Callable[[], None]] = None
+        self._toast_return_to_orb: bool = False
         self.toast_hovered_idx: int = -1
         self.toast_paused_remaining_ms: int = 0
         self.toast_hover_paused: bool = False
@@ -98,6 +104,7 @@ class ContextualActionsController(QObject):
         category: str = "info",
         badge_text: str = "",
         actions: Optional[list[ToastAction]] = None,
+        on_dismiss: Optional[Callable[[], None]] = None,
     ) -> None:
         w = self._win
         cat = category or "info"
@@ -120,21 +127,26 @@ class ContextualActionsController(QObject):
             and cat not in ("otp", "discord", "gamer")
         ):
             return
-        if w._state in ("orb", "fullscreen_micro", "expanded", "quick_ask") and cat != "otp":
+        allow_from_orb = bool(actions) and w._state == "orb"
+        if w._state in ("orb", "fullscreen_micro", "expanded", "quick_ask") and cat != "otp" and not allow_from_orb:
             if w._state == "expanded" and w._hub_container is not None:
                 msg = f"{title} — {subtitle}" if subtitle else title
                 w._toast_banner.setText(msg)
                 w._toast_banner.setVisible(True)
                 self.toast_banner_timer.start(max(1, int(duration_ms)))
             return
-        if cat == "otp" and w._state in ("expanded", "quick_ask", "orb", "fullscreen_micro"):
+        if (cat == "otp" or allow_from_orb) and w._state in ("expanded", "quick_ask", "orb", "fullscreen_micro"):
+            self._toast_return_to_orb = w._state == "orb"
             w._hide_all_child_widgets()
+        elif w._state != "toast":
+            self._toast_return_to_orb = False
 
         self.toast_title = title
         self.toast_subtitle = subtitle
         self.toast_category = cat
         self.toast_badge = badge_text or ""
         self.toast_actions = list(actions) if actions else []
+        self.toast_dismiss_cb = on_dismiss
         self.toast_hovered_idx = -1
         self.toast_hover_paused = False
         self.toast_paused_remaining_ms = 0
@@ -160,20 +172,46 @@ class ContextualActionsController(QObject):
             w._raise_topmost()
             w.raise_()
 
+    def _finish_toast_dismiss(self, run_cb: bool = False) -> None:
+        w = self._win
+        dismiss_cb = self.toast_dismiss_cb if run_cb else None
+        had_pending_game = bool(self.discord_game_pending_name)
+        was_hud_over_paused = self.discord_hud_over_paused_game
+        return_to_orb = self._toast_return_to_orb
+
+        self.toast_timer.stop()
+        self.toast_actions = []
+        self.toast_dismiss_cb = None
+        self._toast_return_to_orb = False
+        self.toast_hovered_idx = -1
+        self.toast_hover_paused = False
+        w.setCursor(Qt.CursorShape.ArrowCursor)
+
+        if dismiss_cb is not None:
+            try:
+                dismiss_cb()
+            except Exception as exc:
+                log.warning("Error en callback de descarte de toast: %s", exc)
+
+        if had_pending_game and run_cb:
+            self.discord_game_hide_timer.stop()
+            w._finalize_delayed_game_hide()
+            return
+        if was_hud_over_paused:
+            self.discord_hud_over_paused_game = False
+            if w._paused_for_game:
+                w._state = "compact"
+                w.hide()
+                return
+        if return_to_orb and hasattr(w, "enter_orb_mode"):
+            w.enter_orb_mode()
+            return
+        w.collapse()
+
     def end_toast(self) -> None:
         w = self._win
         if w._state == "toast":
-            self.toast_actions = []
-            self.toast_hovered_idx = -1
-            self.toast_hover_paused = False
-            w.setCursor(Qt.CursorShape.ArrowCursor)
-            if self.discord_hud_over_paused_game:
-                self.discord_hud_over_paused_game = False
-                if w._paused_for_game:
-                    w._state = "compact"
-                    w.hide()
-                    return
-            w.collapse()
+            self._finish_toast_dismiss(run_cb=False)
 
     def pause_toast_on_enter(self) -> bool:
         if self._win._state == "toast" and self.toast_actions:
@@ -197,14 +235,8 @@ class ContextualActionsController(QObject):
             w.update()
 
     def handle_toast_right_click(self) -> bool:
-        w = self._win
-        if w._state == "toast":
-            self.toast_timer.stop()
-            self.toast_actions = []
-            self.toast_hovered_idx = -1
-            self.toast_hover_paused = False
-            w.setCursor(Qt.CursorShape.ArrowCursor)
-            w.collapse()
+        if self._win._state == "toast":
+            self._finish_toast_dismiss(run_cb=True)
             return True
         return False
 
@@ -217,20 +249,27 @@ class ContextualActionsController(QObject):
                 if a_rect.contains(pos):
                     chosen = act
                     break
-            if chosen is None and self.toast_actions[0].primary:
-                chosen = self.toast_actions[0]
-            if chosen is not None:
-                cb = chosen.callback
-                self.toast_timer.stop()
-                self.toast_actions = []
-                self.toast_hovered_idx = -1
-                self.toast_hover_paused = False
-                w.setCursor(Qt.CursorShape.ArrowCursor)
-                if cb is not None:
-                    cb()
-                if w._state == "toast":
-                    w.collapse()
+            if chosen is None:
+                # Clic fuera de los botones descarta el toast en vez de ejecutar una acción inesperada
+                self._finish_toast_dismiss(run_cb=True)
                 return True
+            cb = chosen.callback
+            self.toast_timer.stop()
+            self.toast_actions = []
+            self.toast_dismiss_cb = None
+            return_to_orb = self._toast_return_to_orb
+            self._toast_return_to_orb = False
+            self.toast_hovered_idx = -1
+            self.toast_hover_paused = False
+            w.setCursor(Qt.CursorShape.ArrowCursor)
+            if cb is not None:
+                cb()
+            if w._state == "toast":
+                if return_to_orb and hasattr(w, "enter_orb_mode"):
+                    w.enter_orb_mode()
+                else:
+                    w.collapse()
+            return True
         return False
 
     def handle_toast_hover_move(self, pos) -> bool:
@@ -296,62 +335,97 @@ class ContextualActionsController(QObject):
             w.shelf_ocr.add_files([path], temporary=True)
             self.show_toast("Guardado en Estante", Path(path).name, duration_ms=2200, category="shelf")
 
-    def open_screenshot_editor(self, image_path: str) -> None:
+    def _stamp_own_copy(self) -> None:
+        now_m = time.monotonic()
+        self.last_own_screenshot_mono = now_m
+        self.last_screenshot_toast_mono = now_m
+
+    def _close_image_preview(self) -> None:
+        prev = self.image_preview
+        self.image_preview = None
+        if prev is not None:
+            try:
+                prev.closed.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                prev.close()
+            except RuntimeError:
+                pass
+
+    def open_image_preview(self, image_path: str) -> None:
+        """Abre el visor no modal independiente de imágenes (sin QDialog.exec())."""
+        from app.ui.screenshot_editor import ImagePreviewDialog
+
+        if not image_path or not Path(image_path).exists():
+            return
+        self._close_image_preview()
+        dlg = ImagePreviewDialog(image_path=image_path)
+        dlg.about_to_copy.connect(self._stamp_own_copy)
+        dlg.edit_requested.connect(lambda p: QTimer.singleShot(0, lambda path=p: self.open_screenshot_editor(path)))
+        dlg.closed.connect(lambda d=dlg: setattr(self, "image_preview", None) if self.image_preview is d else None)
+        self.image_preview = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def open_screenshot_editor(self, image_path: str, image=None) -> None:
         """Abre el editor rápido de capturas (0 MB cuando se cierra)."""
         from app.ui.screenshot_editor import ScreenshotEditorDialog
 
         w = self._win
-        if not image_path or not Path(image_path).exists():
+        has_img = image is not None and not image.isNull()
+        if not has_img and (not image_path or not Path(image_path).exists()):
             return
+        self._close_image_preview()
         if self.screenshot_editor is not None:
+            old = self.screenshot_editor
+            self.screenshot_editor = None
             try:
-                self.screenshot_editor.close()
+                old.closed.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                old.close()
             except RuntimeError:
                 pass
-            self.screenshot_editor = None
         if w._state in ("expanded", "quick_ask"):
             w.collapse()
-        dlg = ScreenshotEditorDialog(image_path=image_path)
-        dlg.image_copied.connect(lambda _img: setattr(self, "last_own_screenshot_mono", time.monotonic()))
+        dlg = ScreenshotEditorDialog(image_path=image_path, image=image)
+        dlg.about_to_copy.connect(self._stamp_own_copy)
+        dlg.image_copied.connect(lambda _img: self._stamp_own_copy())
         dlg.image_saved.connect(self.on_editor_image_saved)
         dlg.send_to_shelf.connect(self.add_file_to_shelf_with_toast)
-        dlg.closed.connect(lambda: setattr(self, "screenshot_editor", None))
+        dlg.closed.connect(lambda d=dlg: setattr(self, "screenshot_editor", None) if self.screenshot_editor is d else None)
         self.screenshot_editor = dlg
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
 
     def on_editor_image_saved(self, path: str, _img) -> None:
-        self.last_own_screenshot_mono = time.monotonic()
+        self._stamp_own_copy()
         self._win._on_clipboard_changed()
-        self.show_toast("Captura editada", Path(path).name, duration_ms=2400, category="screenshot")
+        self.show_toast("Captura guardada", Path(path).name, duration_ms=2200, category="screenshot")
 
     def on_prepare_screenshot(self) -> None:
         w = self._win
         w._suppress_auto_collapse = True
+        if w._state in ("expanded", "quick_ask"):
+            w._hide_all_child_widgets()
+            w._state = "compact"
         w.hide()
 
-    def on_screenshot_done(self, path: str, _img) -> None:
+    def on_screenshot_done(self, path: str, img) -> None:
         w = self._win
-        now_m = time.monotonic()
-        self.last_own_screenshot_mono = now_m
-        self.last_screenshot_toast_mono = now_m
+        self._stamp_own_copy()
         w._suppress_auto_collapse = False
         w.show()
         w._on_clipboard_changed()
-        fname = path.replace("\\", "/").split("/")[-1]
-        if self.contextual_suggestions:
-            self.show_toast(
-                "Captura lista",
-                fname,
-                duration_ms=6500,
-                category="screenshot",
-                actions=[
-                    ToastAction("edit", "Editar", True, lambda p=path: self.open_screenshot_editor(p)),
-                    ToastAction("shelf", "Estante", False, lambda p=path: self.add_file_to_shelf_with_toast(p)),
-                ],
-            )
+        has_img = img is not None and not img.isNull()
+        if has_img or (path and Path(path).exists()):
+            self.open_screenshot_editor(path, image=img if has_img else None)
         else:
+            fname = path.replace("\\", "/").split("/")[-1]
             self.show_toast("Captura guardada y copiada", fname, category="screenshot")
 
     def on_screenshot_cancelled(self) -> None:
@@ -589,6 +663,7 @@ class ContextualActionsController(QObject):
                 ToastAction(sugg.action_id, sugg.primary_label, True, _accept),
                 ToastAction("dismiss", sugg.secondary_label, False, _dismiss),
             ],
+            on_dismiss=_dismiss,
         )
 
     # ── Discord Local RPC / Voice HUD (Ctrl+Alt+D) ────────────────────────────
@@ -675,10 +750,26 @@ class ContextualActionsController(QObject):
             if w._paused_for_game:
                 w.hide()
 
-    def prompt_discord_on_game_start(self, exe_name: str, pretty_name: str) -> bool:
+    def prompt_discord_on_game_start(self, exe_name: str, pretty_name: str, pid: int = 0) -> bool:
         w = self._win
         if not w.discord.should_prompt_for_game(exe_name, pretty_name):
             return False
+        if self.discord_joined_for_game or w.discord.last_voice_state.in_call:
+            return False
+
+        exe_low = (exe_name or "").strip().lower()
+        pid_int = int(pid or 0)
+        now_m = time.monotonic()
+        if pid_int > 0:
+            if (exe_low, pid_int) in self._discord_prompted_sessions:
+                return False
+            self._discord_prompted_sessions.add((exe_low, pid_int))
+        else:
+            if now_m < self._discord_prompted_exe_until.get(exe_low, -1e9):
+                return False
+            self._discord_prompted_exe_until[exe_low] = now_m + 1800.0
+        self._discord_active_game_session = (exe_low, pid_int)
+
         target = w.discord.target_display_name()
         self.discord_game_pending_name = pretty_name
         self.discord_game_hide_timer.start(10_000)
@@ -689,24 +780,45 @@ class ContextualActionsController(QObject):
         def _join_now() -> None:
             self.discord_joined_for_game = True
             self.discord_game_hide_timer.stop()
-            w.discord.join_target_channel_async()
+            w.discord.join_target_channel_async(auto_launch=True)
             w._finalize_delayed_game_hide()
 
         def _skip_now() -> None:
             self.discord_game_hide_timer.stop()
             w._finalize_delayed_game_hide()
 
+        discord_open = w.discord.is_discord_running()
+        prompt_title = (
+            f"¿Entrar a voz en {target}?"
+            if discord_open
+            else f"¿Abrir Discord y unirte a {target}?"
+        )
+        join_label = "Unirme" if discord_open else "Abrir y unir"
+
         self.show_toast(
-            f"¿Entrar a voz en {target}?",
+            prompt_title,
             f"{pretty_name} • Se oculta en 10 s • Ctrl+Alt+D",
             duration_ms=10_000,
             category="discord",
             actions=[
-                ToastAction("join_discord", "Unirme", True, _join_now),
+                ToastAction("join_discord", join_label, True, _join_now),
                 ToastAction("skip_discord", "Ahora no", False, _skip_now),
             ],
+            on_dismiss=_skip_now,
         )
         return True
+
+    def on_game_process_exited(self, exe_name: str, pid: int) -> None:
+        exe_low = (exe_name or "").strip().lower()
+        pid_int = int(pid or 0)
+        self._discord_prompted_sessions.discard((exe_low, pid_int))
+        self._discord_prompted_exe_until.pop(exe_low, None)
+        if self._discord_active_game_session == (exe_low, pid_int):
+            self._discord_active_game_session = ("", 0)
+        if self.discord_joined_for_game or self._win.discord.last_voice_state.in_call:
+            from app.services.system_monitor import prettify_game_name
+
+            self.maybe_prompt_discord_hangup(prettify_game_name(exe_name))
 
     def maybe_prompt_discord_hangup(self, prev_game: str) -> bool:
         w = self._win
@@ -740,9 +852,14 @@ class ContextualActionsController(QObject):
                 timer.stop()
             except Exception as exc:
                 log.warning("Error deteniendo timer contextual: %s", exc)
+        self._close_image_preview()
         if self.screenshot_editor is not None:
             ed = self.screenshot_editor
             self.screenshot_editor = None
+            try:
+                ed.closed.disconnect()
+            except (RuntimeError, TypeError):
+                pass
             try:
                 ed.close()
             except Exception as exc:

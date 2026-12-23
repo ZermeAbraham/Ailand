@@ -1332,17 +1332,38 @@ class SettingsTab(QWidget):
     def _save_discord_settings_ui(self) -> None:
         if self._discord_service is None:
             return
+        from app.services.discord_service import parse_discord_channel_url
+
+        raw_url = self.discord_url_in.text().strip()
+        if raw_url and parse_discord_channel_url(raw_url) == ("", ""):
+            if hasattr(self, "discord_status_lbl"):
+                self.discord_status_lbl.setText("Enlace de canal inválido. Usa https://discord.com/channels/<guild>/<channel>")
+            self._on_toast("Discord", "Enlace de canal inválido.")
+            return
         games = [g.strip() for g in self.discord_games_in.text().split(",") if g.strip()]
         self._discord_service.save_config(
             client_id=self.discord_client_id_in.text().strip(),
             client_secret=self.discord_secret_in.text().strip() or None,
-            channel_url=self.discord_url_in.text().strip(),
+            channel_url=raw_url,
             trigger_games=games,
         )
         if self.discord_secret_in.text().strip():
             self.discord_secret_in.clear()
             self.discord_secret_in.setPlaceholderText("Guardado con DPAPI (escribe para cambiarlo)")
         self._on_toast("Discord", "Configuración guardada localmente.")
+
+    def cleanup(self) -> None:
+        """Desconecta señales persistentes para evitar fugas al cerrar SettingsWindow."""
+        ds = getattr(self, "_discord_service", None)
+        if ds is not None:
+            for sig, slot in (
+                (ds.channels_loaded, self._on_discord_channels_loaded),
+                (ds.action_finished, self._on_discord_action_feedback),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
 
     def _on_discord_connect_clicked(self) -> None:
         if self._discord_service is None:

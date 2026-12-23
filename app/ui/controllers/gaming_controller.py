@@ -65,6 +65,7 @@ class GamingController(QObject):
         self.connected_controller_count = 0
         self.game_bar_over_paused_game = False
         self.active_game_name = ""
+        self.active_game_pid = 0
         self.auto_gamer_from_game = False
         self.game_session_started_mono = 0.0
         self.oled_pixel_shift_idx = 0
@@ -121,6 +122,12 @@ class GamingController(QObject):
             on_toggle_hdr=w.toggle_monitor_hdr,
             on_quick_capture_profile=w._quick_capture_display_profile,
             on_open_display_settings=w.open_display_settings,
+            on_discord_join=w.discord.join_target_channel_async,
+            on_discord_mute=w.discord.toggle_mute_async,
+            on_discord_deafen=w.discord.toggle_deafen_async,
+            on_discord_leave=w.discord.leave_voice_async,
+            on_discord_refresh=w.discord.refresh_voice_state_async,
+            on_open_discord_settings=lambda: w.open_settings_window(open_integrations=True),
             parent=w._pill_clip_host,
         )
         self.game_bar_widget.hide()
@@ -136,14 +143,45 @@ class GamingController(QObject):
         )
         self.game_bar_widget.set_hdr_monitors(w.display_audio.list_monitors_hdr())
         self.game_bar_widget.update_media(w.media.snapshot, w.media.artwork, oled_t)
+        self._sync_discord_to_game_bar()
+        w.discord.voice_state_updated.connect(self._on_game_bar_discord_state)
+        w.discord.action_finished.connect(self._on_game_bar_discord_action)
         if self.last_batteries:
             self.game_bar_widget.update_batteries(self.last_batteries)
         return self.game_bar_widget
+
+    def _sync_discord_to_game_bar(self, state=None, message: str = "") -> None:
+        gb = self.game_bar_widget
+        if gb is None:
+            return
+        w = self._win
+        st = state if state is not None else w.discord.last_voice_state
+        gb.update_discord_state(
+            st,
+            target_name=w.discord.target_display_name(),
+            enabled=w.discord.is_enabled,
+            message=message,
+        )
+
+    def _on_game_bar_discord_state(self, state: object) -> None:
+        self._sync_discord_to_game_bar(state=state)
+
+    def _on_game_bar_discord_action(self, _ok: bool, message: str, state: object) -> None:
+        self._sync_discord_to_game_bar(state=state, message=message)
 
     def destroy_game_bar_widget(self) -> None:
         gb = self.game_bar_widget
         if gb is None:
             return
+        w = self._win
+        for sig, slot in (
+            (w.discord.voice_state_updated, self._on_game_bar_discord_state),
+            (w.discord.action_finished, self._on_game_bar_discord_action),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
         gb.hide()
         gb.setParent(None)
         gb.deleteLater()
@@ -304,10 +342,11 @@ class GamingController(QObject):
                 self.gaming_mode_active = True
                 self.gamer_hub_mode = True
                 self.active_game_name = pretty_name
+                self.active_game_pid = int(getattr(w.sys_monitor, "active_game_pid", 0) or 0)
                 w.vram_guard.set_active(True)
                 w.context_service.set_suspended(True)
 
-                if w.contextual.prompt_discord_on_game_start(exe_name, pretty_name):
+                if w.contextual.prompt_discord_on_game_start(exe_name, pretty_name, pid=self.active_game_pid):
                     return
 
                 self.paused_for_game = True
@@ -336,19 +375,24 @@ class GamingController(QObject):
             was_in_delayed_prompt = bool(w._discord_game_pending_name)
             pending_prev_game = w._discord_game_pending_name
             w._discord_game_pending_name = ""
+            last_pid = int(self.active_game_pid or 0)
+            game_still_alive = last_pid > 0 and w.sys_monitor.is_active_game_process_alive(last_pid)
             if was_in_delayed_prompt and not self.paused_for_game:
                 self.auto_gamer_from_game = False
                 self.game_session_started_mono = 0.0
                 self.gaming_mode_active = False
                 self.gamer_hub_mode = self.connected_controller_count > 0
                 self.active_game_name = ""
+                if not game_still_alive:
+                    self.active_game_pid = 0
                 w.vram_guard.set_active(False)
                 w.context_service.set_suspended(False)
                 self.sync_gamer_isolation()
                 w._glass.clear()
                 w._glass.set_album_aura(w._aura_to_p, w._aura_to_s, w._aura_wash, tertiary=w._aura_to_t)
                 w._apply_theme_everywhere()
-                w._maybe_prompt_discord_hangup(pending_prev_game or "Juego")
+                if not game_still_alive:
+                    w._maybe_prompt_discord_hangup(pending_prev_game or "Juego")
                 return
             if self.game_mode_action == "gamer_hud" and self.auto_gamer_from_game:
                 dur_min = (
@@ -359,8 +403,10 @@ class GamingController(QObject):
                 prev_game = self.active_game_name
                 self.auto_gamer_from_game = False
                 self.game_session_started_mono = 0.0
+                if not game_still_alive:
+                    self.active_game_pid = 0
                 self.on_gaming_mode_changed(False, "")
-                if not w._maybe_prompt_discord_hangup(prev_game) and dur_min >= 1:
+                if (not game_still_alive and not w._maybe_prompt_discord_hangup(prev_game)) and dur_min >= 1:
                     w.show_toast(
                         "Modo Gamer finalizado",
                         f"{prev_game} • {dur_min} min",
@@ -383,6 +429,8 @@ class GamingController(QObject):
                     self.gaming_mode_active = False
                     self.gamer_hub_mode = self.connected_controller_count > 0
                     self.active_game_name = ""
+                    if not game_still_alive:
+                        self.active_game_pid = 0
                     w.vram_guard.set_active(False)
                     w.context_service.set_suspended(False)
                     w._glass.clear()
@@ -402,7 +450,7 @@ class GamingController(QObject):
                 self.sync_gaming_opacity()
                 w._update_pulse_rate()
                 w.update()
-                if not w._maybe_prompt_discord_hangup(prev_game) and dur_min >= 1 and prev_game:
+                if (not game_still_alive and not w._maybe_prompt_discord_hangup(prev_game)) and dur_min >= 1 and prev_game:
                     w.show_toast(
                         "Modo Gamer finalizado",
                         f"{prev_game} • {dur_min} min",
@@ -500,9 +548,9 @@ class GamingController(QObject):
     def sync_gamer_isolation(self, force_trim: bool = False, defer_trim: bool = False) -> None:
         """Aísla y recorta memoria al entrar en Modo Gamer; restaura servicios en escritorio."""
         w = self._win
+        in_real_game = bool(self.gaming_mode_active or self.paused_for_game)
         want = bool(
-            self.gaming_mode_active
-            or self.paused_for_game
+            in_real_game
             or self.gamer_hub_mode
             or w._state == "game_bar"
         )
@@ -529,8 +577,8 @@ class GamingController(QObject):
             w._aura_mix_anim.stop()
             w._glass.set_hover_glow(0.0)
             w._glass.clear()
-            w.notifications.set_game_suspended(True)
-            w.otp_reader.set_suspended(True)
+            w.notifications.set_game_suspended(in_real_game)
+            w.otp_reader.set_suspended(in_real_game)
             w.download_monitor.set_game_suspended(True)
             w.clipboard.set_suspended(True)
             w.context_service.set_suspended(True)
@@ -550,6 +598,8 @@ class GamingController(QObject):
             w._schedule_next_minute_tick()
             w._update_pulse_rate()
         elif want and force_trim:
+            w.notifications.set_game_suspended(in_real_game)
+            w.otp_reader.set_suspended(in_real_game)
             if defer_trim:
                 QTimer.singleShot(320, self, _do_trim)
             else:
@@ -620,6 +670,7 @@ class GamingController(QObject):
             )
             gb.set_hdr_monitors(w.display_audio.list_monitors_hdr())
             gb.update_media(w.media.snapshot, w.media.artwork, oled_t)
+            self._sync_discord_to_game_bar()
             if self.last_batteries:
                 gb.update_batteries(self.last_batteries)
         gb.switch_tab("perf")

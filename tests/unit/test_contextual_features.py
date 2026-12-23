@@ -30,7 +30,7 @@ from app.storage import StorageManager
 from app.themes import THEMES, get_theme
 from app.ui.compact_pill import ToastAction, compute_toast_action_rects
 from app.ui.island_window import IslandWindow, _extract_zip_safely
-from app.ui.screenshot_editor import ScreenshotEditorDialog
+from app.ui.screenshot_editor import ImagePreviewDialog, ScreenshotEditorDialog, _pixelate_region
 from tests._qt_helpers import clear_qt_warnings, ensure_qapp, pump_events, qt_warnings
 
 
@@ -147,16 +147,39 @@ class ContextualFeaturesTests(unittest.TestCase):
         img_path = self.tmp / "sample.png"
         self.assertTrue(img.save(str(img_path), "PNG"))
 
+        # Pixelado rápido no bloquea y modifica el área
+        pix = _pixelate_region(img, QRectF(10, 10, 120, 80), block_size=12)
+        self.assertFalse(pix.isNull())
+
         dlg = ScreenshotEditorDialog(image_path=str(img_path))
+        closed_flag: list[bool] = []
+        dlg.closed.connect(lambda: closed_flag.append(True))
         dlg.show()
         pump_events(0.05)
+        dlg._select_tool("highlight")
+        dlg._select_stroke("L", 6.2)
         dlg._select_tool("rect")
         dlg._select_color("#22C55E")
         dlg.canvas._push_undo()
         dlg.canvas._image.setPixelColor(10, 10, QColor("#FFFFFF"))
         self.assertTrue(dlg.canvas.undo())
-        dlg.close()
+        self.assertTrue(dlg.canvas.can_redo)
+        self.assertTrue(dlg.canvas.redo())
+
+        # Guardar debe guardar PNG y cerrar automáticamente el editor
+        with mock.patch("PySide6.QtGui.QClipboard.setImage"):
+            out = dlg._save_image(close_after=True)
         pump_events(0.05)
+        self.assertIsNotNone(out)
+        self.assertTrue(out.exists())
+        self.assertTrue(closed_flag)
+
+        # Visor no modal independiente
+        prev = ImagePreviewDialog(image_path=str(img_path))
+        prev.show()
+        pump_events(0.04)
+        prev.close()
+        pump_events(0.04)
         self.assertEqual(qt_warnings, [], f"Warnings Qt en ScreenshotEditor: {qt_warnings}")
 
     def test_island_contextual_actions_and_clean_shutdown(self) -> None:
@@ -164,21 +187,32 @@ class ContextualFeaturesTests(unittest.TestCase):
         with (
             mock.patch("app.services.lyrics_service.http_get_json", return_value=(404, {})),
             mock.patch("app.services.weather_service.http_get_json", return_value=(200, {})),
+            mock.patch("PySide6.QtGui.QClipboard.setImage"),
         ):
             isl = IslandWindow(st)
             isl.show()
             pump_events(0.05)
             try:
-                # Captura de pantalla -> toast accionable [Editar, Estante]
+                # Captura nativa (Alt+Shift+S) -> abre inmediatamente el editor rápido
                 shot = QImage(200, 120, QImage.Format.Format_ARGB32)
                 shot.fill(QColor("#331122"))
                 shot_path = str(self.tmp / "shot.png")
                 shot.save(shot_path, "PNG")
                 isl._on_screenshot_done(shot_path, shot)
-                self.assertEqual(isl._state, "toast")
-                self.assertEqual([a.id for a in isl._toast_actions], ["edit", "shelf"])
-                isl._end_toast()
                 pump_events(0.05)
+                self.assertIsNotNone(isl._screenshot_editor)
+                isl._screenshot_editor.close()
+                pump_events(0.05)
+                self.assertIsNone(isl._screenshot_editor)
+
+                # Visor no modal también se limpia al colapsar o cerrar
+                isl.open_image_preview(shot_path)
+                pump_events(0.04)
+                self.assertIsNotNone(isl.contextual.image_preview)
+                isl.collapse()
+                pump_events(0.04)
+                isl.contextual._close_image_preview()
+                self.assertIsNone(isl.contextual.image_preview)
 
                 # Descarga ZIP -> toast accionable [Extraer, Carpeta]
                 dl_zip = self.tmp / "bundle.zip"

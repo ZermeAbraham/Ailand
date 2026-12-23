@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon, wmo_to_icon_name
 from app.services.weather_service import WeatherService
 from app.themes import ThemeSpec
-from app.ui.design_widgets import ElidedLabel, make_hairline_sep
+from app.ui.design_widgets import ElidedLabel, make_h_divider, make_hairline_sep, make_v_divider
 
 
 class WeatherTab(QWidget):
@@ -75,9 +75,9 @@ class WeatherTab(QWidget):
         root.addWidget(self.results_list)
 
         hero_card = QFrame()
-        hero_card.setObjectName("Card")
+        hero_card.setStyleSheet("background: transparent; border: none;")
         hl = QHBoxLayout(hero_card)
-        hl.setContentsMargins(18, 14, 18, 14)
+        hl.setContentsMargins(10, 10, 10, 10)
         hl.setSpacing(16)
 
         self.icon_lbl = QLabel()
@@ -120,27 +120,30 @@ class WeatherTab(QWidget):
         hl.addLayout(metrics_col)
 
         root.addWidget(hero_card)
+        root.addWidget(make_h_divider(margin_x=8))
 
         bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(12)
+        bottom_row.setSpacing(10)
 
         hourly_card = QFrame()
-        hourly_card.setObjectName("Card")
+        hourly_card.setStyleSheet("background: transparent; border: none;")
         hol = QVBoxLayout(hourly_card)
-        hol.setContentsMargins(14, 12, 14, 12)
+        hol.setContentsMargins(8, 8, 8, 8)
         hol.setSpacing(8)
         h_hdr = QLabel("Próximas horas")
         h_hdr.setObjectName("TitleMd")
         hol.addWidget(h_hdr)
         self.hourly_row = QHBoxLayout()
-        self.hourly_row.setSpacing(8)
+        self.hourly_row.setSpacing(4)
         hol.addLayout(self.hourly_row, 1)
         bottom_row.addWidget(hourly_card, 3)
 
+        bottom_row.addWidget(make_v_divider(margin_y=8))
+
         daily_card = QFrame()
-        daily_card.setObjectName("Card")
+        daily_card.setStyleSheet("background: transparent; border: none;")
         dal = QVBoxLayout(daily_card)
-        dal.setContentsMargins(14, 12, 14, 12)
+        dal.setContentsMargins(8, 8, 8, 8)
         dal.setSpacing(4)
         d_hdr = QLabel("Próximos días")
         d_hdr.setObjectName("TitleMd")
@@ -214,7 +217,7 @@ class WeatherTab(QWidget):
                 w.deleteLater()
         for h in data.get("hourly", [])[:6]:
             col = QFrame()
-            col.setObjectName("CardAlt")
+            col.setObjectName("FlatRow")
             vl = QVBoxLayout(col)
             vl.setContentsMargins(6, 10, 6, 10)
             vl.setSpacing(6)

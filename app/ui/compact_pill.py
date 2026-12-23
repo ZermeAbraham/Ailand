@@ -40,6 +40,28 @@ def _fs(px: int, font_scale: float) -> int:
     return max(9, int(round(px * max(0.85, min(1.35, font_scale)))))
 
 
+def compute_idle_left_zone_width(
+    context_label: str = "",
+    font_scale: float = 1.0,
+    gaming_mode: bool = False,
+    pending_todos: int = 0,
+) -> float:
+    """Ancho exacto del bloque izquierdo en modo reposo (chip contextual / badge / gema)."""
+    if gaming_mode:
+        return 11.0
+    ctx_clean = (context_label or "").strip()
+    if ctx_clean:
+        f_ctx = QFont("Segoe UI", 11)
+        f_ctx.setPixelSize(_fs(11, font_scale))
+        f_ctx.setWeight(QFont.Weight.DemiBold)
+        lbl_w = float(QFontMetricsF(f_ctx).horizontalAdvance(ctx_clean))
+        chip_w = min(98.0, 22.0 + lbl_w + 8.0)
+        return chip_w + 8.0
+    if pending_todos > 0:
+        return 19.0
+    return 13.0
+
+
 _WAVE_STEPS = 48
 _WAVE_T: tuple[float, ...] = tuple(i / _WAVE_STEPS for i in range(_WAVE_STEPS + 1))
 _WAVE_ENVELOPE: tuple[float, ...] = tuple(
@@ -731,7 +753,7 @@ def paint_compact_pill_content(
             f_ctx.setWeight(QFont.Weight.DemiBold)
             painter.setFont(f_ctx)
             lbl_w = float(painter.fontMetrics().horizontalAdvance(ctx_clean))
-            chip_w = min(92.0, 22.0 + lbl_w + 8.0)
+            chip_w = min(98.0, 22.0 + lbl_w + 8.0)
             chip_h = 20.0
             chip_r = QRectF(inner.left(), cy - chip_h / 2.0, chip_w, chip_h)
             painter.setPen(QPen(QColor(ctx_col.red(), ctx_col.green(), ctx_col.blue(), 110), 1.0))

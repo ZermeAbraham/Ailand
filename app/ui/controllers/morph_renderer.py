@@ -170,14 +170,21 @@ class MorphRenderer(QObject):
         )
         ctx_active = bool(w._contextual_mode and w._current_context.kind != "idle" and w._current_context.label)
         if ctx_active:
-            f_ctx = QFont("Segoe UI", 11)
-            f_ctx.setPixelSize(max(9, int(round(11 * w._font_scale))))
-            f_ctx.setWeight(QFont.Weight.DemiBold)
-            lbl_w = (
-                min(92, int(math.ceil(QFontMetricsF(f_ctx, w).horizontalAdvance(w._current_context.label))) + 30)
+            from app.ui.compact_pill import compute_idle_left_zone_width
+
+            left_w = compute_idle_left_zone_width(
+                context_label=w._current_context.label,
+                font_scale=w._font_scale,
+                gaming_mode=w._gaming_mode_active,
+                pending_todos=w._pending_todos_count,
             )
-            base_w = lbl_w + 68 + (52 if has_weather else 0) + (12 if w.notifications.unread_count > 0 else 0)
-            return max(COMPACT_IDLE_W, min(268, ((base_w + 3) // 4) * 4))
+            f_time = QFont("Segoe UI", 12)
+            f_time.setPixelSize(max(9, int(round(12 * w._font_scale))))
+            f_time.setBold(True)
+            time_w = float(QFontMetricsF(f_time, w).horizontalAdvance("00:00") + 4.0)
+            right_w = (54.0 if has_weather else 0.0) + (12.0 if w.notifications.unread_count > 0 else 0.0)
+            base_w = int(math.ceil(28.0 + left_w + time_w + right_w + 8.0))
+            return max(COMPACT_IDLE_W, min(280, ((base_w + 3) // 4) * 4))
         return COMPACT_IDLE_W if has_weather else 84
 
     def stage_size(self) -> tuple[int, int]:
@@ -1391,6 +1398,23 @@ class MorphRenderer(QObject):
                 )
             if t_prog >= 0.28:
                 self.paint_expand_snapshot_layer(p, draw_rect, min(1.0, (t_prog - 0.28) / 0.72), radius)
+            return
+
+        if is_animating and self.morph_kind == "toast":
+            fade_a = max(0.0, min(1.0, (t_prog - 0.15) / 0.85))
+            if fade_a > 0.01:
+                self.paint_compact_contents(
+                    p,
+                    draw_rect,
+                    pill_theme,
+                    pomo_prog,
+                    wave_cols,
+                    shelf_cnt,
+                    fade_a,
+                    radius,
+                    toast_t=w._toast_title if w._state == "toast" else "",
+                    toast_s=w._toast_subtitle if w._state == "toast" else "",
+                )
             return
 
         if is_compact_like and (not is_animating or self.compact_resizing):

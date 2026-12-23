@@ -380,6 +380,10 @@ class SettingsWindow(QWidget):
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event) -> None:
+        try:
+            self.settings_tab.cleanup()
+        except Exception:
+            pass
         self.setStyleSheet("")
         self.closed.emit()
         super().closeEvent(event)

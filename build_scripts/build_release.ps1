@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Compila el paquete rapido (--onedir) de Ailand v4.5.0, valida --smoke-test y genera Ailand-Windows.zip + SHA-256.
+Compila el paquete rapido (--onedir) de Ailand v4.6.0, valida --smoke-test y genera Ailand-Windows.zip + SHA-256.
 #>
 
 param([switch]$SkipPyInstaller)
