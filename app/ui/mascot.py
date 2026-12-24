@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import ctypes
 import math
 import time
-from ctypes import wintypes
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
@@ -19,38 +17,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from app.services.win32_common import (
+    IDLE_SLEEP_SEC,
+    LASTINPUTINFO as _LASTINPUTINFO,  # noqa: F401 - re-export compatibilidad tests
+    get_idle_seconds,
+)
 from app.themes import ThemeSpec, parse_css_color
-
-IDLE_SLEEP_SEC = 180.0
-
-
-class _LASTINPUTINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.UINT),
-        ("dwTime", wintypes.DWORD),
-    ]
-
-
-_user32_idle = ctypes.WinDLL("user32", use_last_error=False)
-_kernel32_idle = ctypes.WinDLL("kernel32", use_last_error=False)
-_user32_idle.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
-_user32_idle.GetLastInputInfo.restype = wintypes.BOOL
-_kernel32_idle.GetTickCount64.argtypes = []
-_kernel32_idle.GetTickCount64.restype = ctypes.c_uint64
-
-
-def get_idle_seconds() -> float:
-    """Devuelve segundos sin actividad de mouse o teclado en Windows."""
-    try:
-        lii = _LASTINPUTINFO()
-        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
-        if not _user32_idle.GetLastInputInfo(ctypes.byref(lii)):
-            return 0.0
-        tick_now = int(_kernel32_idle.GetTickCount64()) & 0xFFFFFFFF
-        elapsed_ms = (tick_now - int(lii.dwTime)) & 0xFFFFFFFF
-        return max(0.0, elapsed_ms / 1000.0)
-    except Exception:
-        return 0.0
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:

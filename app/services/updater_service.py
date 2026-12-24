@@ -25,6 +25,7 @@ from PySide6.QtCore import QObject, Signal
 
 from app.config import APP_VERSION, GITHUB_RELEASES_API, GITHUB_REPO, UPDATES_DIR, USER_AGENT
 from app.http_client import HttpClientError, _SafeRedirectHandler, http_get_bytes, http_get_json
+from app.services.win32_common import GUID as _WINTRUST_GUID
 
 log = logging.getLogger("ailand.updater")
 
@@ -179,15 +180,6 @@ def zlib_error_types() -> type[BaseException]:
     import zlib
 
     return zlib.error
-
-
-class _WINTRUST_GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
 
 
 class _WINTRUST_FILE_INFO(ctypes.Structure):

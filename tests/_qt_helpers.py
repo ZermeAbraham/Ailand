@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -65,3 +67,13 @@ def wait_morph(island, max_iters: int = 50) -> None:
     for _ in range(4):
         app.processEvents()
         time.sleep(0.008)
+
+
+@contextmanager
+def isolated_live_monitors():
+    """Aísla las pruebas de UI de ventanas/juegos en pantalla completa reales del escritorio."""
+    with (
+        mock.patch("app.services.app_launch_service.AppLaunchService.start"),
+        mock.patch("app.services.system_monitor.SystemMonitorService.configure"),
+    ):
+        yield

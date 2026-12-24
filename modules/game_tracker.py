@@ -29,6 +29,11 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal, Slot
 
+from app.services.win32_common import (
+    PROCESSENTRY32W as _PROCESSENTRY32W,
+    is_valid_handle as _is_valid_handle,
+)
+
 log = logging.getLogger("ailand.game_tracker")
 
 # ---------------------------------------------------------------------------
@@ -79,24 +84,6 @@ _WAIT_OBJECT_0 = 0x00000000
 _INFINITE = 0xFFFFFFFF
 _STILL_ACTIVE = 259
 _ERROR_INSUFFICIENT_BUFFER = 122
-_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
-
-
-class _PROCESSENTRY32W(ctypes.Structure):
-    """Estructura Win32 PROCESSENTRY32W con alineación segura para 64 bits."""
-
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", wintypes.WCHAR * 260),
-    ]
 
 
 _WINEVENTPROC = ctypes.WINFUNCTYPE(
@@ -201,10 +188,6 @@ _kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
 
 _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-
-
-def _is_valid_handle(handle: Optional[int]) -> bool:
-    return bool(handle) and handle != _INVALID_HANDLE_VALUE
 
 
 def _get_window_pid(hwnd: int) -> int:

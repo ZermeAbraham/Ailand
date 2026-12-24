@@ -5,7 +5,7 @@ from __future__ import annotations
 import colorsys
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -275,6 +275,58 @@ class LiquidGlassRenderer:
         self._shell_cache: dict[tuple, QPixmap] = {}
         self._shell_last_key: Optional[tuple] = None
         self._shell_cache_pad: float = 12.0
+        self._path_cache: dict[tuple[float, float, float, float, float], QPainterPath] = {}
+        self._shadow_cache: dict[tuple[float, float, float, float, float], tuple[QPainterPath, ...]] = {}
+        self._gradient_cache: dict[tuple, object] = {}
+
+    def _palette_hash(self) -> tuple[int, int, int]:
+        return (self._aura_primary.rgba(), self._aura_secondary.rgba(), self._aura_tertiary.rgba())
+
+    @staticmethod
+    def _rect_key(rect: QRectF) -> tuple[float, float, float, float]:
+        return (round(rect.x(), 1), round(rect.y(), 1), round(rect.width(), 1), round(rect.height(), 1))
+
+    def _rounded_path(self, rect: QRectF, radius: float) -> QPainterPath:
+        rx, ry, rw, rh = self._rect_key(rect)
+        key = (rx, ry, rw, rh, round(float(radius), 1))
+        cached = self._path_cache.get(key)
+        if cached is not None:
+            return cached
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        if len(self._path_cache) >= 32:
+            self._path_cache.pop(next(iter(self._path_cache)), None)
+        self._path_cache[key] = path
+        return path
+
+    def _shadow_paths(self, rect: QRectF, radius: float) -> tuple[QPainterPath, ...]:
+        rx, ry, rw, rh = self._rect_key(rect)
+        key = (rx, ry, rw, rh, round(float(radius), 1))
+        cached = self._shadow_cache.get(key)
+        if cached is not None:
+            return cached
+        paths = []
+        for i in range(1, 5):
+            grow = i * 1.9
+            s_rect = rect.adjusted(-grow, -grow * 0.35 + 2.0, grow, grow + 2.0)
+            s_path = QPainterPath()
+            s_path.addRoundedRect(s_rect, radius + grow * 0.5, radius + grow * 0.5)
+            paths.append(s_path)
+        result = tuple(paths)
+        if len(self._shadow_cache) >= 16:
+            self._shadow_cache.pop(next(iter(self._shadow_cache)), None)
+        self._shadow_cache[key] = result
+        return result
+
+    def _cached_gradient(self, key: tuple, factory: Callable[[], object]) -> object:
+        cached = self._gradient_cache.get(key)
+        if cached is not None:
+            return cached
+        grad = factory()
+        if len(self._gradient_cache) >= 32:
+            self._gradient_cache.pop(next(iter(self._gradient_cache)), None)
+        self._gradient_cache[key] = grad
+        return grad
 
     def set_album_aura(
         self,
@@ -306,6 +358,7 @@ class LiquidGlassRenderer:
         self._aura_tertiary = new_t
         self._aura_wash = wash_pixmap
         self._shell_cache.clear()
+        self._gradient_cache.clear()
         self._shell_last_key = None
 
     def set_hover_glow(self, strength: float) -> None:
@@ -320,21 +373,28 @@ class LiquidGlassRenderer:
     def clear(self) -> None:
         self._aura_wash = None
         self._shell_cache.clear()
+        self._path_cache.clear()
+        self._shadow_cache.clear()
+        self._gradient_cache.clear()
         self._shell_last_key = None
 
-    @staticmethod
-    def _paint_glass_tint(painter: QPainter, rect: QRectF, base_alpha: int) -> None:
-        tint = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        tint.setColorAt(0.0, QColor(14, 19, 31, base_alpha))
-        tint.setColorAt(1.0, QColor(8, 12, 21, min(240, base_alpha + 16)))
-        painter.fillRect(rect, tint)
+    def _paint_glass_tint(self, painter: QPainter, rect: QRectF, base_alpha: int) -> None:
+        rk = self._rect_key(rect)
 
-        prism = QRadialGradient(
-            QPointF(rect.right() - rect.width() * 0.15, rect.top() + rect.height() * 0.12),
-            rect.width() * 0.55,
-        )
-        prism.setColorAt(0.0, QColor(90, 200, 250, 24))
-        prism.setColorAt(1.0, QColor(0, 0, 0, 0))
+        def _build_tint() -> tuple[QLinearGradient, QRadialGradient]:
+            tint = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            tint.setColorAt(0.0, QColor(14, 19, 31, base_alpha))
+            tint.setColorAt(1.0, QColor(8, 12, 21, min(240, base_alpha + 16)))
+            prism = QRadialGradient(
+                QPointF(rect.right() - rect.width() * 0.15, rect.top() + rect.height() * 0.12),
+                rect.width() * 0.55,
+            )
+            prism.setColorAt(0.0, QColor(90, 200, 250, 24))
+            prism.setColorAt(1.0, QColor(0, 0, 0, 0))
+            return tint, prism
+
+        tint, prism = self._cached_gradient(("glass_tint", rk, base_alpha), _build_tint)  # type: ignore[misc]
+        painter.fillRect(rect, tint)
         painter.fillRect(rect, prism)
 
     @staticmethod
@@ -426,11 +486,15 @@ class LiquidGlassRenderer:
             self._fill_soft_spot(painter, rect, QPointF(hi_cx, hi_cy), hi_r, hi_col, hi_alpha)
 
         # Velo superior oscuro para preservar el contraste limpio estilo Dynamic Island
-        top_veil = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + h * 0.58))
-        top_veil.setColorAt(0.0, QColor(7, 9, 14, 155))
-        top_veil.setColorAt(0.65, QColor(8, 10, 16, 68))
-        top_veil.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.fillRect(rect, top_veil)
+        def _build_reactive_veil() -> QLinearGradient:
+            g = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + h * 0.58))
+            g.setColorAt(0.0, QColor(7, 9, 14, 155))
+            g.setColorAt(0.65, QColor(8, 10, 16, 68))
+            g.setColorAt(1.0, QColor(0, 0, 0, 0))
+            return g
+
+        top_veil = self._cached_gradient(("reactive_veil", self._rect_key(rect)), _build_reactive_veil)
+        painter.fillRect(rect, top_veil)  # type: ignore[arg-type]
 
     def paint_island_shell(
         self,
@@ -559,8 +623,7 @@ class LiquidGlassRenderer:
 
         # Overlay dinámico de hover sobre cuerpo completo (brillo neutro suave en modo oscuro)
         if is_compact and self._hover_glow > 0.01:
-            clip_path = QPainterPath()
-            clip_path.addRoundedRect(rect, radius, radius)
+            clip_path = self._rounded_path(rect, radius)
             painter.setClipPath(clip_path)
             if oled_mix > 0.5 or theme.is_dark:
                 painter.fillRect(rect, QColor(255, 255, 255, int(18 * self._hover_glow)))
@@ -639,8 +702,7 @@ class LiquidGlassRenderer:
             else 0.0
         )
 
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(rect, radius, radius)
+        clip_path = self._rounded_path(rect, radius)
 
         if gaming_oled:
             painter.fillPath(clip_path, QColor(0, 0, 0, 255) if not is_compact else QColor(5, 4, 4, 244))
@@ -714,11 +776,7 @@ class LiquidGlassRenderer:
 
         # Sombra externa ligera
         shadow_alpha = 22 if (theme.is_dark or oled_mix > 0.25) else 14
-        for i in range(1, 5):
-            grow = i * 1.9
-            s_rect = rect.adjusted(-grow, -grow * 0.35 + 2.0, grow, grow + 2.0)
-            s_path = QPainterPath()
-            s_path.addRoundedRect(s_rect, radius + grow * 0.5, radius + grow * 0.5)
+        for i, s_path in enumerate(self._shadow_paths(rect, radius), start=1):
             painter.fillPath(s_path, QColor(0, 0, 0, max(3, shadow_alpha - i * 4)))
 
         if oled_mix < 0.999:
@@ -763,10 +821,14 @@ class LiquidGlassRenderer:
 
                         if not is_compact:
                             # Glass Adaptado expandido: base obsidian ahumada con tinte vino sutil + luz difusa del aura
-                            smoke = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-                            smoke.setColorAt(0.0, QColor(18, 12, 16, base_alpha))
-                            smoke.setColorAt(1.0, QColor(10, 7, 10, min(246, base_alpha + 10)))
-                            painter.fillRect(rect, smoke)
+                            def _build_smoke() -> QLinearGradient:
+                                g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+                                g.setColorAt(0.0, QColor(18, 12, 16, base_alpha))
+                                g.setColorAt(1.0, QColor(10, 7, 10, min(246, base_alpha + 10)))
+                                return g
+
+                            smoke = self._cached_gradient(("smoke", self._rect_key(rect), base_alpha), _build_smoke)
+                            painter.fillRect(rect, smoke)  # type: ignore[arg-type]
                             if self._aura_wash is not None and not self._aura_wash.isNull():
                                 painter.setOpacity(aura_strength * 0.14)
                                 painter.drawPixmap(rect.toRect(), self._aura_wash)
@@ -851,20 +913,30 @@ class LiquidGlassRenderer:
                                     self._aura_tertiary,
                                     46,
                                 )
-                                top_veil = QLinearGradient(
-                                    rect.topLeft(), QPointF(rect.left(), rect.top() + rect.height() * 0.52)
+                                def _build_static_veil() -> QLinearGradient:
+                                    g = QLinearGradient(
+                                        rect.topLeft(), QPointF(rect.left(), rect.top() + rect.height() * 0.52)
+                                    )
+                                    g.setColorAt(0.0, QColor(7, 5, 8, 120))
+                                    g.setColorAt(1.0, QColor(0, 0, 0, 0))
+                                    return g
+
+                                top_veil = self._cached_gradient(
+                                    ("static_veil", self._rect_key(rect)), _build_static_veil
                                 )
-                                top_veil.setColorAt(0.0, QColor(7, 5, 8, 120))
-                                top_veil.setColorAt(1.0, QColor(0, 0, 0, 0))
-                                painter.fillRect(rect, top_veil)
+                                painter.fillRect(rect, top_veil)  # type: ignore[arg-type]
                         painter.setOpacity(1.0)
                 else:
                     self._paint_glass_tint(painter, rect, base_alpha)
 
-                top_rim = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + 3.0))
-                top_rim.setColorAt(0.0, QColor(255, 255, 255, 34))
-                top_rim.setColorAt(1.0, QColor(255, 255, 255, 0))
-                painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 3.0), top_rim)
+                def _build_top_rim() -> QLinearGradient:
+                    g = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + 3.0))
+                    g.setColorAt(0.0, QColor(255, 255, 255, 34))
+                    g.setColorAt(1.0, QColor(255, 255, 255, 0))
+                    return g
+
+                top_rim = self._cached_gradient(("top_rim", self._rect_key(rect)), _build_top_rim)
+                painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 3.0), top_rim)  # type: ignore[arg-type]
 
                 painter.setClipping(False)
 
@@ -926,20 +998,28 @@ class LiquidGlassRenderer:
             painter.setClipPath(clip_path)
             p_col = QColor(self._aura_primary)
             s_col = QColor(self._aura_secondary)
-            bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            bg_grad.setColorAt(0.0, QColor(6, 7, 11, 246))
-            bg_grad.setColorAt(0.48, QColor(9, 10, 16, 245))
-            tint_mix = 0.08 + 0.14 * audio_intensity
-            bg_grad.setColorAt(
-                1.0,
-                QColor(
-                    min(78, int(10 + (p_col.red() * 0.18 + s_col.red() * 0.10) * tint_mix * 2.2)),
-                    min(78, int(11 + (p_col.green() * 0.18 + s_col.green() * 0.10) * tint_mix * 2.2)),
-                    min(84, int(16 + (p_col.blue() * 0.18 + s_col.blue() * 0.10) * tint_mix * 2.2)),
-                    246,
-                ),
+
+            def _build_oled_bg() -> QLinearGradient:
+                g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+                g.setColorAt(0.0, QColor(6, 7, 11, 246))
+                g.setColorAt(0.48, QColor(9, 10, 16, 245))
+                tint_mix = 0.08 + 0.14 * audio_intensity
+                g.setColorAt(
+                    1.0,
+                    QColor(
+                        min(78, int(10 + (p_col.red() * 0.18 + s_col.red() * 0.10) * tint_mix * 2.2)),
+                        min(78, int(11 + (p_col.green() * 0.18 + s_col.green() * 0.10) * tint_mix * 2.2)),
+                        min(84, int(16 + (p_col.blue() * 0.18 + s_col.blue() * 0.10) * tint_mix * 2.2)),
+                        246,
+                    ),
+                )
+                return g
+
+            bg_grad = self._cached_gradient(
+                ("oled_bg", self._rect_key(rect), self._palette_hash(), round(audio_intensity, 2)),
+                _build_oled_bg,
             )
-            painter.fillRect(rect, bg_grad)
+            painter.fillRect(rect, bg_grad)  # type: ignore[arg-type]
 
             self._paint_reactive_aura_spots(
                 painter,

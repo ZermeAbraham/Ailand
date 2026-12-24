@@ -1,4 +1,4 @@
-"""Ventana principal Dynamic Island v3.0 (Modos Completo/Minimalista, Píldora Rápida, Bolita, Nieve y Audio-Reactivo)."""
+"""Ventana principal Dynamic Island v3.0 (Modos Completo/Minimalista, Píldora Rápida, Bolita y Audio-Reactivo)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QCursor,
-    QGuiApplication,
     QPainter,
     QPixmapCache,
 )
@@ -37,18 +36,13 @@ from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
     QComboBox,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QPlainTextEdit,
     QPushButton,
     QSlider,
     QSpinBox,
-    QStackedWidget,
     QTextEdit,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -82,6 +76,7 @@ from app.services.system_monitor import SystemMonitorService
 from app.services.telemetry_service import ProcessTelemetry
 from app.services.updater_service import UpdateInfo, UpdaterService
 from app.services.weather_service import WeatherService
+from app.services.win32_common import IDLE_SLEEP_SEC, get_idle_seconds
 from app.services.win32_helpers import (
     is_screenshot_system_notification as _is_screenshot_system_notification,
     raise_topmost_noactivate as _raise_topmost_noactivate,
@@ -98,21 +93,18 @@ from app.themes import (
     normalize_theme_id,
 )
 from app.ui.compact_pill import ToastAction
-from app.ui.home_tab import HomeTab
 from app.ui.controllers import DelegateAttr
 from app.ui.controllers.app_launch_controller import AppLaunchController
 from app.ui.controllers.contextual_actions_controller import ContextualActionsController
+from app.ui.controllers.drag_drop_controller import DragDropController
 from app.ui.controllers.gaming_controller import GamingController
+from app.ui.controllers.hub_factory import HubFactory
 from app.ui.controllers.media_aura_controller import MediaAuraController
 from app.ui.controllers.morph_renderer import MorphRenderer
 from app.ui.controllers.otp_controller import OtpController
 from app.ui.hotkey_filter import GlobalHotkeyFilter as GlobalHotkeyFilter
-from app.ui.mascot import IDLE_SLEEP_SEC, get_idle_seconds
-from app.ui.motion import SlidingNavCapsule, lerp_rect_clamped
-from app.ui.music_tab import MusicTab
-from app.ui.pomodoro_tab import PomodoroTab
+from app.ui.motion import lerp_rect_clamped
 from app.ui.quick_ask_widget import QuickAskWidget
-from app.ui.todos_tab import TodosTab
 from modules.display_audio import DisplayAudioManager
 from modules.game_library import GameLibraryScanner
 from modules.game_tracker import GameTracker
@@ -267,10 +259,7 @@ class IslandWindow(QWidget):
     _active_fade_target = DelegateAttr("renderer", "active_fade_target")
     _last_collapse_mono = DelegateAttr("renderer", "last_collapse_mono")
     _pre_fs_state = DelegateAttr("renderer", "pre_fs_state")
-    _snow_effect = DelegateAttr("renderer", "snow_effect")
-    _snow_flakes = DelegateAttr("renderer", "snow_flakes")
     _morph_anim = DelegateAttr("renderer", "morph_anim")
-    _snow_timer = DelegateAttr("renderer", "snow_timer")
 
     # Atributos y servicio delegados 1:1 a AppLaunchController (compatibilidad Facade)
     _app_launch_animations = DelegateAttr("app_launch", "animations_enabled")
@@ -289,6 +278,8 @@ class IslandWindow(QWidget):
         self.media_aura = MediaAuraController(self)
         self.renderer = MorphRenderer(self)
         self.app_launch = AppLaunchController(self)
+        self.hub_factory = HubFactory(self)
+        self.drag_drop = DragDropController(self)
         QPixmapCache.setCacheLimit(4096)
         self.setWindowTitle("Ailand")
         self.setWindowFlags(
@@ -436,6 +427,7 @@ class IslandWindow(QWidget):
                     or self._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast")
                 ),
             },
+            foreground_monitor=self.sys_monitor,
             parent=self,
         )
         self.telemetry = ProcessTelemetry()
@@ -558,287 +550,21 @@ class IslandWindow(QWidget):
     def _on_lyric_fade_tick(self, val: float) -> None:
         self.media_aura.on_lyric_fade_tick(val)
 
-    # ── Construcción Lazy de Hubs (Completo, Minimalista, Quick Ask) ─────────
+    # ── Construcción Lazy de Hubs (delegados a HubFactory) ───────────────────
     def _ensure_full_hub(self) -> QWidget:
-        if self._hub_container is not None:
-            return self._hub_container
-
-        self._hub_container = QWidget(self._pill_clip_host)
-        self._hub_container.hide()
-        hub_lay = QVBoxLayout(self._hub_container)
-        hub_lay.setContentsMargins(16, 12, 16, 14)
-        hub_lay.setSpacing(10)
-
-        nav_row = QHBoxLayout()
-        nav_row.setSpacing(4)
-
-        self.brand_dot = QFrame(self._hub_container)
-        self.brand_dot.setFixedSize(0, 0)
-        self.brand_dot.setVisible(False)
-
-        self.nav_capsule = SlidingNavCapsule(self._hub_container)
-        self.nav_capsule.installEventFilter(self)
-        cap_lay = QHBoxLayout(self.nav_capsule)
-        cap_lay.setContentsMargins(3, 3, 3, 3)
-        cap_lay.setSpacing(2)
-
-        self._nav_buttons.clear()
-        tabs_meta = [
-            ("home", "Inicio"),
-            ("music", "Música"),
-            ("todos", "Tareas"),
-            ("weather", "Clima"),
-            ("pomodoro", "Foco"),
-            ("clipboard", "Clip"),
-            ("gemini", "Gemini"),
-            ("shelf", "Estante"),
-        ]
-        for tid, label in tabs_meta:
-            btn = QPushButton(label, self.nav_capsule)
-            btn.setObjectName("NavBtn")
-            btn.setProperty("active", tid == self._current_tab_id)
-            self._nav_buttons[tid] = btn
-            cap_lay.addWidget(btn)
-            if tid in self._modules:
-                btn.setVisible(self._modules[tid])
-            btn.clicked.connect(lambda _=False, t=tid: self.switch_tab(t))
-        self.nav_capsule.set_active_button(self._nav_buttons.get(self._current_tab_id), animate=False)
-
-        nav_row.addWidget(self.nav_capsule, 1)
-
-        self.btn_minimal = QPushButton(self._hub_container)
-        self.btn_minimal.setObjectName("GhostBtn")
-        self.btn_minimal.setFixedSize(26, 26)
-        self.btn_minimal.setToolTip("Cambiar a Interfaz Minimalista (Ctrl+Alt+V)")
-        self.btn_minimal.clicked.connect(self.toggle_ui_mode)
-
-        self.btn_orb = QPushButton(self._hub_container)
-        self.btn_orb.setObjectName("GhostBtn")
-        self.btn_orb.setFixedSize(26, 26)
-        self.btn_orb.setToolTip("Modo Bolita (Ctrl+Alt+S)")
-        self.btn_orb.clicked.connect(self.enter_orb_mode)
-
-        self.btn_settings = QPushButton(self._hub_container)
-        self.btn_settings.setObjectName("GhostBtn")
-        self.btn_settings.setFixedSize(26, 26)
-        self.btn_settings.setToolTip("Abrir Configuración (app aparte)")
-        self.btn_settings.clicked.connect(lambda: self.open_settings_window(False))
-
-        self.btn_notifs = QPushButton(self._hub_container)
-        self.btn_notifs.setObjectName("GhostBtn")
-        self.btn_notifs.setFixedSize(26, 26)
-        self.btn_notifs.setToolTip("Notificaciones en tiempo real")
-        self.btn_notifs.clicked.connect(lambda: self.switch_tab("notifications"))
-
-        self.btn_pin = QPushButton(self._hub_container)
-        self.btn_pin.setObjectName("GhostBtn")
-        self.btn_pin.setFixedSize(26, 26)
-        self.btn_pin.setToolTip("Fijar abierta (desactiva cierre al salir el cursor)")
-        self.btn_pin.clicked.connect(self._toggle_pin_open)
-
-        self.btn_gamer_return = QPushButton(self._hub_container)
-        self.btn_gamer_return.setObjectName("GhostBtn")
-        self.btn_gamer_return.setFixedSize(26, 26)
-        self.btn_gamer_return.setToolTip("Volver a Modo Gamer")
-        self.btn_gamer_return.clicked.connect(self._return_to_gamer_mode)
-
-        self.btn_collapse = QPushButton(self._hub_container)
-        self.btn_collapse.setObjectName("GhostBtn")
-        self.btn_collapse.setFixedSize(26, 26)
-        self.btn_collapse.setToolTip("Contraer isla")
-        self.btn_collapse.clicked.connect(self.collapse)
-
-        for b in (
-            self.btn_gamer_return,
-            self.btn_minimal,
-            self.btn_orb,
-            self.btn_settings,
-            self.btn_notifs,
-            self.btn_pin,
-            self.btn_collapse,
-        ):
-            nav_row.addWidget(b)
-        self.btn_gamer_return.setVisible(self._connected_controller_count > 0)
-        hub_lay.addLayout(nav_row)
-
-        self.stack = QStackedWidget(self._hub_container)
-        self.home_tab = HomeTab(
-            converter=self.converter,
-            on_switch_tab=self.switch_tab,
-            on_play_pause=self.media.toggle_play_pause,
-            on_prev=self.media.prev_track,
-            on_next=self.media.next_track,
-            on_toggle_pomo=self.pomodoro.toggle_start_pause,
-            on_snip_region=self.screenshot.capture_region,
-            on_quick_ask_submit=self._ask_gemini_from_home,
-            on_toast=self.show_toast,
-            on_copy_recent_clip=self._copy_recent_clip,
-            on_dismiss_recent_clip=self._dismiss_recent_clip,
-            on_clip_to_shelf=self._send_recent_clip_to_shelf,
-            on_focus_media_app=self.focus_media_app,
-            parent=self.stack,
-        )
-        self.home_tab.set_modules_state(
-            gemini=self._modules["gemini"],
-            pomodoro=self._modules["pomodoro"],
-            shelf=self._modules["shelf"],
-            weather=self._modules["weather"],
-        )
-        self.home_tab.set_diagnostics_visible(self._show_home_diagnostics)
-        self.music_tab = MusicTab(
-            on_play_pause=self.media.toggle_play_pause,
-            on_prev=self.media.prev_track,
-            on_next=self.media.next_track,
-            on_seek=self.media.seek_ms,
-            on_volume_action=MediaService.system_volume,
-            on_offset_delta=self._adjust_lyrics_offset,
-            on_import_lrc=self._import_lrc_for_current,
-            on_dialog_state=self._set_suppress_collapse,
-            on_toggle_lyrics=self.set_show_lyrics,
-            show_lyrics=self._show_lyrics,
-            on_focus_media_app=self.focus_media_app,
-            parent=self.stack,
-        )
-        self.todos_tab = TodosTab(self.storage, on_changed=self._refresh_todos_widgets, parent=self.stack)
-        self.pomodoro_tab = PomodoroTab(self.pomodoro, self.storage, parent=self.stack)
-
-        self._tabs.clear()
-        self._tab_indices.clear()
-        for tid, widget in (
-            ("home", self.home_tab),
-            ("music", self.music_tab),
-            ("todos", self.todos_tab),
-            ("pomodoro", self.pomodoro_tab),
-        ):
-            self._tabs[tid] = widget
-            self._tab_indices[tid] = self.stack.addWidget(widget)
-
-        self._tab_factories = {
-            "weather": self._make_weather_tab,
-            "clipboard": self._make_clipboard_tab,
-            "gemini": self._make_gemini_tab,
-            "shelf": self._make_shelf_tab,
-            "notifications": self._make_notifications_tab,
-        }
-        for tid in ("weather", "clipboard", "gemini", "shelf", "notifications"):
-            ph = QWidget(self.stack)
-            self._tab_indices[tid] = self.stack.addWidget(ph)
-
-        hub_lay.addWidget(self.stack, 1)
-
-        self._toast_banner = QLabel("", self._hub_container)
-        self._toast_banner.setObjectName("Badge")
-        self._toast_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._toast_banner.setVisible(False)
-        hub_lay.addWidget(self._toast_banner)
-
-        return self._hub_container
+        return self.hub_factory.ensure_full_hub()
 
     def _destroy_full_hub(self) -> None:
-        if self._hub_container is None:
-            return
-        self._stop_active_fade()
-        for tid, tab in list(self._tabs.items()):
-            try:
-                if tid == "weather":
-                    self.weather.search_results_ready.disconnect(tab.show_search_results)
-                elif tid == "gemini":
-                    self.gemini.response_ready.disconnect(tab.on_response)
-                    self.gemini.stream_chunk.disconnect(tab.on_stream_chunk)
-                    self.gemini.error_occurred.disconnect(tab.on_error)
-                    self.gemini.model_changed.disconnect(tab._on_model_synced)
-                elif tid == "shelf":
-                    self.shelf_ocr.shelf_changed.disconnect(tab.refresh)
-            except (RuntimeError, TypeError):
-                pass
-        self._hub_container.hide()
-        self._hub_container.setParent(None)
-        self._hub_container.deleteLater()
-        self._hub_container = None
-        self.home_tab = None
-        self.music_tab = None
-        self.todos_tab = None
-        self.pomodoro_tab = None
-        self.stack = None
-        self._toast_banner = None
-        self.nav_capsule = None
-        self.brand_dot = None
-        self.btn_minimal = None
-        self.btn_orb = None
-        self.btn_settings = None
-        self.btn_notifs = None
-        self.btn_pin = None
-        self.btn_gamer_return = None
-        self.btn_collapse = None
-        self._tabs.clear()
-        self._tab_indices.clear()
-        self._nav_buttons.clear()
+        self.hub_factory.destroy_full_hub()
 
     def _ensure_minimal_hub(self):
-        if self._minimal_hub is not None:
-            return self._minimal_hub
-        from app.ui.minimal_hub import MinimalHubWidget
-
-        self._minimal_hub = MinimalHubWidget(
-            storage=self.storage,
-            pomodoro=self.pomodoro,
-            on_play_pause=self.media.toggle_play_pause,
-            on_prev=self.media.prev_track,
-            on_next=self.media.next_track,
-            on_seek=self.media.seek_ms,
-            on_open_quick_gemini=self.open_gemini_quick,
-            on_snip_region=self.screenshot.capture_region,
-            on_open_settings=lambda: self.open_settings_window(False),
-            on_open_full_tab=self._open_full_tab_from_minimal,
-            on_toggle_ui_mode=self.toggle_ui_mode,
-            on_enter_orb=self.enter_orb_mode,
-            on_changed_todos=self._refresh_todos_widgets,
-            shelf_ocr=self.shelf_ocr,
-            on_drag_state=self._set_outgoing_drag_state,
-            on_copy_recent_clip=self._copy_recent_clip,
-            on_dismiss_recent_clip=self._dismiss_recent_clip,
-            on_clip_to_shelf=self._send_recent_clip_to_shelf,
-            on_focus_media_app=self.focus_media_app,
-            on_toast=self.show_toast,
-            parent=self._pill_clip_host,
-        )
-        self._minimal_hub.hide()
-        self._minimal_hub.nav_capsule.installEventFilter(self)
-        self._minimal_hub.set_modules_state(
-            gemini=self._modules["gemini"],
-            pomodoro=self._modules["pomodoro"],
-            shelf=self._modules["shelf"],
-            weather=self._modules["weather"],
-        )
-        self._sync_minimal_hub_state()
-        return self._minimal_hub
+        return self.hub_factory.ensure_minimal_hub()
 
     def _destroy_minimal_hub(self) -> None:
-        if self._minimal_hub is None:
-            return
-        self._minimal_hub.hide()
-        self._minimal_hub.setParent(None)
-        self._minimal_hub.deleteLater()
-        self._minimal_hub = None
+        self.hub_factory.destroy_minimal_hub()
 
     def _ensure_quick_ask_widget(self) -> QuickAskWidget:
-        if self._quick_ask_widget is not None:
-            return self._quick_ask_widget
-        self._quick_ask_widget = QuickAskWidget(
-            gemini=self.gemini,
-            converter=self.converter,
-            get_context_fn=self._build_gemini_context,
-            on_open_full_chat=self._open_full_gemini_from_quick,
-            on_close=self.collapse,
-            on_toast=self.show_toast,
-            gemini_enabled=self._modules["gemini"],
-            on_open_settings=self._open_integrations_in_settings,
-            parent=self._pill_clip_host,
-        )
-        self._quick_ask_widget.hide()
-        self._quick_ask_widget.height_changed.connect(self._on_quick_ask_height_changed)
-        self._quick_ask_widget.apply_theme(self._effective_theme(), self._font_scale)
-        return self._quick_ask_widget
+        return self.hub_factory.ensure_quick_ask_widget()
 
     def _ensure_game_bar_widget(self):
         return self.gaming.ensure_game_bar_widget()
@@ -853,229 +579,35 @@ class IslandWindow(QWidget):
         self.gaming.destroy_vram_alert_widget()
 
     def _destroy_quick_ask_widget(self, force: bool = False) -> None:
-        qa = self._quick_ask_widget
-        if qa is None or (not force and getattr(qa, "_is_loading", False)):
-            return
-        for sig, slot in (
-            (self.gemini.quick_response_ready, qa.on_quick_response),
-            (self.gemini.quick_stream_chunk, qa.on_quick_stream_chunk),
-            (self.gemini.quick_error_occurred, qa.on_quick_error),
-            (self.gemini.model_changed, qa._on_model_synced),
-            (qa.height_changed, self._on_quick_ask_height_changed),
-        ):
-            try:
-                sig.disconnect(slot)
-            except (RuntimeError, TypeError):
-                pass
-        qa.hide()
-        qa.setParent(None)
-        qa.deleteLater()
-        self._quick_ask_widget = None
+        self.hub_factory.destroy_quick_ask_widget(force=force)
 
     def _release_idle_secondary_tabs(self) -> None:
-        if self._hub_container is None or self.stack is None:
-            return
-        for tid in ("weather", "clipboard", "gemini", "shelf", "notifications"):
-            tab = self._tabs.get(tid)
-            if tab is None:
-                continue
-            if tid == "gemini" and getattr(tab, "_loading_bubble", None) is not None:
-                continue
-            try:
-                if tid == "weather":
-                    self.weather.search_results_ready.disconnect(tab.show_search_results)
-                elif tid == "gemini":
-                    self.gemini.response_ready.disconnect(tab.on_response)
-                    self.gemini.stream_chunk.disconnect(tab.on_stream_chunk)
-                    self.gemini.error_occurred.disconnect(tab.on_error)
-                    self.gemini.model_changed.disconnect(tab._on_model_synced)
-                elif tid == "shelf":
-                    self.shelf_ocr.shelf_changed.disconnect(tab.refresh)
-            except (RuntimeError, TypeError):
-                pass
-            idx = self._tab_indices[tid]
-            self.stack.removeWidget(tab)
-            tab.hide()
-            tab.setParent(None)
-            tab.deleteLater()
-            self.stack.insertWidget(idx, QWidget(self.stack))
-            del self._tabs[tid]
+        self.hub_factory.release_idle_secondary_tabs()
 
     def _sync_full_hub_state(self) -> None:
-        if self._hub_container is None:
-            return
-        self._apply_theme_everywhere()
-        self._refresh_todos_widgets()
-        self._on_clipboard_changed()
-        self.home_tab.set_recent_clip(self._recent_clip, animate=False)
-        snap = self.media.snapshot
-        self.home_tab.update_position(snap.position_ms, snap.duration_ms)
-        self.music_tab.update_position(snap.position_ms, snap.duration_ms)
-        self.music_tab.set_lyrics_visible(self._show_lyrics)
-        if self._active_lyrics:
-            self.music_tab.update_lyrics_view(
-                self._active_lyrics,
-                self._active_plain_lyrics,
-                self._lyrics_offset_ms,
-                "Sincronizada",
-            )
-            self._sync_active_lyric_line(snap.position_ms)
+        self.hub_factory.sync_full_hub_state()
 
     def _sync_minimal_hub_state(self) -> None:
-        if self._minimal_hub is None:
-            return
-        mt = self._media_theme() if self._aura_enabled() else self._theme
-        p_col, s_col = self._glass.aura_colors()
-        self._minimal_hub.set_aura_colors(p_col, s_col)
-        self._minimal_hub.apply_theme(mt, pinned=self._pinned_open, font_scale=self._font_scale)
-        self._minimal_hub.update_media(self.media.snapshot, self.media.artwork, self._active_lyric_line, mt)
-        self._minimal_hub.update_position(self.media.snapshot.position_ms, self.media.snapshot.duration_ms)
-        if self.weather.current_weather:
-            self._minimal_hub.update_weather(self.weather.current_weather, mt)
-        self._minimal_hub.update_notifications_count(self.notifications.unread_count)
-        self._minimal_hub.update_pomodoro(self.pomodoro.remaining_sec, self.pomodoro.is_running)
-        self._minimal_hub.update_todos_summary()
-        self._minimal_hub.refresh_shelf()
-        self._minimal_hub.set_recent_clip(self._recent_clip, animate=False)
+        self.hub_factory.sync_minimal_hub_state()
 
     def _active_hub_widget(self) -> Optional[QWidget]:
-        if self._state == "quick_ask":
-            return self._quick_ask_widget
-        if self._state == "game_bar":
-            return self._game_bar_widget
-        if self._state == "vram_alert":
-            return self._vram_alert_widget
-        return self._minimal_hub if self._ui_mode == "minimal" else self._hub_container
+        return self.hub_factory.active_hub_widget()
 
-    # ── Fábricas perezosas del Hub Completo ──────────────────────────────────
+    # ── Fábricas perezosas del Hub Completo (delegadas a HubFactory) ─────────
     def _make_weather_tab(self) -> QWidget:
-        from app.ui.weather_tab import WeatherTab
-
-        tab = WeatherTab(self.weather)
-        self.weather.search_results_ready.connect(tab.show_search_results)
-        if self.weather.current_weather:
-            tab.update_weather(self.weather.current_weather)
-        return tab
+        return self.hub_factory.make_weather_tab()
 
     def _make_clipboard_tab(self) -> QWidget:
-        from app.ui.clipboard_tab import ClipboardTab
-
-        tab = ClipboardTab(
-            self.clipboard,
-            self.screenshot,
-            on_snip_region=self.screenshot.capture_region,
-            on_snip_full=self.screenshot.capture_fullscreen,
-            on_toast=self.show_toast,
-            on_dialog_state=self._set_suppress_collapse,
-            on_drag_state=self._set_outgoing_drag_state,
-            on_edit_image=self.open_screenshot_editor,
-            on_preview_image=self.open_image_preview,
-        )
-        tab.refresh()
-        self._clipboard_dirty = False
-        return tab
+        return self.hub_factory.make_clipboard_tab()
 
     def _make_gemini_tab(self) -> QWidget:
-        from app.ui.gemini_tab import GeminiTab
-
-        tab = GeminiTab(
-            self.gemini,
-            self.converter,
-            get_context_fn=self._build_gemini_context,
-            on_open_settings=self._open_integrations_in_settings,
-            on_toast=self.show_toast,
-        )
-        self.gemini.response_ready.connect(tab.on_response)
-        self.gemini.stream_chunk.connect(tab.on_stream_chunk)
-        self.gemini.error_occurred.connect(tab.on_error)
-        return tab
+        return self.hub_factory.make_gemini_tab()
 
     def _make_shelf_tab(self) -> QWidget:
-        from app.ui.shelf_tab import ShelfTab
-
-        tab = ShelfTab(
-            self.shelf_ocr,
-            on_toast=self.show_toast,
-            on_drag_state=self._set_outgoing_drag_state,
-        )
-        self.shelf_ocr.shelf_changed.connect(tab.refresh)
-        tab.refresh()
-        return tab
+        return self.hub_factory.make_shelf_tab()
 
     def _build_settings_window_kwargs(self) -> dict[str, Any]:
-        return {
-            "gemini": self.gemini,
-            "current_theme_id": self._theme_id,
-            "theme": self._theme,
-            "font_scale": self._font_scale,
-            "ui_mode": self._ui_mode,
-            "font_scale_key": self._font_scale_key,
-            "is_notch_mode": self._is_notch_mode,
-            "hover_to_open": self._hover_to_open,
-            "auto_close_on_leave": self._auto_close_on_leave,
-            "glass_opacity": self._glass_opacity,
-            "show_lyrics": self._show_lyrics,
-            "snow_effect": self._snow_effect,
-            "audio_reactive_waves": self._audio_reactive_waves,
-            "fullscreen_behavior": self._fullscreen_behavior,
-            "game_mode_action": self._game_mode_action,
-            "clipboard_limits": self.clipboard.get_limits(),
-            "modules_state": dict(self._modules),
-            "on_theme_selected": self.set_theme,
-            "on_ui_mode": self.set_ui_mode,
-            "on_font_scale": self.set_font_scale,
-            "on_notch_mode": self.set_notch_mode,
-            "on_hover_mode": self.set_hover_to_open,
-            "on_leave_close_mode": self.set_auto_close_on_leave,
-            "on_glass_opacity": self.set_glass_opacity,
-            "on_show_lyrics": self.set_show_lyrics,
-            "on_snow_effect": self.set_snow_effect,
-            "on_audio_waves": self.set_audio_reactive_waves,
-            "on_fullscreen_behavior": self.set_fullscreen_behavior,
-            "on_game_mode_action": self.set_game_mode_action,
-            "on_clipboard_limits": self.set_clipboard_limits,
-            "on_module_toggled": self.set_module_enabled,
-            "on_toast": self.show_toast,
-            "on_check_updates": lambda: self.check_for_updates(silent=False),
-            "on_install_update": self.install_pending_update,
-            "gamepad_haptics": self._gamepad_haptics,
-            "on_gamepad_haptics": self.set_gamepad_haptics,
-            "auto_close_launchers": self._auto_close_launchers,
-            "on_auto_close_launchers": self.set_auto_close_launchers,
-            "music_aura_intensity": self._music_aura_intensity,
-            "on_music_aura_intensity": self.set_music_aura_intensity,
-            "display_audio": self.display_audio,
-            "on_apply_display_profile": self.switch_display_profile,
-            "default_currency": self.converter.get_default_currency(),
-            "on_default_currency": self.set_default_currency,
-            "notif_listener_enabled": self.notifications.listener_enabled,
-            "on_notif_listener_enabled": self.set_notif_listener_enabled,
-            "otp_reader_enabled": self._otp_reader_enabled,
-            "on_otp_reader_enabled": self.set_otp_reader_enabled,
-            "otp_allow_any_app": self._otp_allow_any_app,
-            "on_otp_allow_any_app": self.set_otp_allow_any_app,
-            "on_recheck_notif_permission": self.notifications.recheck_listener,
-            "on_test_otp_demo": self.test_otp_notification_demo,
-            "otp_imap_config": self.get_otp_imap_config_summary(),
-            "on_otp_imap_changed": self.configure_otp_imap,
-            "on_otp_imap_cleared": self.clear_otp_imap_account,
-            "on_otp_imap_test": self.test_otp_imap_connection,
-            "otp_paste_hotkey": self._otp_paste_hotkey,
-            "on_otp_paste_hotkey_changed": self.set_otp_paste_hotkey,
-            "otp_diagnostic": self.otp_reader.get_diagnostic_snapshot(),
-            "show_home_diagnostics": self._show_home_diagnostics,
-            "on_show_home_diagnostics": self.set_show_home_diagnostics,
-            "contextual_mode": self._contextual_mode,
-            "on_contextual_mode": self.set_contextual_mode,
-            "contextual_suggestions": self._contextual_suggestions,
-            "on_contextual_suggestions": self.set_contextual_suggestions,
-            "app_launch_animations": self._app_launch_animations,
-            "on_app_launch_animations": self.set_app_launch_animations,
-            "app_launch_return_style": self._app_launch_return_style,
-            "on_app_launch_return_style": self.set_app_launch_return_style,
-            "on_preview_app_launch": self.preview_app_launch,
-            "discord_service": self.discord,
-        }
+        return self.hub_factory.build_settings_window_kwargs()
 
     def open_settings_window(self, open_integrations: bool = False):
         """Abre la Configuración como ventana independiente estilo app aparte (0 MB al cerrarla)."""
@@ -1117,33 +649,10 @@ class IslandWindow(QWidget):
         self.open_settings_window(open_integrations=True)
 
     def _make_notifications_tab(self) -> QWidget:
-        from app.ui.notifications_tab import NotificationsTab
-
-        tab = NotificationsTab(
-            self.notifications,
-            on_open_integrations=self._open_integrations_in_settings,
-        )
-        tab.set_listener_status(*self._last_listener_status)
-        tab.refresh()
-        return tab
+        return self.hub_factory.make_notifications_tab()
 
     def _ensure_tab(self, tid: str) -> QWidget:
-        self._ensure_full_hub()
-        if tid in self._tabs:
-            return self._tabs[tid]
-        factory = self._tab_factories[tid]
-        real = factory()
-        idx = self._tab_indices[tid]
-        ph = self.stack.widget(idx)
-        self.stack.removeWidget(ph)
-        ph.deleteLater()
-        self.stack.insertWidget(idx, real)
-        self._tabs[tid] = real
-        if tid == "settings":
-            real.apply_theme(self._theme, self._theme_id)
-        else:
-            real.apply_theme(self._theme)
-        return real
+        return self.hub_factory.ensure_tab(tid)
 
     def _connect_services(self) -> None:
         self.media.state_changed.connect(self._on_media_state)
@@ -1392,7 +901,6 @@ class IslandWindow(QWidget):
         self._capture_expand_snapshot(qa, target_pill)
         self._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
 
-        self._update_snow_state()
         self._update_pulse_rate()
         self._morph_anim.setDuration(190)
         self._morph_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -1639,16 +1147,10 @@ class IslandWindow(QWidget):
             self.update()
 
     def _on_drop_burst_tick(self, val: float) -> None:
-        self._drop_burst = float(val)
-        self.update()
+        self.drag_drop.on_drop_burst_tick(val)
 
     def _trigger_drop_burst(self, pos: Optional[QPointF] = None) -> None:
-        if pos is not None and pos.x() >= 0 and pos.y() >= 0:
-            self._drop_burst_pos = QPointF(pos)
-        else:
-            self._drop_burst_pos = QPointF(self._current_rect.center())
-        self._drop_burst_anim.stop()
-        self._drop_burst_anim.start()
+        self.drag_drop.trigger_drop_burst(pos)
 
     def _on_clip_pulse_tick(self, val: float) -> None:
         self._clip_pulse = float(val)
@@ -1668,11 +1170,7 @@ class IslandWindow(QWidget):
         self._orb_pulse_anim.start()
 
     def _on_shelf_changed(self) -> None:
-        if self._minimal_hub is not None:
-            self._minimal_hub.refresh_shelf()
-        if self._state == "compact":
-            self._refresh_compact_geometry()
-            self.update()
+        self.drag_drop.on_shelf_changed()
 
     def _on_recent_clip_captured(self, item: dict) -> None:
         self._recent_clip = dict(item)
@@ -1718,26 +1216,7 @@ class IslandWindow(QWidget):
             self.show_toast("Portapapeles", "Elemento copiado nuevamente")
 
     def _send_recent_clip_to_shelf(self) -> None:
-        if not self._recent_clip:
-            return
-        kind = self._recent_clip.get("item_type", "text")
-        added = False
-        if kind == "image":
-            img_path = str(self._recent_clip.get("image_path") or "")
-            if img_path:
-                added = self.shelf_ocr.add_files([img_path]) > 0
-        else:
-            txt = str(self._recent_clip.get("content_text") or "")
-            if txt.strip():
-                added = self.shelf_ocr.add_text_snippet(txt) is not None
-        if added:
-            self._trigger_drop_burst()
-            if self._ui_mode == "minimal":
-                self._ensure_minimal_hub()
-                self._minimal_hub.switch_subtab("shelf")
-                self._minimal_hub.trigger_drop_burst()
-            else:
-                self.show_toast("Estante Flotante", "Guardado desde portapapeles")
+        self.drag_drop.send_recent_clip_to_shelf()
 
     def _on_clipboard_item_captured(self, msg: str) -> None:
         # Bonus tipo Nusa: si el texto copiado termina en '=' y es una conversión/cálculo, mostrar resultado
@@ -1903,15 +1382,6 @@ class IslandWindow(QWidget):
 
     def toggle_orb_mode(self) -> None:
         self.renderer.toggle_orb_mode()
-
-    def set_snow_effect(self, enabled: bool) -> None:
-        self.renderer.set_snow_effect(enabled)
-
-    def _update_snow_state(self) -> None:
-        self.renderer.update_snow_state()
-
-    def _tick_snow(self) -> None:
-        self.renderer.tick_snow()
 
     def set_audio_reactive_waves(self, enabled: bool) -> None:
         self.media_aura.set_audio_reactive_waves(enabled)
@@ -2513,16 +1983,7 @@ class IslandWindow(QWidget):
         self._suppress_auto_collapse = flag
 
     def _set_outgoing_drag_state(self, active: bool) -> None:
-        active = bool(active)
-        self._outgoing_drag_active = active
-        self._suppress_auto_collapse = active
-        self.setAcceptDrops(not active)
-        self._drag_drop_in_progress = False
-        self._drag_hover_visual = False
-        self._drag_local_pos = QPointF(-1.0, -1.0)
-        if self._minimal_hub is not None:
-            self._minimal_hub.set_drag_active(False)
-        self.update()
+        self.drag_drop.set_outgoing_drag_state(active)
 
     def _on_hover_open_timeout(self) -> None:
         if (
@@ -2730,34 +2191,7 @@ class IslandWindow(QWidget):
         super().keyPressEvent(event)
 
     def _paste_to_shelf_from_clipboard(self) -> bool:
-        cb = QGuiApplication.clipboard()
-        if cb is None:
-            return False
-        mime = cb.mimeData()
-        if mime is None:
-            return False
-        summary = ""
-        if mime.hasUrls():
-            paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
-            if paths:
-                added = self.shelf_ocr.add_files(paths)
-                if added:
-                    summary = f"{added} archivo(s) pegado(s)"
-        elif mime.hasImage():
-            img = cb.image()
-            if not img.isNull() and self.shelf_ocr.add_image(img) is not None:
-                summary = "Imagen pegada en Estante"
-        if not summary:
-            return False
-        self._trigger_drop_burst(self._current_rect.center())
-        if self._ui_mode == "minimal":
-            self._ensure_minimal_hub()
-            self._minimal_hub.switch_subtab("shelf")
-            self._minimal_hub.trigger_drop_burst()
-        else:
-            self.switch_tab("shelf")
-            self.show_toast("Estante Flotante", summary)
-        return True
+        return self.drag_drop.paste_to_shelf_from_clipboard()
 
     def nativeEvent(self, eventType, message):
         if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
@@ -2813,115 +2247,23 @@ class IslandWindow(QWidget):
         super().leaveEvent(event)
 
     def _sync_minimal_drag_pos(self, window_pos: QPointF) -> None:
-        if self._minimal_hub is not None and self._minimal_hub.isVisible():
-            mapped = self._minimal_hub.shelf_page.mapFrom(self, window_pos.toPoint())
-            self._minimal_hub.set_drag_pos(QPointF(mapped))
+        self.drag_drop.sync_minimal_drag_pos(window_pos)
 
     def dragEnterEvent(self, event) -> None:
-        if not self._modules.get("shelf", True) or self._outgoing_drag_active or event.source() is not None:
-            event.ignore()
-            return
-        mime = event.mimeData()
-        if mime.hasUrls() or mime.hasImage() or mime.hasText():
-            self._drag_drop_in_progress = True
-            self._drag_hover_visual = True
-            self._drag_local_pos = QPointF(event.position())
-            event.acceptProposedAction()
-            if self._state in ("compact", "orb", "app_launch"):
-                if self._state == "app_launch":
-                    self.app_launch.cancel(restore_compact=False)
-                if self._state in ("orb", "app_launch"):
-                    self._state = "compact"
-                self._refresh_compact_geometry()
-                self._update_pulse_rate()
-                self.update()
-                QTimer.singleShot(120, self, self._open_shelf_on_drag)
-            elif self._state == "expanded":
-                if self._ui_mode == "minimal":
-                    hub = self._ensure_minimal_hub()
-                    hub.switch_subtab("shelf")
-                    hub.set_drag_active(True)
-                    self._sync_minimal_drag_pos(self._drag_local_pos)
-                else:
-                    self.switch_tab("shelf")
-                self.update()
+        self.drag_drop.handle_drag_enter(event)
 
     def dragMoveEvent(self, event) -> None:
-        if self._outgoing_drag_active or event.source() is not None:
-            event.ignore()
-            return
-        if self._drag_drop_in_progress:
-            self._drag_local_pos = QPointF(event.position())
-            self._sync_minimal_drag_pos(self._drag_local_pos)
-            event.acceptProposedAction()
-            self.update()
+        self.drag_drop.handle_drag_move(event)
 
     def _open_shelf_on_drag(self) -> None:
-        if not self._drag_drop_in_progress or self._outgoing_drag_active:
-            return
-        self._drag_hover_visual = False
-        if self._ui_mode == "minimal":
-            self.expand("shelf")
-            if self._minimal_hub is not None:
-                self._minimal_hub.set_drag_active(True)
-                self._sync_minimal_drag_pos(self._drag_local_pos)
-        else:
-            self.expand("shelf")
+        self.drag_drop.open_shelf_on_drag()
 
     def dragLeaveEvent(self, event) -> None:
-        self._drag_drop_in_progress = False
-        self._drag_hover_visual = False
-        self._drag_local_pos = QPointF(-1.0, -1.0)
-        if self._minimal_hub is not None:
-            self._minimal_hub.set_drag_active(False)
-        if self._state == "compact":
-            self._refresh_compact_geometry()
-            self._update_pulse_rate()
-        self.update()
+        self.drag_drop.handle_drag_leave(event)
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:
-        if not self._modules.get("shelf", True) or self._outgoing_drag_active or event.source() is not None:
-            event.ignore()
-            return
-        drop_pos = QPointF(event.position())
-        self._drag_drop_in_progress = False
-        self._drag_hover_visual = False
-        self._drag_local_pos = QPointF(-1.0, -1.0)
-        if self._minimal_hub is not None:
-            self._minimal_hub.set_drag_active(False)
-        mime = event.mimeData()
-        summary = ""
-        if mime.hasUrls():
-            paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
-            if paths:
-                added = self.shelf_ocr.add_files(paths)
-                if added:
-                    summary = f"{added} archivo(s) agregado(s)"
-        elif mime.hasImage():
-            img = mime.imageData()
-            if img is not None and self.shelf_ocr.add_image(img) is not None:
-                summary = "Imagen agregada al estante"
-        elif mime.hasText():
-            if self.shelf_ocr.add_text_snippet(mime.text()) is not None:
-                summary = "Texto guardado en estante"
-
-        if summary:
-            self._trigger_drop_burst(drop_pos)
-            if self._ui_mode == "minimal":
-                if self._state != "expanded":
-                    self.expand("shelf")
-                else:
-                    self._ensure_minimal_hub().switch_subtab("shelf")
-                if self._minimal_hub is not None:
-                    local_pos = QPointF(
-                        self._minimal_hub.shelf_page.mapFrom(self, drop_pos.toPoint())
-                    )
-                    self._minimal_hub.trigger_drop_burst(local_pos)
-            else:
-                self.show_toast("Estante Flotante", summary)
-            event.acceptProposedAction()
-            return
+        self.drag_drop.handle_drop(event)
 
     def contextMenuEvent(self, event) -> None:
         if self._state in ("compact", "orb", "fullscreen_micro"):

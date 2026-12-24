@@ -21,7 +21,7 @@ from PySide6.QtCore import QEasingCurve, QMimeData, QPointF, QPropertyAnimation,
 from PySide6.QtGui import QColor, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QEnterEvent, QFont, QImage, QLinearGradient, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
-from app.config import LOG_FILE, MAX_CLIPBOARD_TEXT_CHARS, QA_SNAPSHOTS_DIR, VRAM_ALERT_DURATION_MS, ensure_directories
+from app.config import MAX_CLIPBOARD_TEXT_CHARS, QA_SNAPSHOTS_DIR, VRAM_ALERT_DURATION_MS, ensure_directories
 from app.glass import extract_album_palette_and_wash, make_blurred_backdrop
 from app.http_client import _build_url
 from app.services.audio_meter_service import AudioMeterService
@@ -443,7 +443,7 @@ def test_ui_v3_features_and_snapshots(tmp_dir: Path) -> None:
     # 0) Píldora ultra-compacta en reposo sobre escenario fijo transparente (0 resize DWM)
     island.media.inject_preview(MediaSnapshot(), None)
     island.show()
-    assert not island._snow_timer.isActive() and len(island._snow_flakes) == 0
+    assert not hasattr(island, "_snow_timer"), "El efecto nieve debió eliminarse"
     for _ in range(6):
         QApplication.processEvents()
         time.sleep(0.015)
@@ -2976,7 +2976,7 @@ def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
     from app.ui.island_window import IslandWindow
     from modules.gamepad_monitor import _XINPUT_GAMEPAD, _parse_xinput_state, parse_dualsense_report
 
-    assert APP_VERSION == "4.6.2"
+    assert APP_VERSION == "4.6.3"
     assert (MINIMAL_HUB_W, MINIMAL_HUB_H) == (524, 188)
     assert (GAME_BAR_W, GAME_BAR_H) == (740, 348)
     assert len(THEMES) == 6
@@ -4129,63 +4129,71 @@ def test_p1_architecture_storage_and_versioning(tmp_dir: Path) -> None:
 def main() -> int:
     os.environ["AILAND_NO_AUTO_UPDATE"] = "1"
     ensure_directories()
-    logging.basicConfig(
-        filename=str(LOG_FILE),
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
     qInstallMessageHandler(_qt_handler)
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     _qt_app = QApplication(sys.argv)
 
+    from tests._qt_helpers import isolated_live_monitors
+
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
-        test_spring_motion_curves()
-        test_storage_concurrency(tmp_dir)
-        test_media_norm_converter_and_services(tmp_dir)
-        test_album_aura_and_lyrics()
-        test_clipboard_and_pomo(tmp_dir)
-        test_shelf_ocr_gemini_telemetry(tmp_dir)
-        gc.collect()
-        test_ui_v3_features_and_snapshots(tmp_dir)
-        gc.collect()
-        test_gaming_integration_and_fluidity(tmp_dir)
-        gc.collect()
-        test_v32_toasts_mascot_borderless_updater(tmp_dir)
-        gc.collect()
-        test_v34_features(tmp_dir)
-        gc.collect()
-        test_v341_fixes(tmp_dir)
-        gc.collect()
-        test_v35_final_touches(tmp_dir)
-        gc.collect()
-        test_fase0_music_pill_and_resize(tmp_dir)
-        gc.collect()
-        test_fase1_generic_display_profiles(tmp_dir)
-        gc.collect()
-        test_fase3_unrestricted_and_onboarding(tmp_dir)
-        gc.collect()
-        test_fase4_security_and_privacy(tmp_dir)
-        gc.collect()
-        test_otp_fase1_imap_idle(tmp_dir)
-        gc.collect()
-        test_otp_fase2_delivery_and_hotkey(tmp_dir)
-        gc.collect()
-        test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir)
-        gc.collect()
-        test_fase4_mascot_idle_and_readme(tmp_dir)
-        gc.collect()
-        test_v431_visual_system_and_hud(tmp_dir)
-        gc.collect()
-        test_v432_otp_colors_and_http(tmp_dir)
-        gc.collect()
-        test_v433_instant_otp_and_smooth_ui(tmp_dir)
-        gc.collect()
-        test_p0_reliability_security_and_otp_bank_filter(tmp_dir)
-        gc.collect()
-        test_p1_architecture_storage_and_versioning(tmp_dir)
+        log_path = tmp_dir / "verify_app.log"
+        root_logger = logging.getLogger()
+        root_logger.setLevel(logging.INFO)
+        temp_handler = logging.FileHandler(log_path, encoding="utf-8")
+        temp_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        root_logger.addHandler(temp_handler)
+        try:
+            with isolated_live_monitors():
+                test_spring_motion_curves()
+                test_storage_concurrency(tmp_dir)
+                test_media_norm_converter_and_services(tmp_dir)
+                test_album_aura_and_lyrics()
+                test_clipboard_and_pomo(tmp_dir)
+                test_shelf_ocr_gemini_telemetry(tmp_dir)
+                gc.collect()
+                test_ui_v3_features_and_snapshots(tmp_dir)
+                gc.collect()
+                test_gaming_integration_and_fluidity(tmp_dir)
+                gc.collect()
+                test_v32_toasts_mascot_borderless_updater(tmp_dir)
+                gc.collect()
+                test_v34_features(tmp_dir)
+                gc.collect()
+                test_v341_fixes(tmp_dir)
+                gc.collect()
+                test_v35_final_touches(tmp_dir)
+                gc.collect()
+                test_fase0_music_pill_and_resize(tmp_dir)
+                gc.collect()
+                test_fase1_generic_display_profiles(tmp_dir)
+                gc.collect()
+                test_fase3_unrestricted_and_onboarding(tmp_dir)
+                gc.collect()
+                test_fase4_security_and_privacy(tmp_dir)
+                gc.collect()
+                test_otp_fase1_imap_idle(tmp_dir)
+                gc.collect()
+                test_otp_fase2_delivery_and_hotkey(tmp_dir)
+                gc.collect()
+                test_otp_fase3_diagnostics_dedup_and_extractor(tmp_dir)
+                gc.collect()
+                test_fase4_mascot_idle_and_readme(tmp_dir)
+                gc.collect()
+                test_v431_visual_system_and_hud(tmp_dir)
+                gc.collect()
+                test_v432_otp_colors_and_http(tmp_dir)
+                gc.collect()
+                test_v433_instant_otp_and_smooth_ui(tmp_dir)
+                gc.collect()
+                test_p0_reliability_security_and_otp_bank_filter(tmp_dir)
+                gc.collect()
+                test_p1_architecture_storage_and_versioning(tmp_dir)
+        finally:
+            root_logger.removeHandler(temp_handler)
+            temp_handler.close()
 
     if qt_warnings:
         print("QT_WARNINGS_DETECTED:")

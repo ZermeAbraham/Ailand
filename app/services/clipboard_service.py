@@ -94,7 +94,7 @@ class ClipboardService(QObject):
         if self._clipboard is None or self._suspended:
             return
         try:
-            from modules.otp_reader import is_clipboard_excluded_from_monitor
+            from modules.otp.clipboard_win32 import is_clipboard_excluded_from_monitor
 
             if is_clipboard_excluded_from_monitor():
                 return

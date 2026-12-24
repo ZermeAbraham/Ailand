@@ -8,6 +8,7 @@ import os
 import sys
 import winreg
 from ctypes import byref, wintypes
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -367,33 +368,69 @@ def is_process_alive(pid: int) -> bool:
         k32.CloseHandle(h_proc)
 
 
-def _foreground_info(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool, int, bool]:
-    """Devuelve (exe_name, exe_path, cls_lower, is_fs, has_caption, d3d_fs, pid, is_own)."""
+@dataclass(frozen=True)
+class ForegroundSnapshot:
+    """Instantánea unificada de la ventana activa compartida entre SystemMonitor y ContextService."""
+
+    hwnd: int = 0
+    exe_name: str = ""
+    exe_path: str = ""
+    window_title: str = ""
+    cls_lower: str = ""
+    is_fs: bool = False
+    has_caption: bool = True
+    d3d_fs: bool = False
+    pid: int = 0
+    is_own: bool = False
+
+
+def _read_window_title(u32, hwnd: int) -> str:
+    try:
+        title_len = int(u32.GetWindowTextLengthW(hwnd) or 0)
+        if 0 < title_len < 512:
+            t_buf = ctypes.create_unicode_buffer(title_len + 1)
+            u32.GetWindowTextW(hwnd, t_buf, title_len + 1)
+            return t_buf.value or ""
+    except Exception:
+        pass
+    return ""
+
+
+def sample_foreground_snapshot(own_hwnd: int, *, include_title: bool = True) -> ForegroundSnapshot:
+    """Consulta única de ventana activa (exe, ruta, título opcional, clase, PID, fullscreen y D3D)."""
     u32 = ctypes.windll.user32
     d3d_fs = False
     try:
         notif_state = wintypes.DWORD(0)
         if ctypes.windll.shell32.SHQueryUserNotificationState(byref(notif_state)) == 0:
-            # 3 = QUNS_RUNNING_D3D_FULL_SCREEN
             d3d_fs = int(notif_state.value) == 3
     except Exception:
         pass
 
     hwnd = int(u32.GetForegroundWindow() or 0)
     if not hwnd or hwnd == own_hwnd:
-        return "", "", "", False, True, d3d_fs, 0, (hwnd == own_hwnd and hwnd != 0)
+        return ForegroundSnapshot(
+            hwnd=hwnd,
+            d3d_fs=d3d_fs,
+            is_own=(hwnd == own_hwnd and hwnd != 0),
+        )
 
     pid = wintypes.DWORD(0)
     u32.GetWindowThreadProcessId(hwnd, byref(pid))
     pid_val = int(pid.value or 0)
     if pid_val and pid_val == os.getpid():
-        return "", "", "", False, True, d3d_fs, pid_val, True
+        return ForegroundSnapshot(hwnd=hwnd, d3d_fs=d3d_fs, pid=pid_val, is_own=True)
 
     cls_buf = ctypes.create_unicode_buffer(128)
     u32.GetClassNameW(hwnd, cls_buf, 128)
     cls_val = cls_buf.value or ""
     if cls_val in _SHELL_IGNORE_CLASSES:
-        return "", "", "", False, True, d3d_fs, pid_val, False
+        return ForegroundSnapshot(
+            hwnd=hwnd,
+            cls_lower=cls_val.lower(),
+            d3d_fs=d3d_fs,
+            pid=pid_val,
+        )
 
     exe_name = ""
     exe_path = ""
@@ -408,6 +445,8 @@ def _foreground_info(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool, in
                     exe_name = Path(buf.value).name.lower()
             finally:
                 ctypes.windll.kernel32.CloseHandle(h_proc)
+
+    window_title = _read_window_title(u32, hwnd) if include_title else ""
 
     has_caption = True
     try:
@@ -440,7 +479,33 @@ def _foreground_info(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool, in
     except Exception:
         pass
 
-    return exe_name, exe_path, cls_val.lower(), is_fs, has_caption, d3d_fs, pid_val, False
+    return ForegroundSnapshot(
+        hwnd=hwnd,
+        exe_name=exe_name,
+        exe_path=exe_path,
+        window_title=window_title,
+        cls_lower=cls_val.lower(),
+        is_fs=is_fs,
+        has_caption=has_caption,
+        d3d_fs=d3d_fs,
+        pid=pid_val,
+        is_own=False,
+    )
+
+
+def _foreground_info(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool, int, bool]:
+    """Devuelve (exe_name, exe_path, cls_lower, is_fs, has_caption, d3d_fs, pid, is_own)."""
+    snap = sample_foreground_snapshot(own_hwnd, include_title=False)
+    return (
+        snap.exe_name,
+        snap.exe_path,
+        snap.cls_lower,
+        snap.is_fs,
+        snap.has_caption,
+        snap.d3d_fs,
+        snap.pid,
+        snap.is_own,
+    )
 
 
 def _foreground_exe_and_fullscreen(own_hwnd: int) -> tuple[str, str, str, bool, bool, bool]:
@@ -455,12 +520,16 @@ class SystemMonitorService(QObject):
     fullscreen_changed = Signal(bool)
     heavy_game_changed = Signal(bool, str)
     game_process_exited = Signal(str, int)
+    foreground_changed = Signal(object)  # ForegroundSnapshot
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._own_hwnd: int = 0
         self._watch_fullscreen: bool = True
         self._watch_games: bool = True
+        self._emit_foreground_snapshots: bool = False
+        self._last_fg_snapshot: Optional[ForegroundSnapshot] = None
+        self._last_emitted_fg_key: tuple[int, str, str] = (0, "", "")
         self._custom_games: set[str] = set()
         self._is_fullscreen: bool = False
         self._active_game: str = ""
@@ -475,6 +544,31 @@ class SystemMonitorService(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._poll)
+
+    @property
+    def last_foreground_snapshot(self) -> Optional[ForegroundSnapshot]:
+        return self._last_fg_snapshot
+
+    def set_foreground_consumer_active(self, active: bool) -> None:
+        """Activa/desactiva emisión de ForegroundSnapshot compartidos para ContextService."""
+        want = bool(active)
+        if want == self._emit_foreground_snapshots:
+            return
+        self._emit_foreground_snapshots = want
+        if want:
+            if not self._stopped:
+                self._install_foreground_hook()
+        else:
+            self._last_emitted_fg_key = (0, "", "")
+            if not (self._watch_fullscreen or self._watch_games):
+                self._timer.stop()
+                self._uninstall_foreground_hook()
+
+    def sample_foreground_now(self, include_title: bool = True) -> ForegroundSnapshot:
+        """Lee un ForegroundSnapshot fresco y actualiza la última instantánea compartida."""
+        snap = sample_foreground_snapshot(self._own_hwnd, include_title=include_title)
+        self._last_fg_snapshot = snap
+        return snap
 
     @property
     def active_game_path(self) -> str:
@@ -555,7 +649,8 @@ class SystemMonitorService(QObject):
                 self._timer.start()
         else:
             self._timer.stop()
-            self._uninstall_foreground_hook()
+            if not self._emit_foreground_snapshots:
+                self._uninstall_foreground_hook()
             if self._is_fullscreen:
                 self._is_fullscreen = False
                 self.fullscreen_changed.emit(False)
@@ -583,17 +678,37 @@ class SystemMonitorService(QObject):
             self.game_process_exited.emit(dead_exe, dead_pid)
 
     def _poll(self) -> None:
-        if self._stopped or not (self._watch_fullscreen or self._watch_games):
+        if self._stopped or not (
+            self._watch_fullscreen or self._watch_games or self._emit_foreground_snapshots
+        ):
             return
 
         # Primero verificar si un juego previamente rastreado cerró realmente
         if self._watch_games and self._tracked_game_pid > 0:
             self._check_tracked_game_exit()
 
-        exe, exe_path, cls_low, is_fs, has_caption, d3d_fs, pid_val, is_own = _foreground_info(self._own_hwnd)
+        snap = sample_foreground_snapshot(
+            self._own_hwnd,
+            include_title=self._emit_foreground_snapshots,
+        )
+        self._last_fg_snapshot = snap
+        exe = snap.exe_name
+        exe_path = snap.exe_path
+        cls_low = snap.cls_lower
+        is_fs = snap.is_fs
+        has_caption = snap.has_caption
+        d3d_fs = snap.d3d_fs
+        pid_val = snap.pid
+        is_own = snap.is_own
         # No emitir falso heavy_game_changed(False) ni perder fullscreen al hacer clic en nuestra propia isla
         if is_own:
             return
+
+        if self._emit_foreground_snapshots and exe:
+            fg_key = (snap.hwnd, exe, snap.window_title)
+            if fg_key != self._last_emitted_fg_key:
+                self._last_emitted_fg_key = fg_key
+                self.foreground_changed.emit(snap)
 
         if self._watch_games:
             is_game = is_borderless_game(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-import random
 import time
 from typing import TYPE_CHECKING, Optional
 
@@ -39,34 +38,10 @@ from app.config import (
     ANIM_ORB_EXIT_MS,
     ANIM_PILL_GLIDE_MS,
     ANIM_TAB_FADE_MS,
-    COMPACT_IDLE_H,
     COMPACT_IDLE_W,
-    COMPACT_PILL_H,
-    COMPACT_PILL_LYRIC_H,
     COMPACT_PILL_MAX_W,
     COMPACT_PILL_MINI_W,
     COMPACT_PILL_MIN_W,
-    EXPANDED_HUB_H,
-    EXPANDED_HUB_W,
-    EXPANDED_HWND_H,
-    EXPANDED_HWND_W,
-    FLOAT_TOP_MARGIN,
-    FULLSCREEN_MICRO_H,
-    FULLSCREEN_MICRO_W,
-    GAME_BAR_H,
-    GAME_BAR_W,
-    MINIMAL_HUB_H,
-    MINIMAL_HUB_W,
-    MINIMAL_HWND_H,
-    MINIMAL_HWND_W,
-    NOTCH_TOP_MARGIN,
-    ORB_DIAMETER,
-    QUICK_ASK_W,
-    TOAST_PILL_H,
-    TOAST_PILL_W,
-    VRAM_ALERT_H,
-    VRAM_ALERT_W,
-    WINDOW_SHADOW_MARGIN,
 )
 from app.themes import ThemeSpec
 from app.ui.app_launch_renderer import (
@@ -78,6 +53,10 @@ from app.ui.compact_pill import (
     paint_fullscreen_micro,
     paint_orb_content,
     resolve_compact_lyric_text,
+)
+from app.ui.controllers.island_layout import (
+    compute_stage_size,
+    compute_window_geometry_for_state,
 )
 from app.ui.motion import (
     lerp_rect_clamped,
@@ -99,7 +78,6 @@ class MorphRenderer(QObject):
     def __init__(self, window: IslandWindow) -> None:
         super().__init__(window)
         self._win = window
-        storage = window.storage
 
         self.current_rect = QRectF()
         self.last_painted_rect = QRectF()
@@ -118,10 +96,7 @@ class MorphRenderer(QObject):
         self.active_fade_target: Optional[QWidget] = None
         self.last_collapse_mono: float = 0.0
         self.pre_fs_state: Optional[str] = None
-
-        # Efecto Nieve (cero memoria y cero CPU cuando está desactivado)
-        self.snow_effect: bool = bool(storage.get_setting("snow_effect", False))
-        self.snow_flakes: list[list[float]] = []
+        self._fm_cache: dict[tuple[str, int, int, bool], tuple[QFont, QFontMetricsF]] = {}
 
         # Animación principal de morph (propiedad morphProgress en window, padre self)
         self.morph_anim = QPropertyAnimation(window, b"morphProgress", self)
@@ -129,10 +104,6 @@ class MorphRenderer(QObject):
         self.morph_anim.setStartValue(0.0)
         self.morph_anim.setEndValue(1.0)
         self.morph_anim.finished.connect(self.on_morph_finished)
-
-        self.snow_timer = QTimer(self)
-        self.snow_timer.setInterval(33)
-        self.snow_timer.timeout.connect(self.tick_snow)
 
     # ── Geometría y clipping ──────────────────────────────────────────────────
     def screen_geometry(self) -> QRect:
@@ -145,6 +116,30 @@ class MorphRenderer(QObject):
         w = self._win
         return bool(w._show_lyrics and w.media.snapshot.source != "none")
 
+    def _font_metrics(
+        self,
+        family: str,
+        pixel_size: int,
+        weight: QFont.Weight = QFont.Weight.Normal,
+        bold: bool = False,
+    ) -> tuple[QFont, QFontMetricsF]:
+        px = max(1, int(pixel_size))
+        key = (str(family), px, int(weight), bool(bold))
+        cached = self._fm_cache.get(key)
+        if cached is not None:
+            return cached
+        f = QFont(family, px)
+        f.setPixelSize(px)
+        if bold:
+            f.setBold(True)
+        elif weight != QFont.Weight.Normal:
+            f.setWeight(weight)
+        entry = (f, QFontMetricsF(f, self._win))
+        if len(self._fm_cache) >= 32:
+            self._fm_cache.pop(next(iter(self._fm_cache)), None)
+        self._fm_cache[key] = entry
+        return entry
+
     def compact_pill_width(self) -> int:
         w = self._win
         if w._drag_hover_visual:
@@ -156,10 +151,11 @@ class MorphRenderer(QObject):
                     return 320
                 return COMPACT_PILL_MINI_W
             sample_txt = resolve_compact_lyric_text(snap, w._active_lyric_line)
-            f = QFont("Segoe UI", 13)
-            f.setPixelSize(max(10, int(round(13 * w._font_scale))))
-            f.setWeight(QFont.Weight.DemiBold)
-            fm = QFontMetricsF(f, w)
+            _f, fm = self._font_metrics(
+                "Segoe UI",
+                max(10, int(round(13 * w._font_scale))),
+                weight=QFont.Weight.DemiBold,
+            )
             txt_w = math.ceil(max(fm.horizontalAdvance(sample_txt), fm.boundingRect(sample_txt).width())) + 8
             extra = 24 if w.notifications.unread_count > 0 else 16
             raw_w = 8 + 26 + 10 + txt_w + extra
@@ -182,10 +178,12 @@ class MorphRenderer(QObject):
                 gaming_mode=w._gaming_mode_active,
                 pending_todos=w._pending_todos_count,
             )
-            f_time = QFont("Segoe UI", 12)
-            f_time.setPixelSize(max(9, int(round(12 * w._font_scale))))
-            f_time.setBold(True)
-            time_w = float(QFontMetricsF(f_time, w).horizontalAdvance("00:00") + 4.0)
+            _f_time, fm_time = self._font_metrics(
+                "Segoe UI",
+                max(9, int(round(12 * w._font_scale))),
+                bold=True,
+            )
+            time_w = float(fm_time.horizontalAdvance("00:00") + 4.0)
             right_w = (54.0 if has_weather else 0.0) + (12.0 if w.notifications.unread_count > 0 else 0.0)
             base_w = int(math.ceil(28.0 + left_w + time_w + right_w + 8.0))
             return max(COMPACT_IDLE_W, min(280, ((base_w + 3) // 4) * 4))
@@ -194,26 +192,7 @@ class MorphRenderer(QObject):
     def stage_size(self) -> tuple[int, int]:
         """Tamaño fijo del HWND escenario por modo UI; evita resize DWM al expandir/contraer."""
         w = self._win
-        qa_stage_h = int(round(308 * max(1.0, w._font_scale))) + WINDOW_SHADOW_MARGIN * 2
-        gb_stage_h = GAME_BAR_H + WINDOW_SHADOW_MARGIN * 2
-        if w._ui_mode == "minimal":
-            sw = max(
-                COMPACT_PILL_MAX_W + WINDOW_SHADOW_MARGIN * 2,
-                MINIMAL_HWND_W,
-                QUICK_ASK_W + WINDOW_SHADOW_MARGIN * 2,
-                GAME_BAR_W + WINDOW_SHADOW_MARGIN * 2,
-                VRAM_ALERT_W + WINDOW_SHADOW_MARGIN * 2,
-            )
-            sh = max(MINIMAL_HWND_H, qa_stage_h, gb_stage_h)
-            return sw, sh
-        sw = max(
-            EXPANDED_HWND_W,
-            COMPACT_PILL_MAX_W + WINDOW_SHADOW_MARGIN * 2,
-            GAME_BAR_W + WINDOW_SHADOW_MARGIN * 2,
-            VRAM_ALERT_W + WINDOW_SHADOW_MARGIN * 2,
-        )
-        sh = max(EXPANDED_HWND_H, qa_stage_h, gb_stage_h)
-        return sw, sh
+        return compute_stage_size(w._ui_mode, w._font_scale)
 
     def visible_pill_rect(self) -> QRectF:
         return QRectF(self.current_rect)
@@ -336,57 +315,26 @@ class MorphRenderer(QObject):
 
     def window_geometry_for_state(self, state: str) -> tuple[QRect, QRectF]:
         w = self._win
-        sgeom = self.screen_geometry()
-        top_y = sgeom.top() + (NOTCH_TOP_MARGIN if w._is_notch_mode else FLOAT_TOP_MARGIN)
-        hw, hh = self.stage_size()
-        top_pad = 0 if w._is_notch_mode else 6
-
-        if state == "expanded":
-            if w._ui_mode == "minimal":
-                pw, ph = MINIMAL_HUB_W, MINIMAL_HUB_H + top_pad
-            else:
-                pw, ph = EXPANDED_HUB_W, EXPANDED_HUB_H + top_pad
-        elif state == "quick_ask":
-            qa_h = w._quick_ask_widget.desired_pill_height() if w._quick_ask_widget else 62
-            pw, ph = QUICK_ASK_W, qa_h + top_pad
-        elif state == "game_bar":
-            pw, ph = GAME_BAR_W, GAME_BAR_H + top_pad
-        elif state == "vram_alert":
-            pw, ph = VRAM_ALERT_W, VRAM_ALERT_H + top_pad
-        elif state == "toast":
-            if len(w._toast_actions) >= 3:
-                pw, ph = 524, TOAST_PILL_H
-            elif len(w._toast_actions) >= 2:
-                pw, ph = 484, TOAST_PILL_H
-            elif len(w._toast_actions) == 1:
-                pw, ph = 464, TOAST_PILL_H
-            else:
-                pw, ph = TOAST_PILL_W, TOAST_PILL_H
-        elif state == "orb":
-            pw, ph = ORB_DIAMETER, ORB_DIAMETER
-        elif state == "fullscreen_micro":
-            pw, ph = FULLSCREEN_MICRO_W, FULLSCREEN_MICRO_H
-        else:
-            pw = self.compact_pill_width()
-            if self.is_lyric_compact_active():
-                ph = COMPACT_PILL_LYRIC_H
-            elif w._active_download is not None and w._active_download.active:
-                ph = COMPACT_PILL_H
-            elif w.media.snapshot.source == "none" and not w.pomodoro.is_running:
-                ph = COMPACT_IDLE_H
-            else:
-                ph = COMPACT_PILL_H
-
-        cx = sgeom.center().x() + w._x_offset
-        wx = max(sgeom.left() + 4, min(sgeom.right() - hw - 4, cx - hw // 2))
-        wy = top_y
-        hwnd_rect = QRect(wx, wy, hw, hh)
-        shift_x, shift_y = w._oled_pixel_shift if w._gaming_mode_active else (0, 0)
-        pill_x = max(2.0, min(float(hw - pw - 2), (hw - pw) / 2.0 + float(shift_x)))
-        base_y = 2.0 if state == "fullscreen_micro" else float(top_pad)
-        pill_y = max(0.0, min(float(hh - ph - 2), base_y + float(shift_y)))
-        pill_rect = QRectF(pill_x, pill_y, pw, ph)
-        return hwnd_rect, pill_rect
+        qa_h = w._quick_ask_widget.desired_pill_height() if w._quick_ask_widget else 62
+        return compute_window_geometry_for_state(
+            state=state,
+            ui_mode=w._ui_mode,
+            screen_geom=self.screen_geometry(),
+            x_offset=w._x_offset,
+            is_notch_mode=w._is_notch_mode,
+            font_scale=w._font_scale,
+            compact_width=self.compact_pill_width() if state not in (
+                "expanded", "quick_ask", "game_bar", "vram_alert", "toast", "orb", "fullscreen_micro"
+            ) else 0,
+            is_lyric_compact=self.is_lyric_compact_active(),
+            has_active_download=bool(w._active_download is not None and w._active_download.active),
+            media_source=w.media.snapshot.source,
+            pomodoro_running=bool(w.pomodoro.is_running),
+            quick_ask_height=qa_h,
+            toast_actions_count=len(w._toast_actions),
+            gaming_mode_active=bool(w._gaming_mode_active),
+            oled_pixel_shift=w._oled_pixel_shift,
+        )
 
     def atomic_set_geometry(
         self,
@@ -511,7 +459,6 @@ class MorphRenderer(QObject):
         self.atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         w._animate_aura_mix()
         w._animate_oled_mix()
-        self.update_snow_state()
         w._update_pulse_rate()
 
         self.start_morph(ANIM_EXPAND_MS, QEasingCurve.Type.OutCubic)
@@ -576,7 +523,6 @@ class MorphRenderer(QObject):
             w._oled_mix = 1.0
         else:
             w._animate_oled_mix()
-        self.update_snow_state()
         w._update_pulse_rate()
         w._sync_gaming_opacity()
         self.start_morph(ANIM_COLLAPSE_MS, QEasingCurve.Type.OutCubic)
@@ -622,7 +568,6 @@ class MorphRenderer(QObject):
         self.raw_morph_progress = 0.0
         self.overlap_fade_started = False
         w._orb_spin_last_mono = time.monotonic()
-        self.update_snow_state()
         w._update_pulse_rate()
         self.atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         self.start_morph(ANIM_ORB_ENTER_MS, QEasingCurve.Type.Linear)
@@ -687,7 +632,6 @@ class MorphRenderer(QObject):
         self.morph_kind = "to_micro"
         self.raw_morph_progress = 0.0
         self.overlap_fade_started = False
-        self.update_snow_state()
         w._update_pulse_rate()
         self.atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
         self.start_morph(ANIM_MICRO_ENTER_MS, QEasingCurve.Type.OutCubic)
@@ -766,59 +710,6 @@ class MorphRenderer(QObject):
                 w._update_pulse_rate()
                 self.start_morph(ANIM_MICRO_EXIT_MS, QEasingCurve.Type.OutCubic)
                 w.update()
-
-    # ── Nieve ─────────────────────────────────────────────────────────────────
-    def set_snow_effect(self, enabled: bool) -> None:
-        w = self._win
-        self.snow_effect = bool(enabled)
-        w.storage.set_setting("snow_effect", self.snow_effect)
-        self.update_snow_state()
-        w.update()
-
-    def update_snow_state(self) -> None:
-        w = self._win
-        active = bool(self.snow_effect and w._state == "expanded" and not w._paused_for_game)
-        if active:
-            if not self.snow_flakes:
-                fw = max(180.0, float(self.current_rect.width() or EXPANDED_HUB_W))
-                fh = max(100.0, float(self.current_rect.height() or EXPANDED_HUB_H))
-                self.snow_flakes = [
-                    [
-                        random.uniform(16.0, fw - 16.0),
-                        random.uniform(12.0, fh - 12.0),
-                        random.uniform(1.4, 3.0),
-                        random.uniform(0.55, 1.35),
-                        random.uniform(-0.35, 0.35),
-                        random.uniform(75.0, 175.0),
-                    ]
-                    for _ in range(26)
-                ]
-            if not self.snow_timer.isActive():
-                self.snow_timer.start()
-        else:
-            if self.snow_timer.isActive():
-                self.snow_timer.stop()
-            if self.snow_flakes:
-                self.snow_flakes.clear()
-
-    def tick_snow(self) -> None:
-        w = self._win
-        if not self.snow_effect or w._state != "expanded" or w._paused_for_game:
-            self.update_snow_state()
-            return
-        fw = max(180.0, float(self.current_rect.width()))
-        fh = max(100.0, float(self.current_rect.height()))
-        for f in self.snow_flakes:
-            f[0] += f[4]
-            f[1] += f[3]
-            if f[1] > fh + 6.0:
-                f[1] = 6.0
-                f[0] = random.uniform(16.0, fw - 16.0)
-            if f[0] < 12.0:
-                f[0] = fw - 14.0
-            elif f[0] > fw - 12.0:
-                f[0] = 14.0
-        w.update()
 
     # ── Motor de animación morph y fade ───────────────────────────────────────
     def maybe_start_overlap_fade(self) -> None:
@@ -1471,19 +1362,6 @@ class MorphRenderer(QObject):
             audio_intensity=w._music_aura_intensity / 100.0,
         )
 
-        # Efecto Nieve opcional (solo cuando está activo y expandido)
-        if self.snow_effect and w._state == "expanded" and self.snow_flakes and not is_animating:
-            p.save()
-            clip = QPainterPath()
-            clip.addRoundedRect(draw_rect, radius, radius)
-            p.setClipPath(clip)
-            p.setPen(Qt.PenStyle.NoPen)
-            snow_rgb = (255, 255, 255) if w._theme.is_dark else (120, 150, 210)
-            for fx, fy, fr, _vy, _vx, alpha in self.snow_flakes:
-                p.setBrush(QColor(snow_rgb[0], snow_rgb[1], snow_rgb[2], int(alpha)))
-                p.drawEllipse(QRectF(draw_rect.left() + fx, draw_rect.top() + fy, fr * 2, fr * 2))
-            p.restore()
-
         if is_animating and self.morph_kind == "mode_switch":
             if t_prog < 0.40:
                 self.paint_collapse_snapshot_layer(p, draw_rect, 1.0 - t_prog / 0.40, radius)
@@ -1558,11 +1436,7 @@ class MorphRenderer(QObject):
     def shutdown(self) -> None:
         self.collapse_snapshot = None
         self.expand_snapshot = None
-        self.snow_flakes.clear()
-        try:
-            self.snow_timer.stop()
-        except Exception as exc:
-            log.warning("Error deteniendo snow_timer: %s", exc)
+        self._fm_cache.clear()
         try:
             self.morph_anim.stop()
         except Exception as exc:

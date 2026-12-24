@@ -13,7 +13,7 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
-from app.ui.mascot import get_idle_seconds
+from app.services.win32_common import get_idle_seconds
 
 log = logging.getLogger("ailand.context")
 
@@ -282,11 +282,16 @@ class ContextService(QObject):
         self,
         own_hwnd_provider: Optional[Callable[[], int]] = None,
         state_provider: Optional[Callable[[], dict]] = None,
+        foreground_monitor=None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._own_hwnd_provider = own_hwnd_provider
         self._state_provider = state_provider
+        self._foreground_monitor = foreground_monitor
+        self._pending_shared_fg: Optional[tuple[str, str]] = None
+        if self._foreground_monitor is not None and hasattr(self._foreground_monitor, "foreground_changed"):
+            self._foreground_monitor.foreground_changed.connect(self._on_shared_foreground_snapshot)
 
         self._enabled = True
         self._suggestions_enabled = True
@@ -392,7 +397,13 @@ class ContextService(QObject):
         self._idle_hysteresis_timer.stop()
         self._meeting_confirm_timer.stop()
         self._pending_meeting_ctx = None
+        self._pending_shared_fg = None
         self._uninstall_hook()
+        if self._foreground_monitor is not None and hasattr(self._foreground_monitor, "foreground_changed"):
+            try:
+                self._foreground_monitor.foreground_changed.disconnect(self._on_shared_foreground_snapshot)
+            except (RuntimeError, TypeError):
+                pass
 
     def _sync_running_state(self) -> None:
         want = (self._enabled or self._suggestions_enabled) and not self._suspended and not self._stopped
@@ -419,7 +430,64 @@ class ContextService(QObject):
         except RuntimeError:
             pass
 
+    def _on_shared_foreground_snapshot(self, snap: object) -> None:
+        if self._stopped or self._suspended:
+            return
+        exe_name = str(getattr(snap, "exe_name", "") or "").strip().lower()
+        if not exe_name:
+            return
+        title = str(getattr(snap, "window_title", "") or "")
+        self._pending_shared_fg = (exe_name, title)
+        self._schedule_fg_poll()
+
     def _install_hook(self) -> None:
+        if self._foreground_monitor is not None:
+            if hasattr(self._foreground_monitor, "set_foreground_consumer_active"):
+                self._foreground_monitor.set_foreground_consumer_active(True)
+            if self._name_hook_handle:
+                return
+            try:
+                cb_type = ctypes.WINFUNCTYPE(
+                    None,
+                    wintypes.HANDLE,
+                    wintypes.DWORD,
+                    wintypes.HWND,
+                    wintypes.LONG,
+                    wintypes.LONG,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                )
+
+                def _on_name(_hook, _ev, hwnd, id_obj, id_child, _tid, _ms) -> None:
+                    if self._stopped or self._suspended or not self._name_hook_handle:
+                        return
+                    if int(id_obj) != 0 or int(id_child) != 0:
+                        return
+                    try:
+                        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                        if fg and int(hwnd or 0) == fg:
+                            self._pending_shared_fg = None
+                            self._schedule_fg_poll()
+                    except Exception:
+                        pass
+
+                self._name_event_cb = cb_type(_on_name)
+                nhook = ctypes.windll.user32.SetWinEventHook(
+                    _EVENT_OBJECT_NAMECHANGE,
+                    _EVENT_OBJECT_NAMECHANGE,
+                    0,
+                    self._name_event_cb,
+                    0,
+                    0,
+                    _WINEVENT_OUTOFCONTEXT | _WINEVENT_SKIPOWNPROCESS,
+                )
+                self._name_hook_handle = int(nhook or 0)
+            except Exception as exc:
+                log.debug("ContextService name hook no disponible: %s", exc)
+                self._name_hook_handle = 0
+                self._name_event_cb = None
+            return
+
         if self._hook_handle:
             return
         try:
@@ -479,6 +547,8 @@ class ContextService(QObject):
             self._uninstall_hook()
 
     def _uninstall_hook(self) -> None:
+        if self._foreground_monitor is not None and hasattr(self._foreground_monitor, "set_foreground_consumer_active"):
+            self._foreground_monitor.set_foreground_consumer_active(False)
         if self._hook_handle:
             try:
                 ctypes.windll.user32.UnhookWinEvent(wintypes.HANDLE(self._hook_handle))
@@ -526,7 +596,15 @@ class ContextService(QObject):
     def _poll_foreground(self) -> None:
         if self._stopped or self._suspended:
             return
-        exe_name, title = _read_foreground_exe_and_title(self._get_own_hwnd())
+        if self._pending_shared_fg is not None:
+            exe_name, title = self._pending_shared_fg
+            self._pending_shared_fg = None
+        elif self._foreground_monitor is not None and hasattr(self._foreground_monitor, "sample_foreground_now"):
+            snap = self._foreground_monitor.sample_foreground_now(include_title=True)
+            exe_name = str(getattr(snap, "exe_name", "") or "")
+            title = str(getattr(snap, "window_title", "") or "")
+        else:
+            exe_name, title = _read_foreground_exe_and_title(self._get_own_hwnd())
         if not exe_name:
             return
         st = self._get_runtime_state()

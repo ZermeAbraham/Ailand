@@ -11,12 +11,16 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Optional
 
+from app.services.win32_common import (
+    INVALID_HANDLE_VALUE as _INVALID_HANDLE_VALUE,
+    PROCESSENTRY32W as _PROCESSENTRY32W,
+)
+
 log = logging.getLogger("ailand.win32_windows")
 
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TH32CS_SNAPPROCESS = 0x00000002
-_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 _GW_OWNER = 4
 _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
@@ -131,21 +135,6 @@ _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 _kernel32.TerminateProcess.restype = wintypes.BOOL
 _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
 _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-
-
-class _PROCESSENTRY32W(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", wintypes.WCHAR * 260),
-    ]
 
 
 _kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]

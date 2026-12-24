@@ -11,11 +11,23 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QP
 from app.themes import parse_css_color
 
 
-@functools.lru_cache(maxsize=160)
-def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixmap:
-    """Dibuja un icono vectorial nítido @2x con QPainter."""
-    dpr = 2
-    px = QPixmap(size * dpr, size * dpr)
+def _normalize_dpr(dpr: float) -> float:
+    """Normaliza DPR en [1.0, 4.0] en pasos de 0.5 para evitar thrashing en LRU."""
+    try:
+        val = float(dpr)
+    except (TypeError, ValueError):
+        val = 2.0
+    if not math.isfinite(val):
+        val = 2.0
+    clamped = max(1.0, min(4.0, val))
+    return math.floor(clamped * 2.0 + 0.5) / 2.0
+
+
+@functools.lru_cache(maxsize=256)
+def _draw_icon_pixmap_cached(name: str, size: int, color: str, dpr: float) -> QPixmap:
+    """Dibuja y cachea un icono vectorial nítido HiDPI con QPainter."""
+    pw = max(1, int(round(size * dpr)))
+    px = QPixmap(pw, pw)
     px.setDevicePixelRatio(dpr)
     px.fill(Qt.GlobalColor.transparent)
 
@@ -641,11 +653,27 @@ def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF") -> QPixm
     return px
 
 
-@functools.lru_cache(maxsize=64)
-def draw_battery_pixmap(percent: int | None, color: str = "#F5F5F7", width: int = 22, height: int = 11) -> QPixmap:
-    """Dibuja un indicador minimalista monocromático de batería @2x."""
-    dpr = 2
-    px = QPixmap(width * dpr, height * dpr)
+def draw_icon_pixmap(name: str, size: int = 20, color: str = "#FFFFFF", dpr: float = 2.0) -> QPixmap:
+    """Dibuja un icono vectorial nítido HiDPI usando caché LRU acotada."""
+    return _draw_icon_pixmap_cached(name, max(1, int(size)), color, _normalize_dpr(dpr))
+
+
+draw_icon_pixmap.cache_info = _draw_icon_pixmap_cached.cache_info  # type: ignore[attr-defined]
+draw_icon_pixmap.cache_clear = _draw_icon_pixmap_cached.cache_clear  # type: ignore[attr-defined]
+
+
+@functools.lru_cache(maxsize=96)
+def _draw_battery_pixmap_cached(
+    percent: int | None,
+    color: str,
+    width: int,
+    height: int,
+    dpr: float,
+) -> QPixmap:
+    """Dibuja y cachea un indicador minimalista monocromático de batería HiDPI."""
+    pw = max(1, int(round(width * dpr)))
+    ph = max(1, int(round(height * dpr)))
+    px = QPixmap(pw, ph)
     px.setDevicePixelRatio(dpr)
     px.fill(Qt.GlobalColor.transparent)
     p = QPainter(px)
@@ -669,6 +697,22 @@ def draw_battery_pixmap(percent: int | None, color: str = "#F5F5F7", width: int 
             p.drawRoundedRect(QRectF(inner.left(), inner.top(), fill_w, inner.height()), 1.2, 1.2)
     p.end()
     return px
+
+
+def draw_battery_pixmap(
+    percent: int | None,
+    color: str = "#F5F5F7",
+    width: int = 22,
+    height: int = 11,
+    dpr: float = 2.0,
+) -> QPixmap:
+    """Dibuja un indicador minimalista monocromático de batería HiDPI."""
+    pct_key = None if percent is None else max(0, min(100, int(percent)))
+    return _draw_battery_pixmap_cached(pct_key, color, max(1, int(width)), max(1, int(height)), _normalize_dpr(dpr))
+
+
+draw_battery_pixmap.cache_info = _draw_battery_pixmap_cached.cache_info  # type: ignore[attr-defined]
+draw_battery_pixmap.cache_clear = _draw_battery_pixmap_cached.cache_clear  # type: ignore[attr-defined]
 
 
 _FILE_TYPE_COLORS: dict[str, tuple[str, str]] = {
@@ -702,13 +746,13 @@ _FILE_TYPE_COLORS: dict[str, tuple[str, str]] = {
 }
 
 
-@functools.lru_cache(maxsize=64)
-def draw_file_type_pixmap(ext: str, size: int = 32) -> QPixmap:
-    """Dibuja un icono vectorial pulido estilo Nusa según la extensión del archivo."""
+@functools.lru_cache(maxsize=96)
+def _draw_file_type_pixmap_cached(ext: str, size: int, dpr: float) -> QPixmap:
+    """Dibuja y cachea un icono vectorial pulido estilo Nusa según la extensión."""
     clean = ext.lstrip(".").lower()
     bg_hex, tag = _FILE_TYPE_COLORS.get(clean, ("#6366F1", (clean[:4].upper() or "FILE")))
-    dpr = 2
-    px = QPixmap(size * dpr, size * dpr)
+    pw = max(1, int(round(size * dpr)))
+    px = QPixmap(pw, pw)
     px.setDevicePixelRatio(dpr)
     px.fill(Qt.GlobalColor.transparent)
 
@@ -761,8 +805,27 @@ def draw_file_type_pixmap(ext: str, size: int = 32) -> QPixmap:
     return px
 
 
-def get_icon(name: str, size: int = 18, color: str = "#FFFFFF") -> QIcon:
-    return QIcon(draw_icon_pixmap(name, size=size, color=color))
+def draw_file_type_pixmap(ext: str, size: int = 32, dpr: float = 2.0) -> QPixmap:
+    """Dibuja un icono vectorial pulido estilo Nusa usando caché LRU HiDPI."""
+    return _draw_file_type_pixmap_cached(ext.lstrip(".").lower(), max(1, int(size)), _normalize_dpr(dpr))
+
+
+draw_file_type_pixmap.cache_info = _draw_file_type_pixmap_cached.cache_info  # type: ignore[attr-defined]
+draw_file_type_pixmap.cache_clear = _draw_file_type_pixmap_cached.cache_clear  # type: ignore[attr-defined]
+
+
+@functools.lru_cache(maxsize=160)
+def _get_icon_cached(name: str, size: int, color: str, dpr: float) -> QIcon:
+    return QIcon(_draw_icon_pixmap_cached(name, size, color, dpr))
+
+
+def get_icon(name: str, size: int = 18, color: str = "#FFFFFF", dpr: float = 2.0) -> QIcon:
+    """Devuelve un QIcon cacheado HiDPI sobre el pixmap LRU."""
+    return _get_icon_cached(name, max(1, int(size)), color, _normalize_dpr(dpr))
+
+
+get_icon.cache_info = _get_icon_cached.cache_info  # type: ignore[attr-defined]
+get_icon.cache_clear = _get_icon_cached.cache_clear  # type: ignore[attr-defined]
 
 
 def wmo_to_icon_name(code: int, is_day: bool = True) -> str:
@@ -841,3 +904,33 @@ def extract_exe_icon_pixmap(exe_path: str, size: int = 24) -> QPixmap:
         return px
     except Exception:
         return QPixmap()
+
+
+def clear_icon_caches() -> None:
+    """Limpia todas las cachés LRU de iconos y pixmaps HiDPI."""
+    _draw_icon_pixmap_cached.cache_clear()
+    _draw_battery_pixmap_cached.cache_clear()
+    _draw_file_type_pixmap_cached.cache_clear()
+    _get_icon_cached.cache_clear()
+    extract_exe_icon_pixmap.cache_clear()
+
+
+def icon_cache_stats() -> dict[str, dict[str, int]]:
+    """Devuelve estadísticas hits/misses/currsize/maxsize de las cachés LRU."""
+    caches = {
+        "icon_pixmap": _draw_icon_pixmap_cached,
+        "battery_pixmap": _draw_battery_pixmap_cached,
+        "file_type_pixmap": _draw_file_type_pixmap_cached,
+        "icon": _get_icon_cached,
+        "exe_icon": extract_exe_icon_pixmap,
+    }
+    stats: dict[str, dict[str, int]] = {}
+    for key, fn in caches.items():
+        info = fn.cache_info()
+        stats[key] = {
+            "hits": int(info.hits),
+            "misses": int(info.misses),
+            "currsize": int(info.currsize),
+            "maxsize": int(info.maxsize or 0),
+        }
+    return stats

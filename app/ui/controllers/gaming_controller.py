@@ -396,7 +396,6 @@ class GamingController(QObject):
         w._minute_timer.stop()
         w._leave_watch_timer.stop()
         w._telemetry_timer.stop()
-        w._update_snow_state()
         w._hide_all_child_widgets()
         if w._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast", "app_launch"):
             w._state = "compact"
@@ -405,7 +404,8 @@ class GamingController(QObject):
         if w.home_tab is not None:
             w.home_tab._clock_timer.stop()
         w.audio_meter.release()
-        w.discord.close_idle_connection()
+        if not w.discord.last_voice_state.in_call:
+            w.discord.close_idle_connection()
         w.hide()
         w.telemetry.trim_memory()
 
@@ -490,7 +490,6 @@ class GamingController(QObject):
                 w._minute_timer.stop()
                 w._leave_watch_timer.stop()
                 w._telemetry_timer.stop()
-                w._update_snow_state()
                 w._hide_all_child_widgets()
                 if w._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast", "app_launch"):
                     w._state = "compact"
@@ -663,7 +662,6 @@ class GamingController(QObject):
         if active_bool:
             self.schedule_launcher_close(game_name)
             w._compact_pulse_timer.stop()
-            w._snow_timer.stop()
             w._hover_timer.stop()
             w._hover_glow_anim.stop()
             w._aura_anim.stop()
@@ -719,7 +717,6 @@ class GamingController(QObject):
             w._destroy_minimal_hub()
             w._destroy_quick_ask_widget()
             w._compact_pulse_timer.stop()
-            w._snow_timer.stop()
             w._hover_timer.stop()
             w._leave_watch_timer.stop()
             w._telemetry_timer.stop()
@@ -850,7 +847,6 @@ class GamingController(QObject):
         w.gamepad_monitor.set_navigation_mode(True)
         self.sync_gaming_opacity()
         self.sync_gamer_isolation(force_trim=True, defer_trim=True)
-        w._update_snow_state()
         w._update_pulse_rate()
         w._start_morph(255, QEasingCurve.Type.Linear)
         w.gamepad_monitor.trigger_haptic("open")

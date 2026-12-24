@@ -6,22 +6,10 @@ import ctypes
 import math
 import struct
 import time
-import uuid
 from ctypes import POINTER, Structure, byref, c_float, c_int64, c_long, c_uint32, c_ulong, c_void_p, wintypes
 from typing import Optional
 
-
-class _GUID(Structure):
-    _fields_ = [
-        ("Data1", c_ulong),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-    @classmethod
-    def from_str(cls, s: str) -> "_GUID":
-        return cls.from_buffer_copy(uuid.UUID(s).bytes_le)
+from app.services.win32_common import GUID as _GUID
 
 
 class _WAVEFORMATEX(Structure):

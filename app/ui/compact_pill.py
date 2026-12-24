@@ -12,7 +12,6 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
-    QFontMetricsF,
     QImage,
     QLinearGradient,
     QPainter,
@@ -24,6 +23,7 @@ from PySide6.QtGui import (
 from app.icons import draw_icon_pixmap, wmo_to_icon_name
 from app.services.media_service import MediaSnapshot
 from app.themes import ThemeSpec, parse_css_color
+from app.ui.controllers.island_layout import get_cached_font_metrics
 
 
 def resolve_compact_lyric_text(media: MediaSnapshot, active_lyric: str) -> str:
@@ -51,10 +51,8 @@ def compute_idle_left_zone_width(
         return 11.0
     ctx_clean = (context_label or "").strip()
     if ctx_clean:
-        f_ctx = QFont("Segoe UI", 11)
-        f_ctx.setPixelSize(_fs(11, font_scale))
-        f_ctx.setWeight(QFont.Weight.DemiBold)
-        lbl_w = float(QFontMetricsF(f_ctx).horizontalAdvance(ctx_clean))
+        _f_ctx, fm_ctx = get_cached_font_metrics("Segoe UI", _fs(11, font_scale), weight=QFont.Weight.DemiBold)
+        lbl_w = float(fm_ctx.horizontalAdvance(ctx_clean))
         chip_w = min(98.0, 22.0 + lbl_w + 8.0)
         return chip_w + 8.0
     if pending_todos > 0:
@@ -320,10 +318,7 @@ def compute_toast_action_rects(
     if not actions:
         return []
     inner = pill_rect.adjusted(12.0, 4.0, -12.0, -4.0)
-    f = QFont("Segoe UI", 11)
-    f.setPixelSize(_fs(11, font_scale))
-    f.setBold(True)
-    fm = QFontMetricsF(f)
+    _f, fm = get_cached_font_metrics("Segoe UI", _fs(11, font_scale), bold=True)
 
     bh = 26.0
     gap = 6.0

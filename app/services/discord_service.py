@@ -1,760 +1,61 @@
-"""Servicio ligero de integración con Discord vía Local RPC (Named Pipe) y respaldo Deep-Link.
-
-Mantiene una única conexión IPC persistente bajo demanda (0% CPU y 0 hilos persistentes en reposo
-o juego) y serializa todas las órdenes en una cola para evitar el límite de Discord (2 conexiones/min)
-y los bloqueos por concurrencia. Todas las credenciales y tokens OAuth se guardan cifrados con DPAPI.
-"""
+"""Orquestador ligero de Discord vía Local RPC persistente (respaldado por discord_ipc y discord_oauth)."""
 
 from __future__ import annotations
 
-import ctypes
-import json
 import logging
 import os
-import re
-import struct
-import subprocess
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
-import winreg
 from collections import deque
-from ctypes import wintypes
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
-from app.config import USER_AGENT
 from app.crypto import dpapi_decrypt_b64, dpapi_encrypt_b64
+from app.services.discord_ipc import (
+    DEFAULT_DISCORD_TRIGGER_GAMES as DEFAULT_DISCORD_TRIGGER_GAMES,
+    IPC_OP_CLOSE as IPC_OP_CLOSE,
+    IPC_OP_FRAME as IPC_OP_FRAME,
+    IPC_OP_HANDSHAKE as IPC_OP_HANDSHAKE,
+    IPC_OP_PING as IPC_OP_PING,
+    IPC_OP_PONG as IPC_OP_PONG,
+    DiscordVoiceState as DiscordVoiceState,
+    _DiscordIpcClient as _DiscordIpcClient,
+    _DiscordRpcError as _DiscordRpcError,
+    _is_discord_pipe_present as _is_discord_pipe_present,
+    _list_discord_pipe_paths as _list_discord_pipe_paths,
+    close_discord_cleanly as close_discord_cleanly,
+    decode_ipc_frame as decode_ipc_frame,
+    encode_ipc_frame as encode_ipc_frame,
+    find_discord_launch_command as find_discord_launch_command,
+    is_discord_windows_startup_enabled as is_discord_windows_startup_enabled,
+    launch_discord_minimized as launch_discord_minimized,
+    matches_discord_trigger_game as matches_discord_trigger_game,
+    minimize_discord_windows as minimize_discord_windows,
+    parse_discord_channel_url as parse_discord_channel_url,
+    set_discord_windows_startup_enabled as set_discord_windows_startup_enabled,
+)
+from app.services.discord_oauth import (
+    _DISCORD_REDIRECT_URI as _DISCORD_REDIRECT_URI,
+    _DISCORD_SCOPES as _DISCORD_SCOPES,
+    _DISCORD_TOKEN_URL as _DISCORD_TOKEN_URL,
+    _exchange_oauth_token as _exchange_oauth_token,
+)
 from app.storage import StorageManager
 
 log = logging.getLogger("ailand.discord")
 
-IPC_OP_HANDSHAKE = 0
-IPC_OP_FRAME = 1
-IPC_OP_CLOSE = 2
-IPC_OP_PING = 3
-IPC_OP_PONG = 4
-
-_GENERIC_READ = 0x80000000
-_GENERIC_WRITE = 0x40000000
-_OPEN_EXISTING = 3
-_ERROR_PIPE_BUSY = 231
-_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
-_MAX_IPC_PAYLOAD_BYTES = 4 * 1024 * 1024
-_DISCORD_TOKEN_URL = "https://discord.com/api/oauth2/token"
-_DISCORD_REDIRECT_URI = "http://127.0.0.1"
-_DISCORD_SCOPES = ["rpc", "rpc.voice.read", "rpc.voice.write"]
-_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_DISCORD_RUN_VALUE_NAMES: tuple[str, ...] = ("Discord", "com.squirrel.Discord.Discord")
-_DISCORD_EXE_NAMES: frozenset[str] = frozenset({"discord.exe", "discordptb.exe", "discordcanary.exe"})
-_SW_MINIMIZE = 6
 _RATE_LIMIT_COOLDOWN_SEC = 20.0
-_AUTH_ERROR_CODES: frozenset[int] = frozenset({4003, 4006, 4009})
-_AUTH_ERROR_MARKERS: tuple[str, ...] = (
-    "invalid token",
-    "token revoked",
-    "unauthorized",
-    "not authenticated",
-    "invalid access token",
-)
-_TRANSIENT_STARTUP_CODES: frozenset[int] = frozenset({1000, 4005, 5001, 5002})
-
-DEFAULT_DISCORD_TRIGGER_GAMES: tuple[str, ...] = (
-    "cs2.exe",
-    "valorant-win64-shipping.exe",
-    "valorant.exe",
-    "overwatch.exe",
-    "r5apex.exe",
-    "fortniteclient-win64-shipping.exe",
-    "league of legends.exe",
-    "dota2.exe",
-    "rocketleague.exe",
-    "helldivers2.exe",
-    "rainbowsix.exe",
-)
-
-_CHANNEL_URL_RE = re.compile(
-    r"(?:https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/channels/|discord://-?/channels/)(\d+)/(\d+)",
-    re.IGNORECASE,
-)
-
-
-class _WIN32_FIND_DATAW(ctypes.Structure):
-    _fields_ = [
-        ("dwFileAttributes", wintypes.DWORD),
-        ("ftCreationTime", wintypes.FILETIME),
-        ("ftLastAccessTime", wintypes.FILETIME),
-        ("ftLastWriteTime", wintypes.FILETIME),
-        ("nFileSizeHigh", wintypes.DWORD),
-        ("nFileSizeLow", wintypes.DWORD),
-        ("dwReserved0", wintypes.DWORD),
-        ("dwReserved1", wintypes.DWORD),
-        ("cFileName", wintypes.WCHAR * 260),
-        ("cAlternateFileName", wintypes.WCHAR * 14),
-    ]
-
-
-class _PROCESSENTRY32W(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", wintypes.WCHAR * 260),
-    ]
-
-
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_kernel32.CreateFileW.argtypes = [
-    wintypes.LPCWSTR,
-    wintypes.DWORD,
-    wintypes.DWORD,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    wintypes.DWORD,
-    wintypes.HANDLE,
-]
-_kernel32.CreateFileW.restype = wintypes.HANDLE
-_kernel32.ReadFile.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    ctypes.c_void_p,
-]
-_kernel32.ReadFile.restype = wintypes.BOOL
-_kernel32.WriteFile.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    ctypes.c_void_p,
-]
-_kernel32.WriteFile.restype = wintypes.BOOL
-_kernel32.PeekNamedPipe.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    ctypes.POINTER(wintypes.DWORD),
-    ctypes.POINTER(wintypes.DWORD),
-]
-_kernel32.PeekNamedPipe.restype = wintypes.BOOL
-_kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
-_kernel32.WaitNamedPipeW.restype = wintypes.BOOL
-_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-_kernel32.CloseHandle.restype = wintypes.BOOL
-_kernel32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_WIN32_FIND_DATAW)]
-_kernel32.FindFirstFileW.restype = wintypes.HANDLE
-_kernel32.FindNextFileW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WIN32_FIND_DATAW)]
-_kernel32.FindNextFileW.restype = wintypes.BOOL
-_kernel32.FindClose.argtypes = [wintypes.HANDLE]
-_kernel32.FindClose.restype = wintypes.BOOL
-_kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-_kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-_kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-_kernel32.Process32FirstW.restype = wintypes.BOOL
-_kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-_kernel32.Process32NextW.restype = wintypes.BOOL
-_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-_kernel32.OpenProcess.restype = wintypes.HANDLE
-_kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-_kernel32.TerminateProcess.restype = wintypes.BOOL
-
-_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
-_user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
-_user32.EnumWindows.restype = wintypes.BOOL
-_user32.IsWindowVisible.argtypes = [wintypes.HWND]
-_user32.IsWindowVisible.restype = wintypes.BOOL
-_user32.IsIconic.argtypes = [wintypes.HWND]
-_user32.IsIconic.restype = wintypes.BOOL
-_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-_user32.ShowWindow.restype = wintypes.BOOL
-
-
-class _DiscordRpcError(RuntimeError):
-    """Error estructurado devuelto por Discord Local RPC (frame ERROR o CLOSE)."""
-
-    def __init__(self, code: int, message: str) -> None:
-        self.code = int(code or 0)
-        self.message = str(message or "").strip() or f"Error Discord ({self.code})"
-        super().__init__(self.message)
-
-    @property
-    def is_auth_error(self) -> bool:
-        low = self.message.lower()
-        return self.code in _AUTH_ERROR_CODES or any(m in low for m in _AUTH_ERROR_MARKERS)
-
-    @property
-    def is_rate_limit(self) -> bool:
-        return self.code == 4002 or "rate limit" in self.message.lower()
-
-    @property
-    def is_transient_startup(self) -> bool:
-        return self.code in _TRANSIENT_STARTUP_CODES
-
-
-def _extract_rpc_error(payload: dict, fallback: str) -> tuple[int, str]:
-    if not isinstance(payload, dict):
-        return 0, fallback
-    inner = payload.get("data")
-    if isinstance(inner, dict):
-        raw_code = inner.get("code", payload.get("code", 0))
-        msg = inner.get("message") or payload.get("message") or fallback
-    else:
-        raw_code = payload.get("code", 0)
-        msg = payload.get("message") or (str(inner) if inner else fallback)
-    try:
-        code = int(raw_code or 0)
-    except (TypeError, ValueError):
-        code = 0
-    return code, str(msg or fallback)
-
-
-def _list_discord_pipe_paths() -> list[str]:
-    """Enumera pipes discord-ipc-* sin abrirlas (no consume cuota ni interfiere con Stream Deck)."""
-    found: list[str] = []
-    data = _WIN32_FIND_DATAW()
-    h_find = _kernel32.FindFirstFileW(r"\\.\pipe\discord-ipc-*", ctypes.byref(data))
-    if not h_find or h_find == _INVALID_HANDLE_VALUE:
-        return found
-    try:
-        while True:
-            name = (data.cFileName or "").strip()
-            if name.lower().startswith("discord-ipc-"):
-                found.append(rf"\\.\pipe\{name}")
-            if not _kernel32.FindNextFileW(h_find, ctypes.byref(data)):
-                break
-    finally:
-        _kernel32.FindClose(h_find)
-
-    def _sort_key(path: str) -> tuple[int, int, str]:
-        suffix = path.rsplit("-", 1)[-1]
-        if suffix.isdigit():
-            return (0, int(suffix), path)
-        return (1, 0, path)
-
-    found.sort(key=_sort_key)
-    return found
-
-
-def _is_discord_pipe_present() -> bool:
-    """Devuelve True si existe alguna Named Pipe discord-ipc-* activa en Windows."""
-    return bool(_list_discord_pipe_paths())
-
-
-@dataclass(frozen=True)
-class DiscordVoiceState:
-    """Estado instantáneo de la llamada de voz en Discord."""
-
-    connected: bool = False
-    in_call: bool = False
-    channel_id: str = ""
-    channel_name: str = ""
-    guild_name: str = ""
-    muted: bool = False
-    deafened: bool = False
-
-
-def encode_ipc_frame(opcode: int, payload: dict) -> bytes:
-    """Codifica un frame Discord IPC (header uint32 LE opcode + uint32 LE length + JSON UTF-8)."""
-    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return struct.pack("<II", int(opcode), len(body)) + body
-
-
-def decode_ipc_frame(data: bytes) -> tuple[int, dict]:
-    """Decodifica un frame Discord IPC completo."""
-    if not data or len(data) < 8:
-        raise ValueError("Frame IPC incompleto (cabecera < 8 bytes).")
-    opcode, length = struct.unpack("<II", data[:8])
-    if length > _MAX_IPC_PAYLOAD_BYTES:
-        raise ValueError(f"Frame IPC excede límite seguro ({length} bytes).")
-    body = data[8 : 8 + length]
-    if len(body) < length:
-        raise ValueError("Frame IPC truncado.")
-    parsed = json.loads(body.decode("utf-8", errors="replace"))
-    return int(opcode), parsed if isinstance(parsed, dict) else {"data": parsed}
-
-
-def parse_discord_channel_url(url: str) -> tuple[str, str]:
-    """Extrae (guild_id, channel_id) desde un enlace https://discord.com/channels/... o discord://."""
-    m = _CHANNEL_URL_RE.search((url or "").strip())
-    if not m:
-        return "", ""
-    return m.group(1), m.group(2)
-
-
-def find_discord_launch_command() -> Optional[list[str]]:
-    """Localiza el ejecutable de Discord en %LOCALAPPDATA% para iniciarlo minimizado."""
-    local_app = Path(os.environ.get("LOCALAPPDATA", "") or (Path.home() / "AppData" / "Local"))
-    for folder, exe_name in (
-        ("Discord", "Discord.exe"),
-        ("DiscordPTB", "DiscordPTB.exe"),
-        ("DiscordCanary", "DiscordCanary.exe"),
-    ):
-        base = local_app / folder
-        upd = base / "Update.exe"
-        if upd.is_file():
-            return [str(upd), "--processStart", exe_name, "--process-start-args", "--start-minimized"]
-        app_dirs = sorted(
-            (p for p in base.glob("app-*") if (p / exe_name).is_file()),
-            key=lambda p: p.name,
-            reverse=True,
-        )
-        if app_dirs:
-            return [str(app_dirs[0] / exe_name), "--start-minimized"]
-    return None
-
-
-def launch_discord_minimized() -> bool:
-    """Inicia Discord minimizado en segundo plano (con fallback a discord://)."""
-    cmd = find_discord_launch_command()
-    if cmd:
-        try:
-            subprocess.Popen(
-                cmd,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                close_fds=True,
-            )
-            return True
-        except OSError as exc:
-            log.warning("No se pudo iniciar Discord con %s: %s", cmd[0], exc)
-    try:
-        os.startfile("discord://")
-        return True
-    except OSError as exc:
-        log.warning("No se pudo abrir protocolo discord://: %s", exc)
-        return False
-
-
-def is_discord_windows_startup_enabled() -> bool:
-    """Devuelve True si Discord está configurado para iniciar automáticamente con Windows."""
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_READ) as key:
-            for val_name in _DISCORD_RUN_VALUE_NAMES:
-                try:
-                    val, _ = winreg.QueryValueEx(key, val_name)
-                    if str(val or "").strip():
-                        return True
-                except FileNotFoundError:
-                    continue
-        return False
-    except Exception:
-        return False
-
-
-def set_discord_windows_startup_enabled(enabled: bool) -> bool:
-    """Activa o desactiva el arranque automático de Discord en HKCU\\...\\Run."""
-    try:
-        with winreg.CreateKeyEx(
-            winreg.HKEY_CURRENT_USER, _RUN_REG_PATH, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            if not enabled:
-                for val_name in _DISCORD_RUN_VALUE_NAMES:
-                    try:
-                        winreg.DeleteValue(key, val_name)
-                    except FileNotFoundError:
-                        pass
-                return True
-            cmd = find_discord_launch_command()
-            if not cmd:
-                return False
-            cmd_str = subprocess.list2cmdline(cmd)
-            winreg.SetValueEx(key, "Discord", 0, winreg.REG_SZ, cmd_str)
-            return True
-    except Exception as exc:
-        log.warning("No se pudo actualizar inicio automático de Discord: %s", exc)
-        return False
-
-
-def _find_discord_pids() -> list[int]:
-    """Enumera PIDs activos de Discord (solo cuando el usuario solicita minimizar/cerrar)."""
-    from app.services.win32_windows import _query_process_image_path
-
-    pids: list[int] = []
-    try:
-        snap = _kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
-        if not snap or snap == _INVALID_HANDLE_VALUE:
-            return pids
-        try:
-            entry = _PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-            if _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
-                while True:
-                    name = (entry.szExeFile or "").strip().lower()
-                    pid = int(entry.th32ProcessID)
-                    if pid > 4 and name in _DISCORD_EXE_NAMES:
-                        img = _query_process_image_path(pid)
-                        if not img or Path(img).name.lower() in _DISCORD_EXE_NAMES:
-                            pids.append(pid)
-                    if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
-                        break
-        finally:
-            _kernel32.CloseHandle(snap)
-    except Exception:
-        pass
-    return pids
-
-
-def minimize_discord_windows() -> int:
-    """Minimiza las ventanas visibles de Discord para que no tapen el juego."""
-    target_pids = set(_find_discord_pids())
-    if not target_pids:
-        return 0
-    minimized = 0
-    try:
-        def _enum_cb(hwnd, _lparam):
-            nonlocal minimized
-            if not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
-                return True
-            pid_dw = wintypes.DWORD(0)
-            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dw))
-            if int(pid_dw.value) in target_pids:
-                _user32.ShowWindow(hwnd, _SW_MINIMIZE)
-                minimized += 1
-            return True
-
-        _user32.EnumWindows(_WNDENUMPROC(_enum_cb), 0)
-    except Exception:
-        pass
-    return minimized
-
-
-def close_discord_cleanly() -> bool:
-    """Cierra limpiamente los procesos de Discord activos (WM_CLOSE y fallback para helpers)."""
-    from app.services.win32_windows import close_process_cleanly
-
-    pids = _find_discord_pids()
-    if not pids:
-        return False
-    any_closed = False
-    for pid in pids:
-        ok, _msg = close_process_cleanly(pid)
-        if ok:
-            any_closed = True
-    if any_closed:
-        time.sleep(0.45)
-        leftover = _find_discord_pids()
-        if leftover:
-            for pid in leftover:
-                h_proc = _kernel32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
-                if h_proc:
-                    try:
-                        _kernel32.TerminateProcess(h_proc, 0)
-                    except Exception:
-                        pass
-                    finally:
-                        _kernel32.CloseHandle(h_proc)
-    return any_closed
-
-
-def matches_discord_trigger_game(
-    exe_name: str,
-    pretty_name: str,
-    configured_games: list[str] | tuple[str, ...],
-) -> bool:
-    """Comprueba si un juego coincide con la lista configurable de disparadores de Discord."""
-    low_exe = (exe_name or "").strip().lower()
-    low_stem = Path(low_exe).stem.lower() if low_exe else ""
-    low_pretty = (pretty_name or "").strip().lower()
-    if not low_exe and not low_pretty:
-        return False
-
-    for raw in configured_games:
-        tok = (raw or "").strip().lower()
-        if not tok:
-            continue
-        tok_stem = Path(tok).stem.lower() if tok.endswith(".exe") else tok
-        if low_exe and (low_exe == tok or low_stem == tok_stem):
-            return True
-        if low_pretty and (tok in low_pretty or tok_stem in low_pretty):
-            return True
-    return False
-
-
-class _DiscordIpcClient:
-    """Cliente robusto de Named Pipe de Discord en Windows usando ctypes 64-bit safe."""
-
-    def __init__(self) -> None:
-        self._handle: Optional[int] = None
-        self._k32 = _kernel32
-
-    @property
-    def is_connected(self) -> bool:
-        return self._handle is not None
-
-    def is_alive(self) -> bool:
-        """Comprobación no bloqueante de que la pipe sigue abierta."""
-        if self._handle is None:
-            return False
-        avail = wintypes.DWORD(0)
-        ok = self._k32.PeekNamedPipe(
-            wintypes.HANDLE(self._handle),
-            None,
-            0,
-            None,
-            ctypes.byref(avail),
-            None,
-        )
-        return bool(ok)
-
-    def connect(self, cancel_event: Optional[threading.Event] = None) -> bool:
-        pipe_paths = _list_discord_pipe_paths()
-        if not pipe_paths:
-            return False
-        for pipe_path in pipe_paths:
-            for attempt in range(3):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("Operación Discord cancelada.")
-                h = self._k32.CreateFileW(
-                    pipe_path,
-                    _GENERIC_READ | _GENERIC_WRITE,
-                    0,
-                    None,
-                    _OPEN_EXISTING,
-                    0,
-                    None,
-                )
-                if h and h != _INVALID_HANDLE_VALUE:
-                    self._handle = int(h)
-                    return True
-                err = ctypes.get_last_error()
-                if err == _ERROR_PIPE_BUSY and attempt < 2:
-                    self._k32.WaitNamedPipeW(pipe_path, 400)
-                    continue
-                break
-        return False
-
-    def close(self) -> None:
-        if self._handle is not None:
-            try:
-                self._k32.CloseHandle(wintypes.HANDLE(self._handle))
-            except Exception:
-                pass
-            self._handle = None
-
-    def _available_bytes(self) -> int:
-        if self._handle is None:
-            raise OSError("Pipe de Discord cerrada.")
-        avail = wintypes.DWORD(0)
-        ok = self._k32.PeekNamedPipe(
-            wintypes.HANDLE(self._handle),
-            None,
-            0,
-            None,
-            ctypes.byref(avail),
-            None,
-        )
-        if not ok:
-            raise OSError("Pipe de Discord desconectada.")
-        return int(avail.value)
-
-    def _read_exact(
-        self,
-        count: int,
-        timeout_sec: float = 5.0,
-        cancel_event: Optional[threading.Event] = None,
-    ) -> bytes:
-        if self._handle is None:
-            raise OSError("Pipe de Discord cerrada.")
-        buf = bytearray()
-        h = wintypes.HANDLE(self._handle)
-        deadline = time.monotonic() + max(0.2, float(timeout_sec))
-        while len(buf) < count:
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("Operación Discord cancelada.")
-            avail_val = self._available_bytes()
-            if avail_val == 0:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Discord tardó demasiado en responder.")
-                if cancel_event is not None:
-                    if cancel_event.wait(0.02):
-                        raise InterruptedError("Operación Discord cancelada.")
-                else:
-                    time.sleep(0.02)
-                continue
-            need = min(count - len(buf), avail_val)
-            raw = ctypes.create_string_buffer(need)
-            read_n = wintypes.DWORD(0)
-            ok = self._k32.ReadFile(h, raw, need, ctypes.byref(read_n), None)
-            if not ok or read_n.value == 0:
-                raise OSError("Lectura interrumpida en pipe de Discord.")
-            buf.extend(raw.raw[: read_n.value])
-        return bytes(buf)
-
-    def send_frame(self, opcode: int, payload: dict) -> None:
-        if self._handle is None:
-            raise OSError("Pipe de Discord cerrada.")
-        frame = encode_ipc_frame(opcode, payload)
-        written = wintypes.DWORD(0)
-        ok = self._k32.WriteFile(
-            wintypes.HANDLE(self._handle),
-            frame,
-            len(frame),
-            ctypes.byref(written),
-            None,
-        )
-        if not ok or int(written.value) != len(frame):
-            raise OSError("Error escribiendo frame en pipe de Discord.")
-
-    def read_frame(
-        self,
-        timeout_sec: float = 5.0,
-        cancel_event: Optional[threading.Event] = None,
-    ) -> tuple[int, dict]:
-        header = self._read_exact(8, timeout_sec=timeout_sec, cancel_event=cancel_event)
-        opcode, length = struct.unpack("<II", header)
-        if length > _MAX_IPC_PAYLOAD_BYTES:
-            raise ValueError("Respuesta IPC demasiado grande.")
-        body = (
-            self._read_exact(length, timeout_sec=timeout_sec, cancel_event=cancel_event)
-            if length > 0
-            else b"{}"
-        )
-        return decode_ipc_frame(header + body)
-
-    def drain_pending(self, max_frames: int = 32) -> None:
-        """Descarta eventos no solicitados pendientes y responde PINGs antes de enviar un comando."""
-        for _ in range(max_frames):
-            if self._available_bytes() == 0:
-                return
-            op, data = self.read_frame(timeout_sec=1.0)
-            if op == IPC_OP_PING:
-                self.send_frame(IPC_OP_PONG, data)
-                continue
-            if op == IPC_OP_CLOSE:
-                code, msg = _extract_rpc_error(data, "Discord cerró la conexión IPC.")
-                if code:
-                    raise _DiscordRpcError(code, msg)
-                raise OSError(msg)
-
-    def handshake(
-        self,
-        client_id: str,
-        timeout_sec: float = 5.0,
-        cancel_event: Optional[threading.Event] = None,
-    ) -> dict:
-        self.send_frame(IPC_OP_HANDSHAKE, {"v": 1, "client_id": client_id})
-        for _ in range(8):
-            op, data = self.read_frame(timeout_sec=timeout_sec, cancel_event=cancel_event)
-            if op == IPC_OP_PING:
-                self.send_frame(IPC_OP_PONG, data)
-                continue
-            if op == IPC_OP_CLOSE:
-                code, msg = _extract_rpc_error(data, "Discord rechazó la conexión IPC.")
-                raise _DiscordRpcError(code, msg)
-            if op == IPC_OP_FRAME:
-                if data.get("evt") == "ERROR":
-                    code, msg = _extract_rpc_error(data, "Error en handshake con Discord.")
-                    raise _DiscordRpcError(code, msg)
-                return data
-        raise OSError("Discord no respondió al handshake.")
-
-    def command(
-        self,
-        cmd: str,
-        args: Optional[dict] = None,
-        timeout_sec: float = 5.0,
-        cancel_event: Optional[threading.Event] = None,
-    ) -> dict:
-        self.drain_pending()
-        nonce = uuid.uuid4().hex
-        msg: dict = {"cmd": cmd, "nonce": nonce}
-        if args is not None:
-            msg["args"] = args
-        self.send_frame(IPC_OP_FRAME, msg)
-        for _ in range(64):
-            op, data = self.read_frame(timeout_sec=timeout_sec, cancel_event=cancel_event)
-            if op == IPC_OP_PING:
-                self.send_frame(IPC_OP_PONG, data)
-                continue
-            if op == IPC_OP_CLOSE:
-                code, err_msg = _extract_rpc_error(data, "Discord cerró la conexión IPC.")
-                if code:
-                    raise _DiscordRpcError(code, err_msg)
-                raise OSError(err_msg)
-            if op == IPC_OP_FRAME and data.get("nonce") == nonce:
-                if data.get("evt") == "ERROR":
-                    code, err_msg = _extract_rpc_error(data, f"Error Discord en {cmd}")
-                    raise _DiscordRpcError(code, err_msg)
-                return data
-        raise TimeoutError(f"Sin respuesta de Discord para {cmd}.")
-
-
-def _exchange_oauth_token(
-    client_id: str,
-    client_secret: str,
-    *,
-    code: str = "",
-    refresh_token: str = "",
-) -> dict:
-    """Intercambia código OAuth o refresh token contra la API oficial de Discord."""
-    params = {
-        "client_id": client_id,
-        "client_secret": client_secret,
-    }
-    if refresh_token:
-        params["grant_type"] = "refresh_token"
-        params["refresh_token"] = refresh_token
-    else:
-        params["grant_type"] = "authorization_code"
-        params["code"] = code
-        params["redirect_uri"] = _DISCORD_REDIRECT_URI
-
-    body = urllib.parse.urlencode(params).encode("utf-8")
-    req = urllib.request.Request(
-        _DISCORD_TOKEN_URL,
-        data=body,
-        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": USER_AGENT},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
-            raw = resp.read(65536).decode("utf-8", errors="replace")
-            obj = json.loads(raw)
-            if not isinstance(obj, dict) or not obj.get("access_token"):
-                raise RuntimeError("Respuesta OAuth de Discord inválida.")
-            return obj
-    except urllib.error.HTTPError as exc:
-        err_key = ""
-        err_desc = ""
-        try:
-            body_txt = exc.read(8192).decode("utf-8", errors="replace")
-            parsed = json.loads(body_txt)
-            if isinstance(parsed, dict):
-                err_key = str(parsed.get("error") or "")
-                err_desc = str(parsed.get("error_description") or "")
-        except Exception:
-            pass
-        detail = err_desc or err_key or exc.reason or f"HTTP {exc.code}"
-        log.warning("Fallo OAuth Discord (HTTP %s): %s", exc.code, detail)
-        if err_key == "invalid_grant":
-            raise RuntimeError("La autorización de Discord expiró. Vuelve a conectar en Ajustes.")
-        if err_key == "invalid_client":
-            raise RuntimeError("Client ID o Client Secret de Discord inválidos.")
-        raise RuntimeError(f"Error OAuth de Discord (HTTP {exc.code}): {detail}") from exc
+_LIVE_EVENT_DRAIN_MS = 600
 
 
 class DiscordService(QObject):
-    """Controlador bajo demanda de voz en Discord (sesión Local RPC persistente + respaldo Deep-Link)."""
+    """Controlador bajo demanda de voz en Discord (sesión Local RPC persistente + eventos push)."""
 
     voice_state_updated = Signal(object)  # DiscordVoiceState
     channels_loaded = Signal(list)        # list[dict]
     action_finished = Signal(bool, str, object)  # ok, message, DiscordVoiceState
+    _live_timer_sync = Signal(bool)
 
     def __init__(self, storage: StorageManager, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -769,11 +70,25 @@ class DiscordService(QObject):
         self._client: Optional[_DiscordIpcClient] = None
         self._client_authenticated = False
         self._client_invalidate_pending = False
+        self._subscribed_live_events = False
         self._last_connect_fail_mono = 0.0
         self._rate_limit_until_mono = 0.0
         self._last_state = DiscordVoiceState()
         self._launched_by_ailand = False
         self._last_refresh_mono = 0.0
+
+        self._live_event_timer = QTimer(self)
+        self._live_event_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._live_event_timer.setInterval(_LIVE_EVENT_DRAIN_MS)
+        self._live_event_timer.timeout.connect(self.drain_live_events_nonblocking)
+        self._live_timer_sync.connect(self._on_live_timer_sync)
+
+    def _on_live_timer_sync(self, active: bool) -> None:
+        if active and not self._stop_event.is_set():
+            if not self._live_event_timer.isActive():
+                self._live_event_timer.start()
+        elif self._live_event_timer.isActive():
+            self._live_event_timer.stop()
 
     @property
     def is_enabled(self) -> bool:
@@ -956,11 +271,99 @@ class DiscordService(QObject):
         except RuntimeError:
             pass
 
+    def _apply_rpc_event(self, evt: str, data: dict) -> None:
+        """Aplica eventos push VOICE_SETTINGS_UPDATE y VOICE_CHANNEL_SELECT sin polling RPC."""
+        if not isinstance(data, dict):
+            return
+        evt_name = (evt or "").upper()
+        with self._lock:
+            prev = self._last_state
+            if evt_name == "VOICE_SETTINGS_UPDATE":
+                new_state = DiscordVoiceState(
+                    connected=True,
+                    in_call=prev.in_call,
+                    channel_id=prev.channel_id,
+                    channel_name=prev.channel_name,
+                    guild_name=prev.guild_name,
+                    muted=bool(data.get("mute", prev.muted)),
+                    deafened=bool(data.get("deaf", prev.deafened)),
+                )
+            elif evt_name == "VOICE_CHANNEL_SELECT":
+                ch_id = str(data.get("channel_id") or "")
+                if ch_id:
+                    guild_id = str(data.get("guild_id") or "")
+                    cfg = self.get_config()
+                    gname = prev.guild_name if ch_id == prev.channel_id else ""
+                    cname = prev.channel_name if ch_id == prev.channel_id else ""
+                    if cfg["target_channel_id"] == ch_id:
+                        cname = cname or cfg["target_channel_name"]
+                        gname = gname or cfg["target_guild_name"]
+                    elif guild_id and cfg.get("target_guild_id") == guild_id:
+                        gname = gname or cfg["target_guild_name"]
+                    new_state = DiscordVoiceState(
+                        connected=True,
+                        in_call=True,
+                        channel_id=ch_id,
+                        channel_name=cname,
+                        guild_name=gname,
+                        muted=prev.muted,
+                        deafened=prev.deafened,
+                    )
+                else:
+                    new_state = DiscordVoiceState(
+                        connected=True,
+                        in_call=False,
+                        channel_id="",
+                        channel_name="",
+                        guild_name="",
+                        muted=prev.muted,
+                        deafened=prev.deafened,
+                    )
+            else:
+                return
+            changed = new_state != prev
+            self._last_state = new_state
+        if changed:
+            self._safe_emit(self.voice_state_updated, new_state)
+
+    def _ensure_voice_subscriptions_locked(self, client: _DiscordIpcClient) -> None:
+        if self._subscribed_live_events or getattr(client, "supports_live_events", False) is not True:
+            return
+        subscribed_any = False
+        for evt_name in ("VOICE_SETTINGS_UPDATE", "VOICE_CHANNEL_SELECT"):
+            try:
+                client.subscribe(evt_name, timeout_sec=3.0, on_event=self._apply_rpc_event)
+                subscribed_any = True
+            except Exception as exc:
+                log.debug("No se pudo suscribir evento Discord %s: %s", evt_name, exc)
+        self._subscribed_live_events = subscribed_any
+        self._safe_emit(self._live_timer_sync, subscribed_any)
+
+    def drain_live_events_nonblocking(self) -> int:
+        """Lee eventos push ya presentes en la Named Pipe (0 envíos RPC, sin bloquear UI)."""
+        if self._stop_event.is_set() or not self._subscribed_live_events:
+            return 0
+        if not self._ipc_lock.acquire(blocking=False):
+            return 0
+        try:
+            cli = self._client
+            if cli is None or not self._client_authenticated or getattr(cli, "supports_live_events", False) is not True:
+                return 0
+            try:
+                return cli.poll_events(self._apply_rpc_event)
+            except Exception as exc:
+                log.debug("Pipe Discord cerrada durante drenado de eventos: %s", exc)
+                self._close_cached_client_locked()
+                return 0
+        finally:
+            self._ipc_lock.release()
+
     def _close_cached_client_locked(self) -> None:
-        """Cierra y limpia el cliente IPC persistente (debe llamarse bajo self._ipc_lock)."""
         cli = self._client
         self._client = None
         self._client_authenticated = False
+        self._subscribed_live_events = False
+        self._safe_emit(self._live_timer_sync, False)
         if cli is not None:
             try:
                 cli.close()
@@ -968,7 +371,6 @@ class DiscordService(QObject):
                 pass
 
     def close_idle_connection(self) -> None:
-        """Libera el handle de la pipe si no hay acciones en ejecución ni en cola."""
         if not self._ipc_lock.acquire(blocking=False):
             return
         try:
@@ -1018,13 +420,14 @@ class DiscordService(QObject):
         t.start()
 
     def cancel_pending_actions(self) -> None:
-        """Cancela inmediatamente cualquier intento de conexión/auto-launch en curso."""
         with self._lock:
             self._join_cancel.set()
 
     def shutdown(self) -> None:
         self.cancel_pending_actions()
         self._stop_event.set()
+        if self._live_event_timer.isActive():
+            self._live_event_timer.stop()
         with self._lock:
             self._cmd_queue.clear()
             pending = list(self._threads)
@@ -1052,7 +455,6 @@ class DiscordService(QObject):
         timeout_sec: float,
         cancel_event: Optional[threading.Event],
     ) -> _DiscordIpcClient:
-        """Refresca el token OAuth (solo ante error real de auth) y reautentica la pipe."""
         refresh_token = self._get_secret("discord_refresh_token_dpapi")
         if not (refresh_token and client_secret):
             raise RuntimeError("Autoriza Ailand en Configuración → Integraciones → Discord.")
@@ -1223,7 +625,6 @@ class DiscordService(QObject):
         timeout_sec: float = 6.0,
         cancel_event: Optional[threading.Event] = None,
     ) -> _DiscordIpcClient:
-        """Devuelve la sesión autenticada persistente o abre una nueva (bajo self._ipc_lock)."""
         with self._lock:
             invalidate = self._client_invalidate_pending
             self._client_invalidate_pending = False
@@ -1235,7 +636,10 @@ class DiscordService(QObject):
                 return self._client
             try:
                 if self._client.is_alive():
-                    self._client.drain_pending()
+                    if getattr(self._client, "supports_live_events", False) is True:
+                        self._client.drain_pending(on_event=self._apply_rpc_event)
+                    else:
+                        self._client.drain_pending()
                     return self._client
             except Exception as exc:
                 log.debug("Pipe Discord persistente inválida (%s); reconectando.", exc)
@@ -1248,6 +652,8 @@ class DiscordService(QObject):
         )
         self._client = cli
         self._client_authenticated = True
+        self._subscribed_live_events = False
+        self._ensure_voice_subscriptions_locked(cli)
         return cli
 
     def _run_with_client_locked(
@@ -1258,7 +664,6 @@ class DiscordService(QObject):
         timeout_sec: float = 6.0,
         cancel_event: Optional[threading.Event] = None,
     ):
-        """Ejecuta una operación sobre la pipe persistente; reintenta 1 vez si la pipe murió."""
         reused_existing = self._client is not None and self._client_authenticated
         for attempt in range(2):
             client = self._get_or_open_client_locked(
@@ -1282,8 +687,15 @@ class DiscordService(QObject):
                     continue
                 raise
 
+    def _cmd(self, client: _DiscordIpcClient, cmd: str, args: Optional[dict] = None, timeout_sec: float = 4.0) -> dict:
+        if getattr(client, "supports_live_events", False) is True:
+            return client.command(cmd, args, timeout_sec=timeout_sec, on_event=self._apply_rpc_event)
+        if args is None:
+            return client.command(cmd, timeout_sec=timeout_sec)
+        return client.command(cmd, args, timeout_sec=timeout_sec)
+
     def _read_state_from_client(self, client: _DiscordIpcClient, timeout_sec: float = 4.0) -> DiscordVoiceState:
-        vs_resp = client.command("GET_VOICE_SETTINGS", timeout_sec=timeout_sec)
+        vs_resp = self._cmd(client, "GET_VOICE_SETTINGS", timeout_sec=timeout_sec)
         vs_data = vs_resp.get("data") or {}
         muted = bool(vs_data.get("mute", False))
         deafened = bool(vs_data.get("deaf", False))
@@ -1293,7 +705,7 @@ class DiscordService(QObject):
         guild_name = ""
         in_call = False
         try:
-            sc_resp = client.command("GET_SELECTED_VOICE_CHANNEL", timeout_sec=timeout_sec)
+            sc_resp = self._cmd(client, "GET_SELECTED_VOICE_CHANNEL", timeout_sec=timeout_sec)
             sc_data = sc_resp.get("data")
             if isinstance(sc_data, dict) and sc_data.get("id"):
                 in_call = True
@@ -1331,7 +743,7 @@ class DiscordService(QObject):
                 self._close_cached_client_locked()
                 try:
                     def _load(client: _DiscordIpcClient) -> tuple[list[dict], DiscordVoiceState]:
-                        guilds_resp = client.command("GET_GUILDS", timeout_sec=6.0)
+                        guilds_resp = self._cmd(client, "GET_GUILDS", timeout_sec=6.0)
                         guilds = (guilds_resp.get("data") or {}).get("guilds") or []
                         channels: list[dict] = []
                         for g in guilds:
@@ -1342,10 +754,9 @@ class DiscordService(QObject):
                             if not gid:
                                 continue
                             try:
-                                ch_resp = client.command("GET_CHANNELS", {"guild_id": gid}, timeout_sec=6.0)
+                                ch_resp = self._cmd(client, "GET_CHANNELS", {"guild_id": gid}, timeout_sec=6.0)
                                 ch_list = (ch_resp.get("data") or {}).get("channels") or []
                                 for ch in ch_list:
-                                    # type 2 = GUILD_VOICE, type 13 = GUILD_STAGE_VOICE
                                     if int(ch.get("type", -1)) in (2, 13):
                                         channels.append(
                                             {
@@ -1421,7 +832,8 @@ class DiscordService(QObject):
                         self._safe_emit(self.voice_state_updated, st)
                 except Exception as exc:
                     log.warning("Error consultando estado de Discord: %s", exc)
-                    if not _is_discord_pipe_present() and not self._is_open_auth_mocked():
+                    is_config_err = "client id" in str(exc).lower()
+                    if is_config_err or (not _is_discord_pipe_present() and not self._is_open_auth_mocked()):
                         st = DiscordVoiceState(connected=False)
                         with self._lock:
                             self._last_state = st
@@ -1430,7 +842,6 @@ class DiscordService(QObject):
         self._enqueue("refresh", _job, coalesce=True)
 
     def is_discord_running(self) -> bool:
-        """Comprobación rápida (<0.1 ms) y no intrusiva de si Discord IPC está activo."""
         cli = self._client
         if cli is not None:
             try:
@@ -1441,7 +852,6 @@ class DiscordService(QObject):
         return _is_discord_pipe_present()
 
     def launch_discord_only_async(self) -> None:
-        """Abre Discord minimizado bajo demanda desde la isla (sin unir a voz)."""
         def _job() -> None:
             if self.is_discord_running():
                 self._safe_emit(self.action_finished, True, "Discord ya está abierto", self.last_voice_state)
@@ -1524,7 +934,6 @@ class DiscordService(QObject):
                                     return
                             if not pipe_ready:
                                 raise RuntimeError("Discord tardó demasiado en iniciar.")
-                            # Espera breve para que Discord inicialice su servidor IPC
                             if cancel_ev.wait(1.0) or self._stop_event.is_set():
                                 return
 
@@ -1569,12 +978,21 @@ class DiscordService(QObject):
                         if _aborted():
                             return
                         try:
-                            client.command(
-                                "SELECT_VOICE_CHANNEL",
-                                {"channel_id": ch_id, "force": True},
-                                timeout_sec=8.0,
-                                cancel_event=cancel_ev,
-                            )
+                            if getattr(client, "supports_live_events", False) is True:
+                                client.command(
+                                    "SELECT_VOICE_CHANNEL",
+                                    {"channel_id": ch_id, "force": True},
+                                    timeout_sec=8.0,
+                                    cancel_event=cancel_ev,
+                                    on_event=self._apply_rpc_event,
+                                )
+                            else:
+                                client.command(
+                                    "SELECT_VOICE_CHANNEL",
+                                    {"channel_id": ch_id, "force": True},
+                                    timeout_sec=8.0,
+                                    cancel_event=cancel_ev,
+                                )
                             last_join_err = None
                             break
                         except InterruptedError:
@@ -1624,7 +1042,6 @@ class DiscordService(QObject):
                     if isinstance(exc, _DiscordRpcError) and (exc.is_rate_limit or exc.is_auth_error):
                         self._close_cached_client_locked()
                     log.warning("Error uniendo a canal de voz Discord: %s", exc)
-                    # Respaldo deep-link SOLO si no se canceló y no hay RPC Client ID configurado
                     if not _aborted() and not has_rpc_id and g_id and ch_id:
                         try:
                             os.startfile(f"discord://-/channels/{g_id}/{ch_id}")
@@ -1658,7 +1075,8 @@ class DiscordService(QObject):
                 try:
                     try:
                         self._run_with_client_locked(
-                            lambda client: client.command(
+                            lambda client: self._cmd(
+                                client,
                                 "SELECT_VOICE_CHANNEL",
                                 {"channel_id": None},
                                 timeout_sec=5.0,
@@ -1673,7 +1091,7 @@ class DiscordService(QObject):
 
                     if should_close:
                         self._close_cached_client_locked()
-                        self._stop_event.wait(0.25)
+                        self._stop_event.wait(0.10)
                         close_discord_cleanly()
                         self._launched_by_ailand = False
                         off_state = DiscordVoiceState(connected=False)
@@ -1712,9 +1130,10 @@ class DiscordService(QObject):
             with self._ipc_lock:
                 try:
                     def _do_toggle(client: _DiscordIpcClient) -> DiscordVoiceState:
-                        cur = client.command("GET_VOICE_SETTINGS", timeout_sec=4.0).get("data") or {}
+                        cur = self._cmd(client, "GET_VOICE_SETTINGS", timeout_sec=4.0).get("data") or {}
                         new_mute = not bool(cur.get("mute", False))
-                        upd = client.command(
+                        upd = self._cmd(
+                            client,
                             "SET_VOICE_SETTINGS",
                             {"mute": new_mute},
                             timeout_sec=4.0,
@@ -1750,9 +1169,10 @@ class DiscordService(QObject):
             with self._ipc_lock:
                 try:
                     def _do_toggle(client: _DiscordIpcClient) -> DiscordVoiceState:
-                        cur = client.command("GET_VOICE_SETTINGS", timeout_sec=4.0).get("data") or {}
+                        cur = self._cmd(client, "GET_VOICE_SETTINGS", timeout_sec=4.0).get("data") or {}
                         new_deaf = not bool(cur.get("deaf", False))
-                        upd = client.command(
+                        upd = self._cmd(
+                            client,
                             "SET_VOICE_SETTINGS",
                             {"deaf": new_deaf},
                             timeout_sec=4.0,

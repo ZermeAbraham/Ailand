@@ -96,6 +96,40 @@ class OtpExtractionUnitTests(unittest.TestCase):
         self.assertEqual(extract_otp_code("2FA", "Tu código OTP es 654321"), "654321")
         self.assertIsNone(extract_otp_code("Compra", "Total $1,299.00 MXN aprobado"))
 
+    def test_modular_otp_package_and_win32_common(self) -> None:
+        from app.services.win32_common import (
+            GUID,
+            INVALID_HANDLE_VALUE,
+            LUID,
+            PROCESSENTRY32W,
+            is_valid_handle,
+            make_guid,
+        )
+        from modules import otp_reader
+        from modules.otp import clipboard_win32, extractor, imap_watcher, input_automation
+
+        g1 = GUID.from_str("374de290-123f-4565-9164-39c4925e467b")
+        g2 = make_guid(0x374DE290, 0x123F, 0x4565, "916439C4925E467B")
+        self.assertEqual(bytes(g1), bytes(g2))
+        self.assertFalse(is_valid_handle(None))
+        self.assertFalse(is_valid_handle(0))
+        self.assertFalse(is_valid_handle(INVALID_HANDLE_VALUE))
+        self.assertTrue(is_valid_handle(42))
+        self.assertGreater(len(PROCESSENTRY32W._fields_), 0)
+        self.assertEqual(len(LUID._fields_), 2)
+
+        # Submódulos puros y fachada compatible apuntan a las mismas implementaciones
+        self.assertIs(otp_reader.extract_otp_code, extractor.extract_otp_code)
+        self.assertIs(otp_reader.diagnose_otp_extraction, extractor.diagnose_otp_extraction)
+        self.assertIs(
+            otp_reader.is_clipboard_excluded_from_monitor,
+            clipboard_win32.is_clipboard_excluded_from_monitor,
+        )
+        self.assertIs(otp_reader.send_ctrl_v_win32, input_automation.send_ctrl_v_win32)
+        self.assertIs(otp_reader.ImapOtpWatcher, imap_watcher.ImapOtpWatcher)
+        self.assertEqual(extractor.extract_otp_code("Seguridad", "Tu OTP es 246810"), "246810")
+        self.assertTrue(len(clipboard_win32.CLIPBOARD_EXCLUSION_FORMATS) == 3)
+
 
 if __name__ == "__main__":
     unittest.main()

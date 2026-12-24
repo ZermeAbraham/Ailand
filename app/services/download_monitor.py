@@ -14,6 +14,12 @@ from typing import Optional
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 
+from app.services.win32_common import (
+    GUID as _KNOWN_GUID,
+    INVALID_HANDLE_VALUE as _INVALID_HANDLE_VALUE,
+    PROCESSENTRY32W as _PROCESSENTRY32W_DL,
+)
+
 log = logging.getLogger("ailand.downloads")
 
 _PARTIAL_SUFFIXES = (".crdownload", ".part", ".tmp", ".opdownload")
@@ -25,7 +31,6 @@ _VDF_PATH_RE = re.compile(r'"path"\s+"([^"]+)"', re.IGNORECASE)
 _FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004  # READ | WRITE | DELETE
 _OPEN_EXISTING = 3
 _FILE_ATTRIBUTE_NORMAL = 0x80
-_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
 _kernel32_dl = ctypes.WinDLL("kernel32", use_last_error=True)
 _shell32_dl = ctypes.WinDLL("shell32", use_last_error=True)
@@ -47,15 +52,6 @@ _kernel32_dl.GetFileSizeEx.restype = wintypes.BOOL
 
 _kernel32_dl.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32_dl.CloseHandle.restype = wintypes.BOOL
-
-
-class _KNOWN_GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
 
 
 _FOLDERID_DOWNLOADS = _KNOWN_GUID(
@@ -158,21 +154,6 @@ def parse_steam_acf(text: str) -> Optional[dict[str, object]]:
         "bytes_to_stage": _to_int(kv.get("BytesToStage", "0")),
         "bytes_staged": _to_int(kv.get("BytesStaged", "0")),
     }
-
-
-class _PROCESSENTRY32W_DL(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", wintypes.WCHAR * 260),
-    ]
 
 
 class _IO_COUNTERS_DL(ctypes.Structure):

@@ -13,7 +13,14 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.storage import StorageManager
 from app.ui.island_window import IslandWindow
-from tests._qt_helpers import clear_qt_warnings, ensure_qapp, pump_events, qt_warnings, wait_morph
+from tests._qt_helpers import (
+    clear_qt_warnings,
+    ensure_qapp,
+    isolated_live_monitors,
+    pump_events,
+    qt_warnings,
+    wait_morph,
+)
 
 
 class UiTransitionsIntegrationTests(unittest.TestCase):
@@ -23,6 +30,7 @@ class UiTransitionsIntegrationTests(unittest.TestCase):
 
     def setUp(self) -> None:
         clear_qt_warnings()
+        self.enterContext(isolated_live_monitors())
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
         self.storage = StorageManager(self.tmp / "ui_trans.db")
