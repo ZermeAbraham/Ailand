@@ -5,6 +5,20 @@ from __future__ import annotations
 import base64
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
+
+
+class DpapiError(RuntimeError):
+    """Error explícito en operaciones DPAPI de Windows."""
+
+
+@dataclass(frozen=True)
+class DpapiResult:
+    """Resultado verificable de descifrado DPAPI (distingue vacío de error)."""
+
+    ok: bool
+    value: str = ""
+    error: str = ""
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -41,8 +55,8 @@ _kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
 _kernel32.LocalFree.restype = wintypes.HLOCAL
 
 
-def dpapi_encrypt_b64(secret: str, description: str = "AilandSecret") -> str:
-    """Cifra una cadena usando DPAPI del usuario actual de Windows."""
+def dpapi_encrypt_strict(secret: str, description: str = "AilandSecret") -> str:
+    """Cifra una cadena con DPAPI; devuelve '' solo si secret es vacío y lanza DpapiError en fallo."""
     if not secret:
         return ""
     raw = secret.encode("utf-8")
@@ -52,7 +66,8 @@ def dpapi_encrypt_b64(secret: str, description: str = "AilandSecret") -> str:
     if not _crypt32.CryptProtectData(
         ctypes.byref(blob_in), description, None, None, None, 0x01, ctypes.byref(blob_out)
     ):
-        return ""
+        err = ctypes.get_last_error()
+        raise DpapiError(f"DPAPI CryptProtectData failed (winerr={err})")
     try:
         out_bytes = bytes(ctypes.string_at(blob_out.pbData, blob_out.cbData))
         return base64.b64encode(out_bytes).decode("ascii")
@@ -60,25 +75,40 @@ def dpapi_encrypt_b64(secret: str, description: str = "AilandSecret") -> str:
         _kernel32.LocalFree(blob_out.pbData)
 
 
-def dpapi_decrypt_b64(blob_b64: str) -> str:
-    """Descifra un secreto guardado previamente con dpapi_encrypt_b64."""
-    if not blob_b64:
-        return ""
+def dpapi_encrypt_b64(secret: str, description: str = "AilandSecret") -> str:
+    """Cifra una cadena usando DPAPI del usuario actual de Windows (compatible: '' en fallo)."""
     try:
-        raw = base64.b64decode(blob_b64.encode("ascii"))
+        return dpapi_encrypt_strict(secret, description=description)
+    except DpapiError:
+        return ""
+
+
+def dpapi_decrypt_result(blob_b64: str) -> DpapiResult:
+    """Descifra un secreto DPAPI distinguiendo entrada vacía de corrupción o error de Win32."""
+    if not blob_b64:
+        return DpapiResult(ok=True, value="")
+    try:
+        raw = base64.b64decode(blob_b64.encode("ascii"), validate=True)
     except Exception:
-        return ""
+        return DpapiResult(ok=False, error="invalid_base64")
     if not raw:
-        return ""
+        return DpapiResult(ok=False, error="empty_payload")
     buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
     blob_in = _DATA_BLOB(len(raw), buf)
     blob_out = _DATA_BLOB()
     if not _crypt32.CryptUnprotectData(
         ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out)
     ):
-        return ""
+        err = ctypes.get_last_error()
+        return DpapiResult(ok=False, error=f"winerr={err}")
     try:
         out_bytes = bytes(ctypes.string_at(blob_out.pbData, blob_out.cbData))
-        return out_bytes.decode("utf-8", errors="ignore")
+        return DpapiResult(ok=True, value=out_bytes.decode("utf-8", errors="ignore"))
     finally:
         _kernel32.LocalFree(blob_out.pbData)
+
+
+def dpapi_decrypt_b64(blob_b64: str) -> str:
+    """Descifra un secreto guardado previamente con dpapi_encrypt_b64 (compatible: '' en fallo)."""
+    res = dpapi_decrypt_result(blob_b64)
+    return res.value if res.ok else ""

@@ -74,7 +74,7 @@ from app.services.screenshot_service import ScreenshotService
 from app.services.shelf_ocr_service import ShelfOcrService
 from app.services.system_monitor import SystemMonitorService
 from app.services.telemetry_service import ProcessTelemetry
-from app.services.updater_service import UpdateInfo, UpdaterService
+from app.services.updater_service import UpdaterService
 from app.services.weather_service import WeatherService
 from app.services.win32_common import IDLE_SLEEP_SEC, get_idle_seconds
 from app.services.win32_helpers import (
@@ -102,6 +102,7 @@ from app.ui.controllers.hub_factory import HubFactory
 from app.ui.controllers.media_aura_controller import MediaAuraController
 from app.ui.controllers.morph_renderer import MorphRenderer
 from app.ui.controllers.otp_controller import OtpController
+from app.ui.controllers.updater_controller import UpdaterController
 from app.ui.hotkey_filter import GlobalHotkeyFilter as GlobalHotkeyFilter
 from app.ui.motion import lerp_rect_clamped
 from app.ui.quick_ask_widget import QuickAskWidget
@@ -267,6 +268,7 @@ class IslandWindow(QWidget):
     _app_launch_event = DelegateAttr("app_launch", "active_event")
     _app_launch_progress = DelegateAttr("app_launch", "progress")
     app_launch_service = DelegateAttr("app_launch", "service")
+    _updater_silent_check = DelegateAttr("updater_ctrl", "silent_check")
 
     def __init__(self, storage: StorageManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -280,6 +282,7 @@ class IslandWindow(QWidget):
         self.app_launch = AppLaunchController(self)
         self.hub_factory = HubFactory(self)
         self.drag_drop = DragDropController(self)
+        self.updater_ctrl = UpdaterController(self)
         QPixmapCache.setCacheLimit(4096)
         self.setWindowTitle("Ailand")
         self.setWindowFlags(
@@ -432,7 +435,6 @@ class IslandWindow(QWidget):
         )
         self.telemetry = ProcessTelemetry()
         self.updater = UpdaterService(self)
-        self._updater_silent_check = True
         self.download_monitor = DownloadMonitorService(parent=self)
         self.game_library = GameLibraryScanner()
 
@@ -711,13 +713,7 @@ class IslandWindow(QWidget):
         self.display_audio.profile_switched.connect(self._on_display_profile_switched)
         self.display_audio.profiles_changed.connect(self._on_display_profiles_changed)
 
-        self.updater.check_started.connect(self._on_updater_check_started)
-        self.updater.update_available.connect(self._on_updater_available)
-        self.updater.up_to_date.connect(self._on_updater_up_to_date)
-        self.updater.check_failed.connect(self._on_updater_failed)
-        self.updater.download_progress.connect(self._on_updater_progress)
-        self.updater.download_ready.connect(self._on_updater_ready)
-        self.updater.download_failed.connect(self._on_updater_failed)
+        self.updater_ctrl.connect_signals()
 
         self.download_monitor.download_updated.connect(self._on_download_updated)
         self.download_monitor.file_downloaded.connect(self._on_file_downloaded)
@@ -739,81 +735,28 @@ class IslandWindow(QWidget):
             QTimer.singleShot(8000, self, lambda: self.check_for_updates(silent=True))
 
     def check_for_updates(self, silent: bool = False) -> None:
-        if self._shutdown_done:
-            return
-        self._updater_silent_check = bool(silent)
-        self.updater.check_for_updates(silent=silent)
+        self.updater_ctrl.check_for_updates(silent=silent)
 
     def install_pending_update(self) -> None:
-        if self.updater.downloaded_path:
-            ok, msg = self.updater.apply_update_and_restart(self.updater.downloaded_path)
-            self.show_toast("Actualización", msg, duration_ms=3200, category="info")
-            if ok:
-                self.request_quit.emit()
-            return
-        if self.updater.latest_info is not None:
-            self.updater.download_latest()
+        self.updater_ctrl.install_pending_update()
 
     def _on_updater_check_started(self) -> None:
-        if self._settings_window is not None:
-            self._settings_window.set_update_status(
-                "Buscando actualizaciones en GitHub...",
-                has_update=False,
-                downloading=False,
-            )
+        self.updater_ctrl.on_check_started()
 
     def _on_updater_available(self, info_obj: object) -> None:
-        info = info_obj if isinstance(info_obj, UpdateInfo) else None
-        if info is None:
-            return
-        if self._settings_window is not None:
-            self._settings_window.set_update_status(
-                f"Disponible: Ailand v{info.version} ({info.asset_name})",
-                has_update=True,
-            )
-        self.notifications.push_notification(
-            "Actualización disponible",
-            f"Ailand v{info.version}",
-            "Lista para descargar desde Configuración → Sistema",
-            category="info",
-            trigger_toast=False,
-        )
-        self.show_toast(
-            f"Nueva versión v{info.version}",
-            "Abre Configuración → Sistema para actualizar",
-            duration_ms=4200,
-            category="info",
-            badge_text="UPD",
-        )
+        self.updater_ctrl.on_update_available(info_obj)
 
     def _on_updater_up_to_date(self, version: str) -> None:
-        if self._settings_window is not None:
-            self._settings_window.set_update_status(f"Tienes la última versión (v{version}).", has_update=False)
-        if not self._updater_silent_check:
-            self.show_toast("Ailand actualizado", f"Ya tienes v{version}", duration_ms=2600, category="info")
+        self.updater_ctrl.on_up_to_date(version)
 
     def _on_updater_progress(self, pct: int) -> None:
-        if self._settings_window is not None:
-            self._settings_window.set_update_status(
-                f"Descargando actualización... {pct}%",
-                has_update=False,
-                downloading=True,
-                progress=pct,
-            )
+        self.updater_ctrl.on_progress(pct)
 
     def _on_updater_ready(self, path: str) -> None:
-        ok, msg = self.updater.apply_update_and_restart(path)
-        if self._settings_window is not None:
-            self._settings_window.set_update_status(msg, has_update=not ok, downloading=False)
-        self.show_toast("Actualización lista", msg, duration_ms=3400, category="info")
-        if ok:
-            self.request_quit.emit()
+        self.updater_ctrl.on_ready(path)
 
     def _on_updater_failed(self, err: str) -> None:
-        if self._settings_window is not None:
-            self._settings_window.set_update_status(f"Error: {err}", has_update=bool(self.updater.latest_info))
-        if not self._updater_silent_check:
-            self.show_toast("Error al actualizar", err, duration_ms=3000, category="info")
+        self.updater_ctrl.on_failed(err)
 
     # ── Gemini Quick Ask, Estante y OCR ──────────────────────────────────────
     def _build_gemini_context(self) -> dict:
@@ -2549,6 +2492,7 @@ class IslandWindow(QWidget):
         _safe_call("lyrics.shutdown", self.lyrics.shutdown)
         _safe_call("converter.shutdown", self.converter.shutdown)
         _safe_call("gemini.shutdown", self.gemini.shutdown)
+        _safe_call("updater_ctrl.shutdown", self.updater_ctrl.shutdown)
         _safe_call("updater.shutdown", self.updater.shutdown)
         _safe_call("game_tracker.stop", self.game_tracker.stop)
         _safe_call("gamepad_monitor.stop", self.gamepad_monitor.stop)

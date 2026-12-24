@@ -2,5 +2,5 @@
 
 from __future__ import annotations
 
-APP_VERSION = "4.6.9"
-APP_VERSION_TUPLE: tuple[int, int, int, int] = (4, 6, 9, 0)
+APP_VERSION = "4.7.0"
+APP_VERSION_TUPLE: tuple[int, int, int, int] = (4, 7, 0, 0)

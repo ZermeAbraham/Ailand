@@ -9,12 +9,49 @@ import urllib.parse
 import urllib.request
 
 from app.config import USER_AGENT
+from app.http_client import _SafeRedirectHandler, _read_bounded
 
 log = logging.getLogger("ailand.discord")
 
 _DISCORD_TOKEN_URL = "https://discord.com/api/oauth2/token"
 _DISCORD_REDIRECT_URI = "http://127.0.0.1"
 _DISCORD_SCOPES = ["rpc", "rpc.voice.read", "rpc.voice.write"]
+_MAX_OAUTH_RESPONSE_BYTES = 65536
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _is_discord_token_url(url: str) -> bool:
+    """Permite exclusivamente el endpoint oficial HTTPS de tokens OAuth2 de Discord."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return (
+        parsed.scheme.lower() == "https"
+        and host == "discord.com"
+        and parsed.path == "/api/oauth2/token"
+    )
+
+
+def _open_discord_oauth(req: urllib.request.Request, timeout: float = 12.0):
+    """Abre petición OAuth bloqueando redirecciones para no filtrar client_secret ni refresh_token."""
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+        get_url = getattr(resp, "geturl", None)
+        final_url = str((get_url() if callable(get_url) else None) or req.full_url)
+        if not _is_discord_token_url(final_url):
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+            raise RuntimeError("Redirección OAuth de Discord bloqueada por política de seguridad.")
+        return resp
+    opener = urllib.request.build_opener(
+        _SafeRedirectHandler(url_validator=_is_discord_token_url, max_redirects=0)
+    )
+    return opener.open(req, timeout=timeout)
 
 
 def _exchange_oauth_token(
@@ -38,6 +75,8 @@ def _exchange_oauth_token(
         params["redirect_uri"] = _DISCORD_REDIRECT_URI
 
     body = urllib.parse.urlencode(params).encode("utf-8")
+    if not _is_discord_token_url(_DISCORD_TOKEN_URL):
+        raise RuntimeError("URL OAuth de Discord no autorizada.")
     req = urllib.request.Request(
         _DISCORD_TOKEN_URL,
         data=body,
@@ -45,8 +84,8 @@ def _exchange_oauth_token(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=12.0) as resp:
-            raw = resp.read(65536).decode("utf-8", errors="replace")
+        with _open_discord_oauth(req, timeout=12.0) as resp:
+            raw = _read_bounded(resp, _MAX_OAUTH_RESPONSE_BYTES).decode("utf-8", errors="replace")
             obj = json.loads(raw)
             if not isinstance(obj, dict) or not obj.get("access_token"):
                 raise RuntimeError("Respuesta OAuth de Discord inválida.")

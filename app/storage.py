@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import json
+import logging
+import shutil
 import sqlite3
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.config import DB_PATH, MAX_CLIPBOARD_IMAGES, MAX_CLIPBOARD_TEXTS, ensure_directories
 
-_SCHEMA_USER_VERSION = 1
+log = logging.getLogger("ailand.storage")
+
+_SCHEMA_USER_VERSION = 2
+
+
+class SchemaVersionError(RuntimeError):
+    """Error lanzado cuando la BD SQLite tiene una versión de esquema superior a la soportada."""
 
 
 def _now_iso() -> str:
@@ -34,6 +42,64 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _verify_sqlite_file(path: Path) -> bool:
+    """Verifica de forma aislada si un archivo SQLite pasa PRAGMA quick_check."""
+    if not path.is_file():
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=5.0)
+        rows = conn.execute("PRAGMA quick_check;").fetchall()
+        return len(rows) == 1 and str(rows[0][0]).lower() == "ok"
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _migration_v1(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL,
+            note TEXT DEFAULT ''
+        )
+        """
+    )
+
+
+def _migration_v2(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL,
+            note TEXT DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_calendar_range ON calendar_events(start_iso, end_iso)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_gemini_created ON gemini_messages(created_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_lyrics_updated ON lyrics_cache(updated_at)"
+    )
+
+
+_MIGRATIONS: dict[int, tuple[str, Callable[[sqlite3.Connection], None]]] = {
+    1: ("base_schema_tracking", _migration_v1),
+    2: ("performance_indexes_and_migrations_log", _migration_v2),
+}
+
+
 class StorageManager:
     """Almacenamiento SQLite en modo WAL protegido con RLock para uso seguro entre hilos."""
 
@@ -43,19 +109,218 @@ class StorageManager:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
-        self._conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = self._open_and_initialize_conn()
+
+    def _open_and_initialize_conn(self) -> sqlite3.Connection:
+        existed_before = self.db_path.exists() and self.db_path.stat().st_size > 0
+        conn = None
+        try:
+            conn = self._connect_with_pragmas(self.db_path)
+            rows = conn.execute("PRAGMA quick_check;").fetchall()
+            healthy = len(rows) == 1 and str(rows[0][0]).lower() == "ok"
+            if not healthy:
+                raise sqlite3.DatabaseError(f"quick_check failed: {rows[:3]}")
+        except sqlite3.DatabaseError as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                conn = None
+            log.warning("Base SQLite corrupta o ilegible (%s); ejecutando recuperación controlada.", exc)
+            self._recover_corrupt_db()
+            conn = self._connect_with_pragmas(self.db_path)
+            existed_before = False
+
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
-            self._conn.execute("PRAGMA temp_store=MEMORY;")
-            self._create_tables()
-            row = self._conn.execute("PRAGMA user_version;").fetchone()
+            self._conn = conn
+            row = conn.execute("PRAGMA user_version;").fetchone()
             cur_ver = int(row[0] or 0) if row is not None else 0
-            if cur_ver == 0:
-                self._conn.execute(f"PRAGMA user_version = {_SCHEMA_USER_VERSION};")
+            if cur_ver > _SCHEMA_USER_VERSION:
+                conn.close()
+                raise SchemaVersionError(
+                    f"Versión de esquema SQLite ({cur_ver}) superior a la soportada "
+                    f"({_SCHEMA_USER_VERSION}). Actualiza Ailand para evitar pérdida de datos."
+                )
+            self._create_tables()
+            if cur_ver < _SCHEMA_USER_VERSION:
+                if existed_before and cur_ver > 0:
+                    try:
+                        bak_path = self.db_path.with_name(f"{self.db_path.name}.bak.v{cur_ver}")
+                        self.create_backup(bak_path, max_backups=3)
+                    except sqlite3.Error as exc:
+                        log.warning("No se pudo crear backup previo a migración v%d: %s", cur_ver, exc)
+                self._run_migrations(cur_ver, _SCHEMA_USER_VERSION)
+            return conn
+
+    @staticmethod
+    def _connect_with_pragmas(path: Path) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(path), timeout=10.0, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            return conn
+        except BaseException:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            raise
+
+    def _recover_corrupt_db(self) -> None:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        corrupt_copy = self.db_path.with_name(f"{self.db_path.name}.corrupt.{ts}")
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            if p.exists():
+                dst = Path(f"{corrupt_copy}{suffix}")
+                try:
+                    shutil.move(str(p), str(dst))
+                except OSError as exc:
+                    log.warning("No se pudo apartar archivo corrupto %s: %s", p, exc)
+
+        # Buscar respaldo válido más reciente (*.bak*)
+        candidates = sorted(
+            self.db_path.parent.glob(f"{self.db_path.name}.bak*"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for cand in candidates:
+            if _verify_sqlite_file(cand):
+                try:
+                    shutil.copy2(str(cand), str(self.db_path))
+                    log.info("Base SQLite restaurada desde backup válido: %s", cand.name)
+                    return
+                except OSError as exc:
+                    log.warning("No se pudo restaurar backup %s: %s", cand, exc)
+        log.info("Sin backup SQLite válido previo; se creará una nueva base limpia.")
+
+    def _run_migrations(self, from_ver: int, target_ver: int) -> None:
+        for ver in range(from_ver + 1, target_ver + 1):
+            mig = _MIGRATIONS.get(ver)
+            if mig is None:
+                continue
+            note, fn = mig
+            try:
+                fn(self._conn)
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO schema_migrations(version, applied_at, note)
+                    VALUES (?, ?, ?)
+                    """,
+                    (ver, _now_iso(), note),
+                )
+                self._conn.execute(f"PRAGMA user_version = {int(ver)};")
                 self._conn.commit()
+            except BaseException:
+                try:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def get_schema_version(self) -> int:
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute("PRAGMA user_version;").fetchone()
+            return int(row[0] or 0) if row is not None else 0
+
+    def create_backup(self, backup_path: Path | None = None, *, max_backups: int = 3) -> Path:
+        """Crea un respaldo consistente en caliente usando la API nativa backup() de SQLite."""
+        with self._lock:
+            self._ensure_open()
+            if backup_path is None:
+                ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                dest = self.db_path.with_name(f"{self.db_path.name}.bak.{ts}")
+            else:
+                dest = Path(backup_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(f".tmp_{dest.name}")
+            dst_conn = None
+            try:
+                dst_conn = sqlite3.connect(str(tmp), timeout=10.0)
+                self._conn.backup(dst_conn)
+                dst_conn.close()
+                dst_conn = None
+                tmp.replace(dest)
+            finally:
+                if dst_conn is not None:
+                    try:
+                        dst_conn.close()
+                    except sqlite3.Error:
+                        pass
+                if tmp.exists():
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if max_backups > 0:
+                baks = sorted(
+                    self.db_path.parent.glob(f"{self.db_path.name}.bak.*"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for old_bak in baks[max_backups:]:
+                    try:
+                        old_bak.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            return dest
+
+    def prune_stale_caches(
+        self,
+        *,
+        max_lyrics: int = 200,
+        max_weather_age_days: int = 14,
+        max_past_events_days: int = 90,
+    ) -> dict[str, int]:
+        """Poda cachés antiguas y eventos externos viejos sin tocar ajustes, tareas ni fijados."""
+        now = datetime.now(timezone.utc)
+        weather_cutoff = (now - timedelta(days=max(1, int(max_weather_age_days)))).isoformat(timespec="seconds")
+        event_cutoff = (now - timedelta(days=max(1, int(max_past_events_days)))).isoformat(timespec="seconds")
+        removed = {"lyrics": 0, "weather": 0, "events": 0}
+        with self._transaction():
+            cur_l = self._conn.execute(
+                """
+                DELETE FROM lyrics_cache
+                WHERE cache_key NOT IN (
+                    SELECT cache_key FROM lyrics_cache ORDER BY updated_at DESC LIMIT ?
+                )
+                """,
+                (max(10, int(max_lyrics)),),
+            )
+            removed["lyrics"] = int(cur_l.rowcount or 0)
+            cur_w = self._conn.execute(
+                "DELETE FROM weather_cache WHERE updated_at < ?",
+                (weather_cutoff,),
+            )
+            removed["weather"] = int(cur_w.rowcount or 0)
+            cur_e = self._conn.execute(
+                "DELETE FROM calendar_events WHERE source != 'local' AND end_iso < ?",
+                (event_cutoff,),
+            )
+            removed["events"] = int(cur_e.rowcount or 0)
+        return removed
+
+    def cleanup_orphan_clipboard_files(self, images_dir: Path) -> int:
+        """Elimina archivos clip_*.png huérfanos no referenciados en clipboard_items."""
+        if not images_dir.exists():
+            return 0
+        referenced = {Path(p).resolve() for p in self.list_clipboard_image_paths()}
+        removed = 0
+        for f in images_dir.glob("clip_*.png"):
+            try:
+                if f.resolve() not in referenced:
+                    f.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+        return removed
 
     def _create_tables(self) -> None:
         self._conn.executescript(
@@ -592,6 +857,28 @@ class StorageManager:
                 (max(10, int(max_messages)),),
             )
             return int(cur.lastrowid)
+
+    def add_gemini_turn(self, user_text: str, model_text: str, model: str = "", max_messages: int = 80) -> None:
+        """Persiste atómicamente el par (user, model) en una sola transacción conservando orden."""
+        now = _now_iso()
+        with self._transaction():
+            self._conn.execute(
+                "INSERT INTO gemini_messages (role, text, model, created_at) VALUES (?, ?, ?, ?)",
+                ("user", user_text, "", now),
+            )
+            self._conn.execute(
+                "INSERT INTO gemini_messages (role, text, model, created_at) VALUES (?, ?, ?, ?)",
+                ("model", model_text, model, now),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM gemini_messages
+                WHERE id NOT IN (
+                    SELECT id FROM gemini_messages ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (max(10, int(max_messages)),),
+            )
 
     def list_gemini_messages(self, limit: int = 80) -> list[dict[str, Any]]:
         with self._lock:

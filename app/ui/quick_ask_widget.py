@@ -394,3 +394,16 @@ class QuickAskWidget(QWidget):
         if cb is not None:
             cb.setText(self._last_reply)
             self._on_toast("Respuesta copiada", f"{len(self._last_reply)} caracteres")
+
+    def cleanup(self) -> None:
+        """Desconecta señales de Gemini antes de destruir el widget."""
+        for sig, slot in (
+            (self.gemini.quick_response_ready, self.on_quick_response),
+            (self.gemini.quick_stream_chunk, self.on_quick_stream_chunk),
+            (self.gemini.quick_error_occurred, self.on_quick_error),
+            (self.gemini.model_changed, self._on_model_synced),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass

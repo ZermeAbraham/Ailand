@@ -178,8 +178,12 @@ class DiscordService(QObject):
             if new_id != old_id:
                 should_invalidate = True
         if client_secret is not None and client_secret.strip():
-            self.storage.set_setting("discord_client_secret_dpapi", dpapi_encrypt_b64(client_secret.strip()))
-            should_invalidate = True
+            enc_secret = dpapi_encrypt_b64(client_secret.strip(), description="AilandDiscordSecret")
+            if not enc_secret:
+                log.warning("Fallo cifrado DPAPI para Discord Client Secret; no se sobrescribió el secreto previo.")
+            else:
+                self.storage.set_setting("discord_client_secret_dpapi", enc_secret)
+                should_invalidate = True
         if target_guild_id is not None:
             self.storage.set_setting("discord_target_guild_id", target_guild_id.strip())
         if target_guild_name is not None:
@@ -259,9 +263,17 @@ class DiscordService(QObject):
         if self.storage.is_closed:
             return
         if access_token:
-            self.storage.set_setting("discord_access_token_dpapi", dpapi_encrypt_b64(access_token))
+            enc_acc = dpapi_encrypt_b64(access_token, description="AilandDiscordAccess")
+            if enc_acc:
+                self.storage.set_setting("discord_access_token_dpapi", enc_acc)
+            else:
+                log.warning("Fallo cifrado DPAPI para access token de Discord; se conservó el valor previo.")
         if refresh_token:
-            self.storage.set_setting("discord_refresh_token_dpapi", dpapi_encrypt_b64(refresh_token))
+            enc_ref = dpapi_encrypt_b64(refresh_token, description="AilandDiscordRefresh")
+            if enc_ref:
+                self.storage.set_setting("discord_refresh_token_dpapi", enc_ref)
+            else:
+                log.warning("Fallo cifrado DPAPI para refresh token de Discord; se conservó el valor previo.")
 
     def _safe_emit(self, sig, *args) -> None:
         if self._stop_event.is_set():

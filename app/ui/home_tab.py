@@ -648,6 +648,11 @@ class HomeTab(QWidget):
         self._clock_timer.stop()
         super().hideEvent(event)
 
+    def cleanup(self) -> None:
+        """Detiene el timer de reloj al destruir HomeTab."""
+        if hasattr(self, "_clock_timer") and self._clock_timer is not None:
+            self._clock_timer.stop()
+
     def eventFilter(self, obj, event) -> bool:
         if (
             self._on_focus_media_app is not None

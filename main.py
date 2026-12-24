@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import shutil
 import sys
@@ -52,7 +53,12 @@ def _setup_logging() -> logging.Logger:
     logger.setLevel(logging.INFO)
     if not logger.handlers:
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        fh = RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=2 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
         fh.setFormatter(fmt)
         logger.addHandler(fh)
         if sys.stdout is not None:
@@ -463,6 +469,16 @@ def main() -> int:
             and not storage.get_setting("onboarding_done", False)
         ):
             QTimer.singleShot(350, island, _open_onboarding)
+
+        def _prune_caches_deferred() -> None:
+            if island is None or getattr(island, "_shutdown_done", False) or storage.is_closed:
+                return
+            try:
+                storage.prune_stale_caches()
+            except Exception as exc:
+                log.debug("Poda periódica de cachés omitida: %s", exc)
+
+        QTimer.singleShot(15000, island, _prune_caches_deferred)
 
         log.info("Ailand v%s iniciado correctamente.", APP_VERSION)
         exit_code = app.exec()

@@ -7,12 +7,13 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import QObject, Signal
 
-from app.crypto import dpapi_decrypt_b64, dpapi_encrypt_b64
+from app.crypto import dpapi_decrypt_result, dpapi_encrypt_b64
 from app.http_client import HttpClientError, http_get_json, http_post_json, http_post_sse
 from app.storage import StorageManager
 
@@ -114,6 +115,11 @@ class GeminiService(QObject):
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._generation_id = 0
+        self._req_seq = 0
+        self._active_requests: dict[int, tuple[bool, threading.Event]] = {}  # req_id -> (quick_mode, cancel_ev)
+        self._main_queue: deque[tuple] = deque()
+        self._main_worker_running = False
+        self._main_worker_thread: Optional[threading.Thread] = None
         rows = self.storage.list_gemini_messages(limit=80)
         self.history: list[dict[str, str]] = [
             {
@@ -124,6 +130,8 @@ class GeminiService(QObject):
             for r in rows
             if str(r.get("text", "")).strip()
         ]
+        # Contexto efímero aislado para Consulta Rápida (nunca contamina el chat principal ni SQLite).
+        self.quick_history: list[dict[str, str]] = []
         self._discovered_models: list[tuple[str, str, str]] = []
         self._models_refreshed_once = False
         self._models_refreshing = False
@@ -132,6 +140,27 @@ class GeminiService(QObject):
         self._stop_event.set()
         with self._lock:
             self._generation_id += 1
+            self._main_queue.clear()
+            for _qm, ev in self._active_requests.values():
+                ev.set()
+            self._active_requests.clear()
+            wt = self._main_worker_thread
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=0.5)
+
+    def _next_request_id(self) -> int:
+        with self._lock:
+            self._req_seq += 1
+            return self._req_seq
+
+    def cancel_request(self, request_id: int) -> bool:
+        """Cancela únicamente una solicitud específica sin afectar otras consultas activas."""
+        with self._lock:
+            entry = self._active_requests.get(int(request_id))
+            if entry is None:
+                return False
+            entry[1].set()
+            return True
 
     def _safe_emit(self, sig, *args) -> None:
         if self._stop_event.is_set():
@@ -166,27 +195,30 @@ class GeminiService(QObject):
     def get_api_key(self) -> str:
         enc = str(self.storage.get_setting("gemini_api_key_dpapi", "") or "").strip()
         if enc:
-            dec = dpapi_decrypt_b64(enc).strip()
-            if dec:
-                return dec
+            res = dpapi_decrypt_result(enc)
+            if res.ok and res.value.strip():
+                return res.value.strip()
+            if not res.ok:
+                log.warning("No se pudo descifrar la clave DPAPI de Gemini (%s).", res.error)
         legacy = str(self.storage.get_setting("gemini_api_key", "") or "").strip()
         if legacy:
             self.set_api_key(legacy)
             return legacy
         return (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
 
-    def set_api_key(self, key: str) -> None:
+    def set_api_key(self, key: str) -> bool:
         clean = (key or "").strip()
         if not clean:
             self.storage.set_setting("gemini_api_key_dpapi", "")
             self.storage.set_setting("gemini_api_key", "")
-            return
+            return True
         enc = dpapi_encrypt_b64(clean, description="AilandGeminiKey")
         if not enc:
-            log.warning("No se pudo cifrar la clave de Gemini con DPAPI.")
-            return
+            log.warning("No se pudo cifrar la clave de Gemini con DPAPI; se conservó el valor previo.")
+            return False
         self.storage.set_setting("gemini_api_key_dpapi", enc)
         self.storage.set_setting("gemini_api_key", "")
+        return True
 
     def get_model(self) -> str:
         raw = str(self.storage.get_setting("gemini_model", self.DEFAULT_MODEL) or "")
@@ -333,8 +365,19 @@ class GeminiService(QObject):
     def clear_history(self) -> None:
         with self._lock:
             self._generation_id += 1
+            self._main_queue.clear()
+            for is_quick, ev in list(self._active_requests.values()):
+                if not is_quick:
+                    ev.set()
             self.history.clear()
         self.storage.clear_gemini_messages()
+
+    def clear_quick_history(self) -> None:
+        with self._lock:
+            for is_quick, ev in list(self._active_requests.values()):
+                if is_quick:
+                    ev.set()
+            self.quick_history.clear()
 
     def ask(
         self,
@@ -342,12 +385,12 @@ class GeminiService(QObject):
         image_path: str = "",
         system_context: str = "",
         quick_mode: bool = False,
-    ) -> None:
+    ) -> int:
         if self._stop_event.is_set():
-            return
+            return 0
         clean = prompt.strip()
         if not clean:
-            return
+            return 0
         api_key = self.get_api_key()
         if not api_key:
             msg = "Configura tu API Key de Google AI Studio en Configuración → Integraciones."
@@ -355,22 +398,91 @@ class GeminiService(QObject):
                 self.quick_error_occurred.emit(msg)
             else:
                 self.error_occurred.emit(msg)
-            return
+            return 0
 
         model = self.get_model()
+        cancel_ev = threading.Event()
         with self._lock:
+            self._req_seq += 1
+            req_id = self._req_seq
             gen_id = self._generation_id
-            history_snapshot = list(self.history)
-            self.history.append({"role": "user", "text": clean})
+            self._active_requests[req_id] = (bool(quick_mode), cancel_ev)
 
-        threading.Thread(
-            target=self._ask_worker,
-            args=(gen_id, api_key, model, history_snapshot, clean, image_path, system_context, quick_mode),
-            daemon=True,
-        ).start()
+            if quick_mode:
+                quick_snapshot = list(self.quick_history[-6:])
+                threading.Thread(
+                    target=self._ask_worker,
+                    args=(
+                        req_id,
+                        gen_id,
+                        api_key,
+                        model,
+                        quick_snapshot,
+                        clean,
+                        image_path,
+                        system_context,
+                        True,
+                        cancel_ev,
+                    ),
+                    name=f"ailand-gemini-quick-{req_id}",
+                    daemon=True,
+                ).start()
+                return req_id
 
-    def ask_quick(self, prompt: str, system_context: str = "") -> None:
-        self.ask(prompt, image_path="", system_context=system_context, quick_mode=True)
+            # Chat principal serializado en cola FIFO para preservar orden lógico en historial y SQLite.
+            self._main_queue.append(
+                (req_id, gen_id, api_key, model, clean, image_path, system_context, cancel_ev)
+            )
+            spawn_worker = not self._main_worker_running
+            if spawn_worker:
+                self._main_worker_running = True
+
+        if spawn_worker:
+            t = threading.Thread(
+                target=self._main_chat_worker_loop,
+                name="ailand-gemini-chat",
+                daemon=True,
+            )
+            with self._lock:
+                self._main_worker_thread = t
+            t.start()
+        return req_id
+
+    def _main_chat_worker_loop(self) -> None:
+        try:
+            while not self._stop_event.is_set():
+                with self._lock:
+                    if not self._main_queue:
+                        self._main_worker_running = False
+                        self._main_worker_thread = None
+                        return
+                    req_id, gen_id, api_key, model, clean, image_path, system_context, cancel_ev = (
+                        self._main_queue.popleft()
+                    )
+                    if cancel_ev.is_set() or gen_id != self._generation_id or self._stop_event.is_set():
+                        self._active_requests.pop(req_id, None)
+                        continue
+                    history_snapshot = list(self.history)
+                    self.history.append({"role": "user", "text": clean, "_req_id": str(req_id)})
+                self._ask_worker(
+                    req_id,
+                    gen_id,
+                    api_key,
+                    model,
+                    history_snapshot,
+                    clean,
+                    image_path,
+                    system_context,
+                    False,
+                    cancel_ev,
+                )
+        finally:
+            with self._lock:
+                self._main_worker_running = False
+                self._main_worker_thread = None
+
+    def ask_quick(self, prompt: str, system_context: str = "") -> int:
+        return self.ask(prompt, image_path="", system_context=system_context, quick_mode=True)
 
     def _emit_error(self, message: str, quick_mode: bool) -> None:
         self._safe_emit(
@@ -411,6 +523,20 @@ class GeminiService(QObject):
                     return data
             raise
 
+    def _is_cancelled(
+        self,
+        gen_id: int,
+        quick_mode: bool,
+        cancel_event: Optional[threading.Event],
+    ) -> bool:
+        if self._stop_event.is_set():
+            return True
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if not quick_mode and gen_id != self._generation_id:
+            return True
+        return False
+
     def _stream_generate_content(
         self,
         api_key: str,
@@ -419,6 +545,8 @@ class GeminiService(QObject):
         timeout: float,
         gen_id: int,
         quick_mode: bool,
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> str:
         clean = self._normalize_model_id(model)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean}:streamGenerateContent?alt=sse"
@@ -433,10 +561,10 @@ class GeminiService(QObject):
                 req_payload,
                 headers=headers,
                 timeout=timeout,
-                should_stop=lambda: self._stop_event.is_set() or gen_id != self._generation_id,
+                should_stop=lambda: self._is_cancelled(gen_id, quick_mode, cancel_event),
             ):
                 with self._lock:
-                    if self._stop_event.is_set() or gen_id != self._generation_id:
+                    if self._is_cancelled(gen_id, quick_mode, cancel_event):
                         return ""
                 candidates = chunk.get("candidates") or []
                 if not candidates:
@@ -460,7 +588,7 @@ class GeminiService(QObject):
                             clean,
                         )
             with self._lock:
-                if self._stop_event.is_set() or gen_id != self._generation_id:
+                if self._is_cancelled(gen_id, quick_mode, cancel_event):
                     return ""
             return "".join(acc_parts).strip()
 
@@ -478,7 +606,7 @@ class GeminiService(QObject):
 
         if not reply:
             with self._lock:
-                if gen_id != self._generation_id:
+                if self._is_cancelled(gen_id, quick_mode, cancel_event):
                     return ""
             data = self._post_generate_content(api_key, clean, payload, timeout=timeout)
             candidates = data.get("candidates") or []
@@ -546,11 +674,20 @@ class GeminiService(QObject):
                 return mid
         return None
 
-    def _rollback_failed_user_turn(self, gen_id: int, prompt: str) -> None:
+    def _rollback_failed_user_turn(self, req_id: int, prompt: str, quick_mode: bool = False) -> None:
+        if quick_mode:
+            return
+        req_tag = str(req_id)
         with self._lock:
+            for idx in range(len(self.history) - 1, -1, -1):
+                entry = self.history[idx]
+                if entry.get("_req_id") == req_tag and entry.get("role") == "user":
+                    del self.history[idx]
+                    return
+            # Fallback defensivo si la entrada no tiene etiqueta _req_id (pruebas legacy)
             if (
-                gen_id == self._generation_id
-                and self.history
+                self.history
+                and "_req_id" not in self.history[-1]
                 and self.history[-1].get("role") == "user"
                 and self.history[-1].get("text") == prompt
             ):
@@ -558,6 +695,7 @@ class GeminiService(QObject):
 
     def _ask_worker(
         self,
+        req_id: int,
         gen_id: int,
         api_key: str,
         model: str,
@@ -566,6 +704,7 @@ class GeminiService(QObject):
         image_path: str,
         system_context: str,
         quick_mode: bool,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         if quick_mode:
             sys_inst = (
@@ -593,9 +732,18 @@ class GeminiService(QObject):
         try:
             try:
                 reply = self._stream_generate_content(
-                    api_key, active_model, payload, timeout, gen_id, quick_mode
+                    api_key,
+                    active_model,
+                    payload,
+                    timeout,
+                    gen_id,
+                    quick_mode,
+                    cancel_event=cancel_event,
                 )
             except HttpClientError as first_exc:
+                if self._is_cancelled(gen_id, quick_mode, cancel_event):
+                    self._rollback_failed_user_turn(req_id, prompt, quick_mode=quick_mode)
+                    return
                 if not self._should_fallback_model(first_exc):
                     raise
                 fallback_model = self._discover_fallback_model(api_key, active_model)
@@ -611,7 +759,13 @@ class GeminiService(QObject):
                     quick_mode=quick_mode,
                 )
                 reply = self._stream_generate_content(
-                    api_key, fallback_model, fb_payload, timeout, gen_id, quick_mode
+                    api_key,
+                    fallback_model,
+                    fb_payload,
+                    timeout,
+                    gen_id,
+                    quick_mode,
+                    cancel_event=cancel_event,
                 )
                 active_model = fallback_model
                 if not self._stop_event.is_set() and not self.storage.is_closed:
@@ -622,33 +776,54 @@ class GeminiService(QObject):
                 self._safe_emit(self.model_changed, fallback_model)
 
             with self._lock:
-                if self._stop_event.is_set() or gen_id != self._generation_id:
-                    return
+                if self._is_cancelled(gen_id, quick_mode, cancel_event):
+                    cancelled = True
+                else:
+                    cancelled = False
+            if cancelled:
+                self._rollback_failed_user_turn(req_id, prompt, quick_mode=quick_mode)
+                return
 
             if not reply:
-                self._rollback_failed_user_turn(gen_id, prompt)
+                self._rollback_failed_user_turn(req_id, prompt, quick_mode=quick_mode)
                 self._emit_error("Respuesta vacía de Gemini.", quick_mode)
                 return
 
-            with self._lock:
-                if self._stop_event.is_set() or gen_id != self._generation_id:
-                    return
-                self.history.append({"role": "model", "text": reply, "model": active_model})
-            if not self._stop_event.is_set() and not self.storage.is_closed:
-                try:
-                    self.storage.add_gemini_message("user", prompt)
-                    self.storage.add_gemini_message("model", reply, active_model)
-                except Exception as exc:
-                    log.debug("No se pudo persistir mensaje Gemini: %s", exc)
+            if quick_mode:
+                with self._lock:
+                    if self._is_cancelled(gen_id, True, cancel_event):
+                        return
+                    self.quick_history.append({"role": "user", "text": prompt})
+                    self.quick_history.append({"role": "model", "text": reply, "model": active_model})
+                    if len(self.quick_history) > 10:
+                        self.quick_history = self.quick_history[-10:]
+            else:
+                with self._lock:
+                    if self._is_cancelled(gen_id, False, cancel_event):
+                        return
+                    # Retirar etiqueta interna _req_id y añadir respuesta preservando orden lógico.
+                    for entry in self.history:
+                        if entry.get("_req_id") == str(req_id):
+                            entry.pop("_req_id", None)
+                    self.history.append({"role": "model", "text": reply, "model": active_model})
+                if not self._stop_event.is_set() and not self.storage.is_closed:
+                    try:
+                        if hasattr(self.storage, "add_gemini_turn"):
+                            self.storage.add_gemini_turn(prompt, reply, active_model)
+                        else:
+                            self.storage.add_gemini_message("user", prompt)
+                            self.storage.add_gemini_message("model", reply, active_model)
+                    except Exception as exc:
+                        log.debug("No se pudo persistir mensaje Gemini: %s", exc)
             self._safe_emit(
                 self.quick_response_ready if quick_mode else self.response_ready,
                 reply,
                 active_model,
             )
         except HttpClientError as exc:
-            self._rollback_failed_user_turn(gen_id, prompt)
+            self._rollback_failed_user_turn(req_id, prompt, quick_mode=quick_mode)
             with self._lock:
-                if gen_id != self._generation_id:
+                if self._is_cancelled(gen_id, quick_mode, cancel_event):
                     return
             if exc.status_code == 0:
                 log.info("Error de red consultando Gemini API: %s", exc)
@@ -669,9 +844,12 @@ class GeminiService(QObject):
                     err_msg = f"HTTP {exc.status_code}"
                 self._emit_error(f"Error Gemini ({active_model}): {err_msg}", quick_mode)
         except Exception as exc:
-            self._rollback_failed_user_turn(gen_id, prompt)
+            self._rollback_failed_user_turn(req_id, prompt, quick_mode=quick_mode)
             log.warning("Error inesperado en GeminiService: %s", exc)
             with self._lock:
-                if gen_id != self._generation_id:
+                if self._is_cancelled(gen_id, quick_mode, cancel_event):
                     return
             self._emit_error(f"Error consultando Gemini: {exc}", quick_mode)
+        finally:
+            with self._lock:
+                self._active_requests.pop(req_id, None)

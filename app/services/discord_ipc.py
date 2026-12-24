@@ -398,8 +398,12 @@ def minimize_discord_windows() -> int:
     return minimized
 
 
-def close_discord_cleanly() -> bool:
-    """Envía WM_CLOSE en paralelo a ventanas Discord y sondea salida rápida (50 ms hasta 0.35 s)."""
+def close_discord_cleanly(
+    *,
+    allow_force_kill: bool = False,
+    graceful_timeout_sec: float = 1.5,
+) -> bool:
+    """Envía WM_CLOSE a ventanas Discord y solo usa TerminateProcess con autorización explícita."""
     pids = _find_discord_pids()
     if not pids:
         return False
@@ -416,12 +420,22 @@ def close_discord_cleanly() -> bool:
     except Exception:
         pass
 
+    deadline = time.monotonic() + max(0.05, float(graceful_timeout_sec))
     leftover: list[int] = []
-    for _ in range(7):
+    while True:
         leftover = _find_discord_pids()
         if not leftover:
             return True
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.05)
+
+    if not allow_force_kill:
+        log.info(
+            "Discord no cerró tras WM_CLOSE (%.2fs); se omite TerminateProcess sin autorización explícita.",
+            graceful_timeout_sec,
+        )
+        return False
 
     for pid in leftover:
         h_proc = _kernel32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE

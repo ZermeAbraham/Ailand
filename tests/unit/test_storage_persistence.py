@@ -169,6 +169,111 @@ class StoragePersistenceUnitTests(unittest.TestCase):
         self.assertEqual(dpapi_decrypt_b64("!!!not-base64!!!"), "")
         self.assertEqual(dpapi_decrypt_b64("YWJjZA=="), "")
 
+    def test_migration_v1_to_v2_creates_backup_and_preserves_data(self) -> None:
+        db = self.tmp / "v1.db"
+        conn = sqlite3.connect(str(db))
+        conn.executescript(
+            """
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO settings(key, value) VALUES ('keep_me', '"yes"');
+            CREATE TABLE calendar_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT, title TEXT NOT NULL,
+                start_iso TEXT NOT NULL, end_iso TEXT NOT NULL, location TEXT DEFAULT '',
+                description TEXT DEFAULT '', source TEXT NOT NULL DEFAULT 'local', all_day INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE gemini_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, text TEXT NOT NULL,
+                model TEXT DEFAULT '', created_at TEXT NOT NULL
+            );
+            CREATE TABLE lyrics_cache (
+                cache_key TEXT PRIMARY KEY, synced_lrc TEXT DEFAULT '', plain_lyrics TEXT DEFAULT '',
+                offset_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+            );
+            PRAGMA user_version = 1;
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        st = StorageManager(db)
+        try:
+            self.assertEqual(st.get_schema_version(), 2)
+            self.assertEqual(st.get_setting("keep_me"), "yes")
+            self.assertTrue((self.tmp / "v1.db.bak.v1").is_file())
+            idx_rows = st._conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            idx_names = {r[0] for r in idx_rows}
+            self.assertIn("idx_calendar_range", idx_names)
+            self.assertIn("idx_gemini_created", idx_names)
+            self.assertIn("idx_lyrics_updated", idx_names)
+        finally:
+            st.close()
+
+    def test_higher_schema_version_raises_without_modifying_data(self) -> None:
+        from app.storage import SchemaVersionError
+
+        db = self.tmp / "future.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+        conn.execute("INSERT INTO settings(key, value) VALUES ('future_k', '\"keep\"');")
+        conn.execute("PRAGMA user_version = 99;")
+        conn.commit()
+        conn.close()
+
+        with self.assertRaises(SchemaVersionError):
+            StorageManager(db)
+
+        check_conn = sqlite3.connect(str(db))
+        try:
+            self.assertEqual(int(check_conn.execute("PRAGMA user_version;").fetchone()[0]), 99)
+            val = check_conn.execute("SELECT value FROM settings WHERE key='future_k'").fetchone()[0]
+            self.assertEqual(val, '"keep"')
+        finally:
+            check_conn.close()
+
+    def test_corrupt_db_recovery_from_backup(self) -> None:
+        db = self.tmp / "rec.db"
+        st = StorageManager(db)
+        st.set_setting("recovered_key", "from_backup")
+        st.create_backup(db.with_name(f"{db.name}.bak.manual"))
+        st.close()
+
+        # Corromper archivo principal
+        db.write_bytes(b"THIS IS NOT A VALID SQLITE DATABASE" * 20)
+        st2 = StorageManager(db)
+        try:
+            self.assertEqual(st2.check_integrity(), (True, "ok"))
+            self.assertEqual(st2.get_setting("recovered_key"), "from_backup")
+            self.assertTrue(list(self.tmp.glob("rec.db.corrupt.*")))
+        finally:
+            st2.close()
+
+    def test_prune_stale_caches_preserves_user_data(self) -> None:
+        st = StorageManager(self.tmp / "prune.db")
+        try:
+            st.add_todo("Keep todo", "alta")
+            st.set_setting("user_pref", True)
+            st.add_local_event("Local viejo", "2020-01-01T10:00:00+00:00", "2020-01-01T11:00:00+00:00", source="local")
+            st.add_local_event("ICS viejo", "2020-01-01T10:00:00+00:00", "2020-01-01T11:00:00+00:00", source="ics")
+            for i in range(15):
+                st._conn.execute(
+                    "INSERT INTO lyrics_cache(cache_key, synced_lrc, plain_lyrics, offset_ms, updated_at) VALUES (?, '', '', 0, ?)",
+                    (f"k_{i}", f"2026-12-{i + 1:02d}T00:00:00+00:00"),
+                )
+            st._conn.execute(
+                "INSERT INTO weather_cache(cache_key, payload_json, updated_at) VALUES ('old', '{}', '2020-01-01T00:00:00+00:00')"
+            )
+            st._conn.commit()
+            removed = st.prune_stale_caches(max_lyrics=10, max_weather_age_days=7, max_past_events_days=30)
+            self.assertEqual(removed["lyrics"], 5)
+            self.assertEqual(removed["weather"], 1)
+            self.assertEqual(removed["events"], 1)
+            self.assertEqual(st.todo_counts(), (0, 1))
+            self.assertTrue(st.get_setting("user_pref"))
+            self.assertEqual(len(st.list_events()), 1)
+            self.assertEqual(st.list_events()[0]["source"], "local")
+        finally:
+            st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

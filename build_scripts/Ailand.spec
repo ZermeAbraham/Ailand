@@ -55,6 +55,7 @@ hidden_imports = sorted(
             "app.ui.controllers.hub_factory",
             "app.ui.controllers.island_layout",
             "app.ui.controllers.otp_controller",
+            "app.ui.controllers.updater_controller",
             "app.ui.controllers.media_aura_controller",
             "app.ui.controllers.morph_renderer",
             "app.version",

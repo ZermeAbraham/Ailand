@@ -6,6 +6,7 @@ import ctypes
 import gc
 import os
 import sys
+import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -19,6 +20,10 @@ class ProcessMetrics:
     ram_mb: float
     private_mb: float
     cpu_percent: float
+    handle_count: int = 0
+    gdi_objects: int = 0
+    user_objects: int = 0
+    thread_count: int = 0
 
 
 class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -58,11 +63,21 @@ class ProcessTelemetry:
 
     def _read_cpu_seconds(self) -> float:
         try:
-            ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+            k32.GetCurrentProcess.argtypes = []
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.GetProcessTimes.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_FILETIME),
+                ctypes.POINTER(_FILETIME),
+                ctypes.POINTER(_FILETIME),
+                ctypes.POINTER(_FILETIME),
+            ]
+            k32.GetProcessTimes.restype = wintypes.BOOL
+            handle = k32.GetCurrentProcess()
             creation, exit_t, kernel_t, user_t = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
-            ok = ctypes.windll.kernel32.GetProcessTimes(
-                wintypes.HANDLE(handle),
+            ok = k32.GetProcessTimes(
+                handle,
                 ctypes.byref(creation),
                 ctypes.byref(exit_t),
                 ctypes.byref(kernel_t),
@@ -77,17 +92,37 @@ class ProcessTelemetry:
     def sample(self) -> ProcessMetrics:
         ram_mb = 0.0
         priv_mb = 0.0
+        handle_count = 0
+        gdi_objects = 0
+        user_objects = 0
         try:
-            ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+            k32.GetCurrentProcess.argtypes = []
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            handle = k32.GetCurrentProcess()
             pmc = _PROCESS_MEMORY_COUNTERS_EX()
             pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS_EX)
-            fn = getattr(ctypes.windll.kernel32, "K32GetProcessMemoryInfo", None)
+            fn = getattr(k32, "K32GetProcessMemoryInfo", None)
             if fn is None:
-                fn = ctypes.windll.psapi.GetProcessMemoryInfo
-            if fn(wintypes.HANDLE(handle), ctypes.byref(pmc), pmc.cb):
+                psapi = ctypes.WinDLL("psapi", use_last_error=False)
+                fn = psapi.GetProcessMemoryInfo
+            fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS_EX), wintypes.DWORD]
+            fn.restype = wintypes.BOOL
+            if fn(handle, ctypes.byref(pmc), pmc.cb):
                 ram_mb = pmc.WorkingSetSize / (1024.0 * 1024.0)
                 priv_mb = pmc.PrivateUsage / (1024.0 * 1024.0)
+
+            hc = wintypes.DWORD(0)
+            k32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetProcessHandleCount.restype = wintypes.BOOL
+            if k32.GetProcessHandleCount(handle, ctypes.byref(hc)):
+                handle_count = int(hc.value)
+
+            u32 = ctypes.WinDLL("user32", use_last_error=False)
+            u32.GetGuiResources.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            u32.GetGuiResources.restype = wintypes.DWORD
+            gdi_objects = int(u32.GetGuiResources(handle, 0))  # GR_GDIOBJECTS
+            user_objects = int(u32.GetGuiResources(handle, 1))  # GR_USEROBJECTS
         except Exception:
             pass
 
@@ -105,11 +140,15 @@ class ProcessTelemetry:
             ram_mb=round(ram_mb, 1),
             private_mb=round(priv_mb, 1),
             cpu_percent=round(cpu_pct, 2),
+            handle_count=handle_count,
+            gdi_objects=gdi_objects,
+            user_objects=user_objects,
+            thread_count=threading.active_count(),
         )
 
     @staticmethod
-    def trim_memory() -> None:
-        """Recolecta basura Python, compacta el heap C/Win32 y libera páginas inactivas."""
+    def trim_memory(aggressive: bool = False) -> None:
+        """Libera referencias Python y caché Qt; solo compacta Working Set OS si aggressive=True."""
         try:
             gc.collect()
             try:
@@ -118,6 +157,8 @@ class ProcessTelemetry:
                 QPixmapCache.clear()
             except Exception:
                 pass
+            if not aggressive:
+                return
             try:
                 from app.icons import draw_icon_pixmap
 
@@ -128,21 +169,26 @@ class ProcessTelemetry:
                 ctypes.CDLL("ucrtbase")._heapmin()
             except Exception:
                 pass
-            k32 = ctypes.windll.kernel32
+            k32 = ctypes.WinDLL("kernel32", use_last_error=False)
             try:
+                k32.GetProcessHeap.argtypes = []
                 k32.GetProcessHeap.restype = wintypes.HANDLE
                 k32.HeapCompact.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                k32.HeapCompact.restype = ctypes.c_size_t
                 heap = k32.GetProcessHeap()
                 if heap:
                     k32.HeapCompact(heap, 0)
             except Exception:
                 pass
+            k32.GetCurrentProcess.argtypes = []
             k32.GetCurrentProcess.restype = wintypes.HANDLE
             handle = k32.GetCurrentProcess()
             fn = getattr(k32, "K32EmptyWorkingSet", None)
             if fn is None:
-                fn = ctypes.windll.psapi.EmptyWorkingSet
-            fn(wintypes.HANDLE(handle))
+                fn = ctypes.WinDLL("psapi", use_last_error=False).EmptyWorkingSet
+            fn.argtypes = [wintypes.HANDLE]
+            fn.restype = wintypes.BOOL
+            fn(handle)
             try:
                 k32.SetProcessWorkingSetSize.argtypes = [
                     wintypes.HANDLE,
@@ -151,7 +197,7 @@ class ProcessTelemetry:
                 ]
                 k32.SetProcessWorkingSetSize.restype = wintypes.BOOL
                 k32.SetProcessWorkingSetSize(
-                    wintypes.HANDLE(handle),
+                    handle,
                     ctypes.c_size_t(-1),
                     ctypes.c_size_t(-1),
                 )

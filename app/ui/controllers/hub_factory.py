@@ -228,6 +228,15 @@ class HubFactory:
             except (RuntimeError, TypeError):
                 pass
         w._hub_container.hide()
+        if w.nav_capsule is not None:
+            try:
+                w.nav_capsule.removeEventFilter(w)
+            except (RuntimeError, TypeError):
+                pass
+        if w.home_tab is not None and hasattr(w.home_tab, "cleanup"):
+            w.home_tab.cleanup()
+        if w.pomodoro_tab is not None and hasattr(w.pomodoro_tab, "cleanup"):
+            w.pomodoro_tab.cleanup()
         w._hub_container.setParent(None)
         w._hub_container.deleteLater()
         w._hub_container = None
@@ -294,6 +303,13 @@ class HubFactory:
         w = self._win
         if w._minimal_hub is None:
             return
+        try:
+            if hasattr(w._minimal_hub, "nav_capsule"):
+                w._minimal_hub.nav_capsule.removeEventFilter(w)
+        except (RuntimeError, TypeError):
+            pass
+        if hasattr(w._minimal_hub, "cleanup"):
+            w._minimal_hub.cleanup()
         w._minimal_hub.hide()
         w._minimal_hub.setParent(None)
         w._minimal_hub.deleteLater()
@@ -324,17 +340,12 @@ class HubFactory:
         qa = w._quick_ask_widget
         if qa is None or (not force and getattr(qa, "_is_loading", False)):
             return
-        for sig, slot in (
-            (w.gemini.quick_response_ready, qa.on_quick_response),
-            (w.gemini.quick_stream_chunk, qa.on_quick_stream_chunk),
-            (w.gemini.quick_error_occurred, qa.on_quick_error),
-            (w.gemini.model_changed, qa._on_model_synced),
-            (qa.height_changed, w._on_quick_ask_height_changed),
-        ):
-            try:
-                sig.disconnect(slot)
-            except (RuntimeError, TypeError):
-                pass
+        if hasattr(qa, "cleanup"):
+            qa.cleanup()
+        try:
+            qa.height_changed.disconnect(w._on_quick_ask_height_changed)
+        except (RuntimeError, TypeError):
+            pass
         qa.hide()
         qa.setParent(None)
         qa.deleteLater()

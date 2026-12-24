@@ -222,3 +222,8 @@ class PomodoroTab(QWidget):
         self.ring.set_state(rem_sec, total_sec, PomodoroService.MODE_LABELS.get(mode, "Enfoque"))
         self.btn_toggle.setText("Pausar" if is_running else "Iniciar")
         self.sessions_lbl.setText(f"Sesiones completadas: {self.pomo.sessions_today}")
+
+    def cleanup(self) -> None:
+        """Limpia estado visual al destruir PomodoroTab."""
+        if hasattr(self, "ring") and self.ring is not None:
+            self.ring.update()

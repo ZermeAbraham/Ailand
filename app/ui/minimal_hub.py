@@ -1582,3 +1582,22 @@ class MinimalHubWidget(QWidget):
             hl.addWidget(b_del)
             self.t_lay.insertWidget(ins, row)
             ins += 1
+
+    def cleanup(self) -> None:
+        """Detiene animaciones/timers internos del overlay antes de destruir MinimalHubWidget."""
+        overlay = getattr(self, "_drop_overlay", None)
+        if overlay is not None:
+            for attr in ("_timer", "_burst_anim"):
+                obj = getattr(overlay, attr, None)
+                if obj is not None:
+                    try:
+                        obj.stop()
+                    except Exception:
+                        pass
+        for attr in ("_clock_timer", "_aura_timer"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.stop()
+                except Exception:
+                    pass

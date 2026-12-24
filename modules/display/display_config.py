@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import re
 import struct
 from ctypes import wintypes
 from typing import Optional
 
 from app.services.win32_common import LUID as _LUID
+
+log = logging.getLogger("ailand.display_config")
 
 _QDC_ALL_PATHS = 0x00000001
 _QDC_ONLY_ACTIVE_PATHS = 0x00000002
@@ -445,16 +448,78 @@ def _ensure_primary_monitor(primary_mon: dict[str, object]) -> int:
     )
 
 
+def snapshot_active_topology() -> Optional[dict]:
+    """Captura una instantánea reversible de la topología y modos activos antes de cambiar pantallas."""
+    ok, act_paths, act_modes, _rc = _query_config(_QDC_ONLY_ACTIVE_PATHS)
+    if not ok or not act_paths:
+        return None
+    paths_copy: list[bytes] = [bytes(p) for p in act_paths]
+    modes_copy: list[bytes] = [bytes(m) for m in act_modes]
+    return {
+        "paths": paths_copy,
+        "modes": modes_copy,
+    }
+
+
+def restore_topology_snapshot(snapshot: Optional[dict]) -> tuple[bool, int, str]:
+    """Restaura una instantánea previa de DisplayConfig si un cambio de topología falla o deja 0 pantallas."""
+    if not snapshot or not isinstance(snapshot, dict):
+        return False, 87, "Snapshot de topología vacío."
+    raw_paths = list(snapshot.get("paths") or [])
+    raw_modes = list(snapshot.get("modes") or [])
+    if not raw_paths:
+        return False, 87, "Snapshot sin rutas activas."
+    try:
+        p_arr = (_DISPLAYCONFIG_PATH_INFO * len(raw_paths))()
+        for i, buf in enumerate(raw_paths):
+            p_arr[i] = _DISPLAYCONFIG_PATH_INFO.from_buffer_copy(buf)
+        m_arr = None
+        m_cnt = 0
+        if raw_modes:
+            m_arr = (_DISPLAYCONFIG_MODE_INFO * len(raw_modes))()
+            for i, buf in enumerate(raw_modes):
+                m_arr[i] = _DISPLAYCONFIG_MODE_INFO.from_buffer_copy(buf)
+            m_cnt = len(raw_modes)
+    except Exception as exc:
+        return False, 87, f"Snapshot inválido: {exc}"
+
+    rc = int(
+        _user32.SetDisplayConfig(
+            len(raw_paths),
+            p_arr,
+            m_cnt,
+            m_arr,
+            _SDC_APPLY | _SDC_USE_SUPPLIED_DISPLAY_CONFIG | _SDC_ALLOW_CHANGES | _SDC_SAVE_TO_DATABASE,
+        )
+    )
+    if rc == 0:
+        return True, 0, "snapshot_restored"
+
+    rc_fb = int(
+        _user32.SetDisplayConfig(
+            len(raw_paths),
+            p_arr,
+            0,
+            None,
+            _SDC_APPLY | _SDC_TOPOLOGY_SUPPLIED | _SDC_ALLOW_PATH_ORDER_CHANGES,
+        )
+    )
+    if rc_fb == 0:
+        return True, 0, "snapshot_restored_topology"
+    return False, rc_fb, f"No se pudo restaurar snapshot DisplayConfig (rc={rc}, fb={rc_fb})"
+
+
 def _apply_display_topology(
     saved_monitors: list[dict[str, object]],
     force: bool = False,
 ) -> tuple[bool, int, str]:
-    """Aplica topología mediante cascada de 3 intentos sobre Win32 DisplayConfig."""
+    """Aplica topología mediante cascada de 3 intentos con snapshot previo y rollback de seguridad."""
     if not saved_monitors:
         return False, 2, "Perfil sin monitores configurados."
     if not force and _is_topology_already_active(saved_monitors):
         return True, 0, "already_active"
 
+    prev_snapshot = snapshot_active_topology()
     ok_all, all_paths, _all_modes, rc_q = _query_config(_QDC_ALL_PATHS)
     if not ok_all:
         return False, rc_q, f"QueryDisplayConfig(QDC_ALL_PATHS) falló (rc={rc_q})"
@@ -518,7 +583,13 @@ def _apply_display_topology(
     )
     if rc1 == 0:
         if len(chosen_paths) > 1:
-            _ensure_primary_monitor(primary_spec)
+            rc_prim = _ensure_primary_monitor(primary_spec)
+            if rc_prim != 0:
+                log.warning("No se pudo fijar monitor principal tras topology_supplied (rc=%s).", rc_prim)
+                ok_check, act_after, _m_after, _ = _query_config(_QDC_ONLY_ACTIVE_PATHS)
+                if ok_check and not act_after and prev_snapshot is not None:
+                    log.warning("Topología quedó sin monitores activos; restaurando snapshot previo.")
+                    restore_topology_snapshot(prev_snapshot)
         return True, 0, "topology_supplied"
 
     src_paths = (_DISPLAYCONFIG_PATH_INFO * len(chosen_paths))()
@@ -582,6 +653,12 @@ def _apply_display_topology(
         if len(chosen_paths) > 1:
             _ensure_primary_monitor(primary_spec)
         return True, 0, "supplied_fallback"
+
+    if prev_snapshot is not None:
+        ok_check, act_after, _m_after, _ = _query_config(_QDC_ONLY_ACTIVE_PATHS)
+        if not ok_check or not act_after:
+            log.warning("SetDisplayConfig falló y alteró rutas activas; restaurando snapshot previo.")
+            restore_topology_snapshot(prev_snapshot)
 
     return False, rc3, f"SetDisplayConfig falló (rc1={rc1}, rc2={rc2}, rc3={rc3})"
 
