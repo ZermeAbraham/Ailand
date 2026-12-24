@@ -351,7 +351,7 @@ class UpdaterRecoveryIntegrationTests(unittest.TestCase):
         health_json = json.dumps({"update_id": update_id, "stage": "app_healthy", "version": "4.6.9"})
         helper_ps = upd_dir / "emit_health.ps1"
         helper_ps.write_text(
-            f"[System.IO.File]::WriteAllText('{upd._ps_q(health_file)}', '{upd._ps_q(health_json)}', [System.Text.UTF8Encoding]::new($false))\n"
+            f"[System.IO.File]::WriteAllText('{upd._ps_q(health_file)}', '{upd._ps_q(health_json)}', (New-Object System.Text.UTF8Encoding($false)))\n"
             "Start-Sleep -Milliseconds 600\n",
             encoding="utf-8-sig",
         )
@@ -383,7 +383,14 @@ class UpdaterRecoveryIntegrationTests(unittest.TestCase):
             text=True,
             timeout=30,
         )
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        err_log_path = upd_dir / "update_error.log"
+        err_detail = err_log_path.read_text(encoding="utf-8-sig", errors="replace") if err_log_path.exists() else ""
+        state_dbg = upd.read_update_state(upd_dir)
+        self.assertEqual(
+            r.returncode,
+            0,
+            f"stdout={r.stdout!r} stderr={r.stderr!r} err_log={err_detail!r} state={state_dbg!r}",
+        )
         self.assertTrue((int_dir / "new.dll").exists())
         self.assertFalse((upd_dir / "backup_prev").exists())
         self.assertFalse((upd_dir / upd.UPDATE_STATE_FILENAME).exists())
@@ -442,8 +449,66 @@ class UpdaterRecoveryIntegrationTests(unittest.TestCase):
         self.assertEqual((app_dir / "Ailand.exe").read_bytes(), old_pe.read_bytes())
         state = upd.read_update_state(upd_dir)
         self.assertIsNotNone(state)
-        self.assertEqual(state.get("phase"), "rolled_back")
-        self.assertTrue((upd_dir / "update_error.log").exists())
+        err_log_path = upd_dir / "update_error.log"
+        err_detail = err_log_path.read_text(encoding="utf-8-sig", errors="replace") if err_log_path.exists() else ""
+        self.assertEqual(
+            state.get("phase"),
+            "rolled_back",
+            f"state={state!r} err_log={err_detail!r} stdout={r.stdout!r} stderr={r.stderr!r}",
+        )
+        self.assertTrue(err_log_path.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Scripts PowerShell solo en Windows")
+    def test_ps1_sha256_works_with_polluted_psmodulepath(self) -> None:
+        app_dir = self.tmp / "psmod_app"
+        int_dir = app_dir / "_internal"
+        int_dir.mkdir(parents=True)
+        (app_dir / "Ailand.exe").write_bytes(b"MZ" + b"OLD")
+        (int_dir / "keep.dll").write_bytes(b"old")
+
+        upd_dir = self.tmp / "psmod_upd"
+        upd_dir.mkdir()
+        zip_path = upd_dir / "upd.zip"
+        zip_path.write_bytes(
+            _make_zip(
+                lambda zf: (
+                    zf.writestr("Ailand.exe", b"MZ" + b"NEW"),
+                    zf.writestr("_internal/keep.dll", b"new"),
+                )
+            )
+        )
+        ps_path = upd_dir / "run_psmod.ps1"
+        ps_path.write_text(
+            upd._build_zip_update_ps_script(
+                999999999,
+                zip_path,
+                app_dir / "Ailand.exe",
+                upd_dir,
+                relaunch=False,
+                expected_sha256=upd._compute_file_sha256(zip_path),
+                target_version="4.7.0",
+                previous_version="4.6.9",
+            ),
+            encoding="utf-8-sig",
+        )
+        polluted_env = dict(os.environ)
+        polluted_env["PSModulePath"] = str(self.tmp / "nonexistent_ps7_modules")
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=polluted_env,
+        )
+        err_log_path = upd_dir / "update_error.log"
+        err_detail = err_log_path.read_text(encoding="utf-8-sig", errors="replace") if err_log_path.exists() else ""
+        self.assertEqual(r.returncode, 0, f"stdout={r.stdout!r} stderr={r.stderr!r} err_log={err_detail!r}")
+        self.assertEqual((app_dir / "Ailand.exe").read_bytes(), b"MZ" + b"NEW")
+        self.assertEqual((int_dir / "keep.dll").read_bytes(), b"new")
+        # _clean_win_ps_env debe retirar PSModulePath sin importar mayúsculas/minúsculas
+        with mock.patch.dict(os.environ, {"PSModulePath": "C:\\pwsh\\Modules"}, clear=False):
+            cleaned = upd._clean_win_ps_env()
+            self.assertFalse(any(k.lower() == "psmodulepath" for k in cleaned))
 
     @unittest.skipUnless(os.name == "nt", "Lock Win32 solo en Windows")
     def test_copy_error_triggers_rollback(self) -> None:

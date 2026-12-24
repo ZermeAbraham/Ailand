@@ -752,8 +752,34 @@ def _ps_q(path: Path | str) -> str:
     return str(path).replace("'", "''")
 
 
+def _clean_win_ps_env() -> dict[str, str]:
+    """Devuelve copia de os.environ sin PSModulePath para evitar conflictos PS7 -> Windows PowerShell 5.1."""
+    return {k: v for k, v in os.environ.items() if k.lower() != "psmodulepath"}
+
+
 def _ps_common_helpers() -> str:
     return (
+        "function Get-FileSha256Hex([string]$filePath) {\n"
+        "  $stream = [System.IO.File]::OpenRead($filePath)\n"
+        "  $sha = [System.Security.Cryptography.SHA256]::Create()\n"
+        "  try {\n"
+        "    $hash = $sha.ComputeHash($stream)\n"
+        "    return [System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()\n"
+        "  } finally {\n"
+        "    $stream.Close()\n"
+        "    $stream.Dispose()\n"
+        "    $sha.Dispose()\n"
+        "  }\n"
+        "}\n"
+        "function Test-HealthConfirmed([string]$healthPath, [string]$expectedId) {\n"
+        "  if (-not (Test-Path -LiteralPath $healthPath)) { return $false }\n"
+        "  try {\n"
+        "    $hObj = Get-Content -LiteralPath $healthPath -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+        "    return ($hObj.update_id -eq $expectedId -and $hObj.stage -eq 'app_healthy')\n"
+        "  } catch {\n"
+        "    return $false\n"
+        "  }\n"
+        "}\n"
         "function Write-UpdateState([string]$statePath, [hashtable]$data) {\n"
         "  $data['updated_at'] = (Get-Date).ToUniversalTime().ToString('o')\n"
         "  $tmp = \"$statePath.tmp.$PID\"\n"
@@ -919,7 +945,7 @@ def _build_exe_update_ps_script(
         "  Start-Sleep -Milliseconds 300\n"
         "  if (-not (Test-Path -LiteralPath $src)) { throw \"Archivo de actualización ausente: $src\" }\n"
         "  if ($expectedSha) {\n"
-        "    $actualSha = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()\n"
+        "    $actualSha = Get-FileSha256Hex $src\n"
         "    if ($actualSha -ne $expectedSha) { throw 'SHA-256 no coincide antes de aplicar EXE' }\n"
         "  }\n"
         "  if ($checkPeMagic -and -not (Test-IsPeMz $src)) { throw 'El ejecutable descargado no tiene cabecera PE válida (MZ)' }\n"
@@ -944,23 +970,26 @@ def _build_exe_update_ps_script(
         "    if ($doSupervise) {\n"
         "      $deadline = (Get-Date).AddSeconds($healthTimeoutSec)\n"
         "      while ((Get-Date) -lt $deadline) {\n"
-        "        if (Test-Path -LiteralPath $healthFile) {\n"
-        "          try {\n"
-        "            $hObj = Get-Content -LiteralPath $healthFile -Raw -Encoding UTF8 | ConvertFrom-Json\n"
-        "            if ($hObj.update_id -eq $updateId -and $hObj.stage -eq 'app_healthy') {\n"
-        "              $healthyConfirmed = $true\n"
-        "              break\n"
-        "            }\n"
-        "          } catch {}\n"
+        "        if (Test-HealthConfirmed $healthFile $updateId) {\n"
+        "          $healthyConfirmed = $true\n"
+        "          break\n"
         "        }\n"
         "        if ($proc -and $proc.HasExited) {\n"
+        "          if (Test-HealthConfirmed $healthFile $updateId) {\n"
+        "            $healthyConfirmed = $true\n"
+        "            break\n"
+        "          }\n"
         "          throw \"Nueva versión salió antes de confirmar salud (exit=$($proc.ExitCode))\"\n"
         "        }\n"
         "        Start-Sleep -Milliseconds 200\n"
         "      }\n"
         "      if (-not $healthyConfirmed) {\n"
-        "        if ($proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force } catch {} }\n"
-        "        throw \"Timeout ($healthTimeoutSec s) esperando handshake de salud\"\n"
+        "        if (Test-HealthConfirmed $healthFile $updateId) {\n"
+        "          $healthyConfirmed = $true\n"
+        "        } else {\n"
+        "          if ($proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force } catch {} }\n"
+        "          throw \"Timeout ($healthTimeoutSec s) esperando handshake de salud\"\n"
+        "        }\n"
         "      }\n"
         "    }\n"
         "  }\n"
@@ -1077,7 +1106,7 @@ def _build_zip_update_ps_script(
         "  Start-Sleep -Milliseconds 350\n"
         "  if (-not (Test-Path -LiteralPath $srcZip)) { throw \"Archivo ZIP de actualización ausente: $srcZip\" }\n"
         "  if ($expectedSha) {\n"
-        "    $actualSha = (Get-FileHash -LiteralPath $srcZip -Algorithm SHA256).Hash.ToLowerInvariant()\n"
+        "    $actualSha = Get-FileSha256Hex $srcZip\n"
         "    if ($actualSha -ne $expectedSha) { throw 'SHA-256 no coincide antes de extraer ZIP' }\n"
         "  }\n"
         "  Write-UpdateState $stateFile @{ update_id=$updateId; phase='staging'; target_version=$targetVersion; previous_version=$prevVersion; app_dir=$appDir; source_path=$srcZip; backup_dir=$backup }\n"
@@ -1170,23 +1199,26 @@ def _build_zip_update_ps_script(
         "    if ($doSupervise) {\n"
         "      $deadline = (Get-Date).AddSeconds($healthTimeoutSec)\n"
         "      while ((Get-Date) -lt $deadline) {\n"
-        "        if (Test-Path -LiteralPath $healthFile) {\n"
-        "          try {\n"
-        "            $hObj = Get-Content -LiteralPath $healthFile -Raw -Encoding UTF8 | ConvertFrom-Json\n"
-        "            if ($hObj.update_id -eq $updateId -and $hObj.stage -eq 'app_healthy') {\n"
-        "              $healthyConfirmed = $true\n"
-        "              break\n"
-        "            }\n"
-        "          } catch {}\n"
+        "        if (Test-HealthConfirmed $healthFile $updateId) {\n"
+        "          $healthyConfirmed = $true\n"
+        "          break\n"
         "        }\n"
         "        if ($proc -and $proc.HasExited) {\n"
+        "          if (Test-HealthConfirmed $healthFile $updateId) {\n"
+        "            $healthyConfirmed = $true\n"
+        "            break\n"
+        "          }\n"
         "          throw \"Nueva versión salió antes de confirmar salud (exit=$($proc.ExitCode))\"\n"
         "        }\n"
         "        Start-Sleep -Milliseconds 200\n"
         "      }\n"
         "      if (-not $healthyConfirmed) {\n"
-        "        if ($proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force } catch {} }\n"
-        "        throw \"Timeout ($healthTimeoutSec s) esperando handshake de salud\"\n"
+        "        if (Test-HealthConfirmed $healthFile $updateId) {\n"
+        "          $healthyConfirmed = $true\n"
+        "        } else {\n"
+        "          if ($proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force } catch {} }\n"
+        "          throw \"Timeout ($healthTimeoutSec s) esperando handshake de salud\"\n"
+        "        }\n"
         "      }\n"
         "    }\n"
         "  }\n"
@@ -1838,6 +1870,7 @@ class UpdaterService(QObject):
                 subprocess.Popen(
                     ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_path)],
                     creationflags=creation,
+                    env=_clean_win_ps_env(),
                 )
                 return True, "Aplicando actualización supervisada y reiniciando Ailand..."
 
@@ -1880,6 +1913,7 @@ class UpdaterService(QObject):
                 subprocess.Popen(
                     ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_path)],
                     creationflags=creation,
+                    env=_clean_win_ps_env(),
                 )
                 return True, "Extrayendo actualización supervisada y reiniciando Ailand..."
 
