@@ -71,10 +71,32 @@ if ($SmokeExit -ne 0 -or $SmokeOut -notmatch "FROZEN_SMOKE_OK") {
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 Compress-Archive -Path (Join-Path $AppDist "*") -DestinationPath $ZipPath -CompressionLevel Optimal
 
-Write-Host "[4/4] Generando hashes SHA-256..."
+Write-Host "[4/4] Generando hashes SHA-256 y update_manifest.json..."
 $HashHex = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$ZipSize = (Get-Item $ZipPath).Length
 Set-Content -Path "$ZipPath.sha256" -Value "$HashHex  Ailand-Windows.zip" -Encoding UTF8
 Set-Content -Path (Join-Path $ReleaseDir "SHA256SUMS.txt") -Value "$HashHex  release/Ailand-Windows.zip" -Encoding UTF8
 
-$SizeMb = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
+$VerPy = (& $Py -c "from app.version import APP_VERSION; print(APP_VERSION)").Trim()
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$ZipObj = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+try {
+    $FileCount = @($ZipObj.Entries | Where-Object { -not $_.FullName.EndsWith('/') }).Count
+} finally {
+    $ZipObj.Dispose()
+}
+$ManifestObj = [ordered]@{
+    version        = $VerPy
+    asset_name     = "Ailand-Windows.zip"
+    sha256         = $HashHex
+    size_bytes     = [int64]$ZipSize
+    file_count     = [int]$FileCount
+    required_files = @("Ailand.exe", "_internal")
+    trust_level    = "integrity_sha256_only"
+    built_at       = (Get-Date).ToUniversalTime().ToString("o")
+}
+$ManifestPath = Join-Path $ReleaseDir "update_manifest.json"
+[System.IO.File]::WriteAllText($ManifestPath, ($ManifestObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+
+$SizeMb = [math]::Round($ZipSize / 1MB, 2)
 Write-Host "Build completado: $DistExe y $ZipPath ($SizeMb MB)"

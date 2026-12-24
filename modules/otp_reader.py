@@ -68,6 +68,7 @@ class OtpReader(QObject):
     diagnostic_updated = Signal(dict)  # metadatos seguros sin contenido ni códigos
 
     _DEDUP_TTL_SEC = 60.0
+    _MAX_RECENT_CODES = 512
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -172,6 +173,11 @@ class OtpReader(QObject):
         expired_keys = [k for k, ts in self._recent_codes.items() if (ref - ts) >= self._DEDUP_TTL_SEC]
         for k in expired_keys:
             self._recent_codes.pop(k, None)
+        if len(self._recent_codes) > self._MAX_RECENT_CODES:
+            overflow = len(self._recent_codes) - self._MAX_RECENT_CODES
+            oldest = sorted(self._recent_codes.items(), key=lambda kv: kv[1])[:overflow]
+            for k, _ts in oldest:
+                self._recent_codes.pop(k, None)
 
     def _on_imap_email_arrived(self, source_label: str, subject: str, body: str) -> None:
         self.on_notification("imap_email", source_label, subject, body, require_login_foreground=False)

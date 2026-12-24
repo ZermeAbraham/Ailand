@@ -827,11 +827,15 @@ class IntegrationsPage(SettingsPageBase):
             "password": pwd,
             "keep_existing_password": keep_existing,
         }
+        if self._on_otp_imap_changed is not None:
+            saved = self._on_otp_imap_changed(payload)
+            if saved is False:
+                self.set_imap_status("No se pudo guardar la cuenta (error de cifrado DPAPI).", False)
+                self._on_toast("Correo OTP (IMAP)", "Error cifrando contraseña con DPAPI.")
+                return
         self._imap_has_saved_password = True
         self.imap_pass_in.clear()
         self.imap_pass_in.setPlaceholderText("Guardada con DPAPI (escribe para cambiarla)")
-        if self._on_otp_imap_changed is not None:
-            self._on_otp_imap_changed(payload)
         self._on_toast("Correo OTP (IMAP)", "Cuenta guardada cifrada con DPAPI.")
 
     def _clear_imap_config(self) -> None:

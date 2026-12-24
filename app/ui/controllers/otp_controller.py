@@ -127,7 +127,7 @@ class OtpController(QObject):
             active = False
         w.otp_reader.configure_imap(active, host, email_addr, pwd, port=port, provider=prov)
 
-    def configure_otp_imap(self, cfg: dict) -> None:
+    def configure_otp_imap(self, cfg: dict) -> bool:
         w = self._win
         prov = str(cfg.get("provider") or "gmail").strip().lower()
         host = str(cfg.get("host") or "").strip()
@@ -137,14 +137,17 @@ class OtpController(QObject):
         ok_prov, _err = is_imap_provider_available(prov, host)
         if not ok_prov or not enabled:
             self.clear_otp_imap_account()
-            return
+            return False
 
         raw_pwd = str(cfg.get("password") or "").strip()
         keep_existing = bool(cfg.get("keep_existing_password", False))
         if raw_pwd:
             blob = dpapi_encrypt_b64(raw_pwd, description="AilandImapAppPassword")
-            if blob:
-                w.storage.set_setting("otp_imap_password_dpapi", blob)
+            if not blob:
+                log.warning("Fallo cifrado DPAPI para contraseña IMAP; no se sobrescribió el secreto existente.")
+                self.on_imap_status_changed("Error cifrando contraseña con DPAPI", False)
+                return False
+            w.storage.set_setting("otp_imap_password_dpapi", blob)
         elif not keep_existing:
             w.storage.set_setting("otp_imap_password_dpapi", "")
 
@@ -167,6 +170,7 @@ class OtpController(QObject):
             )
 
         self.apply_stored_imap_config()
+        return True
 
     def clear_otp_imap_account(self) -> None:
         w = self._win

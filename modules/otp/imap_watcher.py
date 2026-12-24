@@ -14,7 +14,8 @@ import socket
 import ssl
 import threading
 import time
-from datetime import datetime, timezone
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from PySide6.QtCore import QObject, Signal
@@ -104,14 +105,62 @@ def _extract_email_body(msg: email.message.Message) -> str:
             html_parts.append(decoded)
 
     plain_text = "\n".join(plain_parts).strip() if plain_parts else ""
-    html_text = _clean_html_fragment(html_parts[0]) if html_parts else ""
+    html_text = "\n".join(
+        cleaned for h in html_parts if h and (cleaned := _clean_html_fragment(h))
+    ).strip()
     if plain_text:
         if html_text and not extract_otp_code("", plain_text):
-            return f"{html_text}\n{plain_text}"[:4000]
-        return plain_text[:4000]
+            return f"{html_text}\n{plain_text}"[:16000]
+        return plain_text[:16000]
     if html_text:
-        return html_text[:4000]
+        return html_text[:16000]
     return ""
+
+
+_INTERNALDATE_RE = re.compile(
+    r'(\d{1,2})-([A-Za-z]{3})-(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+([+-])(\d{2})(\d{2})'
+)
+_MONTH_MAP = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
+
+
+def _parse_internaldate_utc(internaldate_raw: bytes) -> Optional[datetime]:
+    """Parsea INTERNALDATE IMAP directamente a datetime UTC sin pasar por time.mktime local."""
+    text = internaldate_raw.decode("ascii", errors="ignore")
+    m = _INTERNALDATE_RE.search(text)
+    if m:
+        day, mon_s, year, hour, minute, sec, sign, tz_h, tz_m = m.groups()
+        month = _MONTH_MAP.get(mon_s.lower())
+        if month is not None:
+            offset = timedelta(hours=int(tz_h), minutes=int(tz_m))
+            if sign == "-":
+                offset = -offset
+            tz = timezone(offset)
+            try:
+                return datetime(
+                    int(year), month, int(day), int(hour), int(minute), int(sec), tzinfo=tz
+                ).astimezone(timezone.utc)
+            except ValueError:
+                return None
+    try:
+        tt = imaplib.Internaldate2tuple(internaldate_raw)
+        if tt is not None:
+            return datetime(*tt[:6], tzinfo=timezone.utc)
+    except Exception:
+        pass
+    return None
 
 
 def _parse_imap_message_age_seconds(
@@ -119,17 +168,12 @@ def _parse_imap_message_age_seconds(
     date_hdr: str,
     now_utc: Optional[datetime] = None,
 ) -> Optional[float]:
-    """Devuelve antigüedad en segundos usando INTERNALDATE o Date header (sin descargar cuerpo)."""
+    """Devuelve antigüedad en segundos usando INTERNALDATE o Date header (UTC puro, sin DST local)."""
     ref = now_utc or datetime.now(timezone.utc)
     if internaldate_raw:
-        try:
-            tt = imaplib.Internaldate2tuple(internaldate_raw)
-            if tt is not None:
-                ts = time.mktime(tt)
-                dt_int = datetime.fromtimestamp(ts, tz=timezone.utc)
-                return (ref - dt_int).total_seconds()
-        except Exception:
-            pass
+        dt_int = _parse_internaldate_utc(internaldate_raw)
+        if dt_int is not None:
+            return (ref - dt_int).total_seconds()
     if date_hdr:
         try:
             dt = email.utils.parsedate_to_datetime(date_hdr)
@@ -299,7 +343,12 @@ class ImapOtpWatcher(QObject):
     _FALLBACK_WAIT_SEC = 10.0
     _BACKOFF_STEPS = (2, 5, 15, 30, 60)
     _MAX_EMAIL_AGE_SEC = 600.0
-    _MAX_BODY_BYTES = 131072
+    _MAX_BODY_BYTES = 262144
+    _MAX_EXTRACTED_BODY_CHARS = 16000
+    _MAX_SEEN_UIDS = 2048
+    _MAX_UID_RETRIES = 3
+    _BATCH_CHUNK_SIZE = 50
+    _INITIAL_LOOKBACK_UIDS = 10
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -307,14 +356,7 @@ class ImapOtpWatcher(QObject):
         self._wake_event = threading.Event()
         self._wake_r: Optional[socket.socket] = None
         self._wake_w: Optional[socket.socket] = None
-        try:
-            r_sock, w_sock = socket.socketpair()
-            r_sock.setblocking(False)
-            w_sock.setblocking(False)
-            self._wake_r = r_sock
-            self._wake_w = w_sock
-        except OSError as exc:
-            log.debug("Socketpair de despertar IMAP no disponible: %s", exc)
+        self._ensure_wake_socks_locked()
         self._stop_flag = False
         self._enabled = False
         self._suspended = False
@@ -331,12 +373,26 @@ class ImapOtpWatcher(QObject):
         self._last_instant_trigger_mono = 0.0
         self._last_uid = 0
         self._uid_validity = ""
-        self._seen_uids: list[int] = []
+        self._seen_uids: OrderedDict[tuple[str, int], None] = OrderedDict()
+        self._failed_uid_retries: dict[int, int] = {}
         self._thread: Optional[threading.Thread] = None
         self._worker_active = False
         self._active_conn: Optional[imaplib.IMAP4_SSL] = None
         self._connected = False
         self._status_text = "Sin cuenta configurada"
+
+    def _ensure_wake_socks_locked(self) -> None:
+        if self._wake_r is not None and self._wake_w is not None:
+            return
+        self._close_wake_socks()
+        try:
+            r_sock, w_sock = socket.socketpair()
+            r_sock.setblocking(False)
+            w_sock.setblocking(False)
+            self._wake_r = r_sock
+            self._wake_w = w_sock
+        except OSError as exc:
+            log.debug("Socketpair de despertar IMAP no disponible: %s", exc)
 
     def _signal_wake(self) -> None:
         self._wake_event.set()
@@ -491,6 +547,7 @@ class ImapOtpWatcher(QObject):
             self._last_uid = 0
             self._uid_validity = ""
             self._seen_uids.clear()
+            self._failed_uid_retries.clear()
             self._force_reconnect = True
             self._reset_backoff = True
 
@@ -513,6 +570,7 @@ class ImapOtpWatcher(QObject):
             self._password = (password or "").strip() if self._enabled else ""
             self._port = max(1, int(port or 993))
             self._stop_flag = False
+            self._ensure_wake_socks_locked()
             self._signal_wake()
 
             if self._is_ready_locked():
@@ -568,8 +626,10 @@ class ImapOtpWatcher(QObject):
             th = self._thread
         self._abort_conn_socket(conn)
         if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=0.8)
-        self._close_wake_socks()
+            th.join(timeout=1.5)
+        with self._lock:
+            if not self._worker_active:
+                self._close_wake_socks()
         self._set_status("Desconectado", False)
 
     def _connect_and_login(self, host: str, port: int, user: str, pwd: str) -> imaplib.IMAP4_SSL:
@@ -616,12 +676,17 @@ class ImapOtpWatcher(QObject):
         return uidv, uidnext
 
     def _mark_uid_seen(self, uid_int: int) -> bool:
-        if uid_int in self._seen_uids:
+        key = (self._uid_validity, int(uid_int))
+        if key in self._seen_uids:
+            self._seen_uids.move_to_end(key)
             return False
-        self._seen_uids.append(uid_int)
-        if len(self._seen_uids) > 64:
-            self._seen_uids.pop(0)
+        self._seen_uids[key] = None
+        while len(self._seen_uids) > self._MAX_SEEN_UIDS:
+            self._seen_uids.popitem(last=False)
         return True
+
+    def _is_uid_seen(self, uid_int: int) -> bool:
+        return (self._uid_validity, int(uid_int)) in self._seen_uids
 
     def _sync_mailbox_baseline(self, conn: imaplib.IMAP4_SSL, host: str) -> None:
         uidv, uidnext = self._read_uidvalidity_and_uidnext(conn)
@@ -629,6 +694,7 @@ class ImapOtpWatcher(QObject):
             self._uid_validity = uidv
             self._last_uid = 0
             self._seen_uids.clear()
+            self._failed_uid_retries.clear()
 
         if self._last_uid == 0:
             if uidnext > 1:
@@ -640,32 +706,65 @@ class ImapOtpWatcher(QObject):
                     nums = [int(x) for x in data[0].split() if x.isdigit()]
                     if nums:
                         max_uid = max(nums)
-            # Revisar solo los últimos 2 mensajes por si llegó un OTP segundos antes de conectar
-            self._last_uid = max(0, max_uid - 2)
+            # Revisar los últimos mensajes recientes por si llegó un OTP segundos antes de conectar
+            self._last_uid = max(0, max_uid - self._INITIAL_LOOKBACK_UIDS)
         self._fetch_new_uids(conn, host)
 
     def _fetch_new_uids(self, conn: imaplib.IMAP4_SSL, host: str) -> int:
         start_uid = max(1, self._last_uid + 1)
         typ, data = conn.uid("SEARCH", None, f"UID {start_uid}:*")
-        if typ != "OK" or not data or not data[0]:
+        candidate_set: set[int] = set(self._failed_uid_retries.keys())
+        if typ == "OK" and data and data[0]:
+            for tok in data[0].split():
+                if tok.isdigit():
+                    uid_val = int(tok)
+                    if uid_val > self._last_uid:
+                        candidate_set.add(uid_val)
+        if not candidate_set:
             return 0
-        uids = sorted(
-            int(tok)
-            for tok in data[0].split()
-            if tok.isdigit() and int(tok) > self._last_uid
-        )
-        if not uids:
-            return 0
-        self._last_uid = max(self._last_uid, uids[-1])
+
+        uids = sorted(candidate_set)
         processed = 0
-        for uid_int in uids[-5:]:
-            if not self._mark_uid_seen(uid_int):
-                continue
-            self._process_single_uid(conn, uid_int, host)
-            processed += 1
+        contiguous_ok = True
+
+        for chunk_start in range(0, len(uids), self._BATCH_CHUNK_SIZE):
+            if self._stop_flag or self._force_reconnect or self._suspended:
+                break
+            chunk = uids[chunk_start : chunk_start + self._BATCH_CHUNK_SIZE]
+            for uid_int in chunk:
+                if self._stop_flag or self._force_reconnect or self._suspended:
+                    break
+                if self._is_uid_seen(uid_int):
+                    self._failed_uid_retries.pop(uid_int, None)
+                    if contiguous_ok and uid_int > self._last_uid:
+                        self._last_uid = uid_int
+                    continue
+
+                outcome = self._process_single_uid(conn, uid_int, host)
+                if outcome == "transient_error":
+                    retries = self._failed_uid_retries.get(uid_int, 0) + 1
+                    if retries >= self._MAX_UID_RETRIES:
+                        self._failed_uid_retries.pop(uid_int, None)
+                        self._mark_uid_seen(uid_int)
+                        log.warning(
+                            "IMAP UID %d agotó reintentos de FETCH (%d); omitiendo para no bloquear cola.",
+                            uid_int,
+                            self._MAX_UID_RETRIES,
+                        )
+                        if contiguous_ok and uid_int > self._last_uid:
+                            self._last_uid = uid_int
+                    else:
+                        self._failed_uid_retries[uid_int] = retries
+                        contiguous_ok = False
+                else:
+                    self._failed_uid_retries.pop(uid_int, None)
+                    self._mark_uid_seen(uid_int)
+                    if contiguous_ok and uid_int > self._last_uid:
+                        self._last_uid = uid_int
+                    processed += 1
         return processed
 
-    def _process_single_uid(self, conn: imaplib.IMAP4_SSL, uid_int: int, host: str) -> None:
+    def _process_single_uid(self, conn: imaplib.IMAP4_SSL, uid_int: int, host: str) -> str:
         uid_s = str(uid_int)
         ftyp, hdata = conn.uid(
             "FETCH",
@@ -673,23 +772,23 @@ class ImapOtpWatcher(QObject):
             "(INTERNALDATE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING MIME-VERSION)])",
         )
         if ftyp != "OK" or not hdata:
-            return
+            return "transient_error"
         hdr_bytes = _extract_fetch_payload(hdata)
         if not hdr_bytes:
-            return
+            return "transient_error"
         hdr_msg = email.message_from_bytes(hdr_bytes)
         age_sec = _parse_imap_message_age_seconds(
             _extract_internaldate_bytes(hdata),
             hdr_msg.get("Date", ""),
         )
         if age_sec is not None and age_sec > self._MAX_EMAIL_AGE_SEC:
-            return
+            return "skipped_old"
 
         subject = _decode_mime_header(hdr_msg.get("Subject", ""))
         label = _imap_source_label(host)
         if extract_otp_code(subject, ""):
             self.otp_email_arrived.emit(label, subject, "")
-            return
+            return "ok_otp"
 
         body = ""
         btyp, bdata = conn.uid(
@@ -697,7 +796,9 @@ class ImapOtpWatcher(QObject):
             uid_s,
             f"(BODY.PEEK[TEXT]<0.{self._MAX_BODY_BYTES}>)",
         )
-        if btyp == "OK" and bdata:
+        if btyp != "OK":
+            return "transient_error"
+        if bdata:
             text_bytes = _extract_fetch_payload(bdata)
             if text_bytes:
                 full_partial = hdr_bytes.rstrip(b"\r\n") + b"\r\n\r\n" + text_bytes
@@ -705,6 +806,8 @@ class ImapOtpWatcher(QObject):
 
         if extract_otp_code(subject, body):
             self.otp_email_arrived.emit(label, subject, body)
+            return "ok_otp"
+        return "ok_no_otp"
 
     def _idle_step(self, conn: imaplib.IMAP4_SSL, gen: int) -> str:
         caps = {
@@ -862,12 +965,29 @@ class ImapOtpWatcher(QObject):
                 reason = "activity"
                 break
 
+        if reason == "wake":
+            # Abortar IDLE sin bloquear hasta 8s en DONE ante suspensión/resume o stop.
+            try:
+                conn.send(b"DONE\r\n")
+            except Exception:
+                pass
+            return "wake"
+
         conn.send(b"DONE\r\n")
         done_deadline = time.monotonic() + 8.0
         got_done = False
         while time.monotonic() < done_deadline:
+            with self._lock:
+                if (
+                    self._stop_flag
+                    or not self._enabled
+                    or self._suspended
+                    or self._force_reconnect
+                    or self._config_gen != gen
+                ):
+                    return "wake"
             if not _has_stream_data():
-                readable, _, _ = select.select([raw_sock], [], [], 0.5)
+                readable, _, _ = select.select([raw_sock], [], [], 0.25)
                 if not readable:
                     continue
             line = conn.readline()
@@ -973,3 +1093,5 @@ class ImapOtpWatcher(QObject):
             with self._lock:
                 self._worker_active = False
                 self._thread = None
+                if self._stop_flag:
+                    self._close_wake_socks()

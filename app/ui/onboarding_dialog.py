@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Callable, Optional
 
@@ -39,6 +40,8 @@ from modules.otp_reader import (
     is_imap_provider_available,
     test_imap_connection,
 )
+
+log = logging.getLogger("ailand.onboarding")
 
 
 class OnboardingDialog(QDialog):
@@ -796,15 +799,17 @@ class OnboardingDialog(QDialog):
             if self._on_otp_imap_changed is not None:
                 self._on_otp_imap_changed(payload)
             else:
+                if imap_pwd:
+                    enc = dpapi_encrypt_b64(imap_pwd, description="AilandImapAppPassword")
+                    if not enc:
+                        log.warning("Fallo cifrado DPAPI en onboarding para contraseña IMAP.")
+                        self.accept()
+                        return
+                    self.storage.set_setting("otp_imap_password_dpapi", enc)
                 self.storage.set_setting("otp_imap_enabled", True)
                 self.storage.set_setting("otp_imap_provider", prov)
                 self.storage.set_setting("otp_imap_host", host)
                 self.storage.set_setting("otp_imap_port", port)
                 self.storage.set_setting("otp_imap_email", imap_email)
-                if imap_pwd:
-                    self.storage.set_setting(
-                        "otp_imap_password_dpapi",
-                        dpapi_encrypt_b64(imap_pwd, description="AilandImapAppPassword"),
-                    )
 
         self.accept()

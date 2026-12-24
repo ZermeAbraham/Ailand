@@ -36,6 +36,11 @@ from app.config import (
     resource_path,
 )
 from app.icons import draw_icon_pixmap
+from app.services.updater_service import (
+    confirm_update_healthy,
+    mark_update_app_initialized,
+    reconcile_update_state_on_startup,
+)
 from app.storage import StorageManager
 from app.themes import build_stylesheet
 from app.ui.island_window import GlobalHotkeyFilter, IslandWindow
@@ -257,6 +262,14 @@ def main() -> int:
         log.info("Ailand ya se está ejecutando.")
         return 0
 
+    try:
+        frozen_app_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else None
+        upd_rec = reconcile_update_state_on_startup(app_dir=frozen_app_dir)
+        if upd_rec.get("action") != "none":
+            log.info("Reconciliación de actualización al inicio: %s", upd_rec)
+    except Exception as exc:
+        log.warning("Error reconciliando estado de actualización: %s", exc)
+
     storage = StorageManager()
     island = None
     hotkey_filter = None
@@ -304,6 +317,27 @@ def main() -> int:
         app_icon = _load_app_icon()
         app.setWindowIcon(app_icon)
         island.show()
+
+        try:
+            mark_update_app_initialized()
+        except Exception as exc:
+            log.debug("No se pudo registrar hito app_initialized: %s", exc)
+
+        def _confirm_boot_health() -> None:
+            if island is None or getattr(island, "_shutdown_done", False) or storage.is_closed:
+                return
+            try:
+                ok_h, status_h = confirm_update_healthy()
+                if ok_h:
+                    log.info("Handshake de salud de actualización confirmado: %s", status_h)
+            except Exception as exc:
+                log.warning("Error confirmando salud de actualización: %s", exc)
+
+        try:
+            health_delay_ms = max(100, int(os.environ.get("AILAND_UPDATE_HEALTH_DELAY_MS", "1500") or "1500"))
+        except ValueError:
+            health_delay_ms = 1500
+        QTimer.singleShot(health_delay_ms, island, _confirm_boot_health)
 
         hotkey_filter = GlobalHotkeyFilter(
             island.screenshot.capture_region,

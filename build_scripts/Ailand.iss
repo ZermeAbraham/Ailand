@@ -1,7 +1,7 @@
-; Script de Inno Setup 6 para instalar Ailand v4.6.3 por usuario (sin UAC administrador)
+; Script de Inno Setup 6 para instalar Ailand v4.6.9 por usuario (sin UAC administrador)
 
 #define MyAppName "Ailand"
-#define MyAppVersion "4.6.3"
+#define MyAppVersion "4.6.9"
 #define MyAppPublisher "Ailand"
 #define MyAppExeName "Ailand.exe"
 #ifndef AppDistDir

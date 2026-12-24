@@ -1415,8 +1415,8 @@ class IslandWindow(QWidget):
     def _apply_stored_imap_config(self) -> None:
         self.otp.apply_stored_imap_config()
 
-    def configure_otp_imap(self, cfg: dict) -> None:
-        self.otp.configure_otp_imap(cfg)
+    def configure_otp_imap(self, cfg: dict) -> bool:
+        return self.otp.configure_otp_imap(cfg)
 
     def clear_otp_imap_account(self) -> None:
         self.otp.clear_otp_imap_account()
