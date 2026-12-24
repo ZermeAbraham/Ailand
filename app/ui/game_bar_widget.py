@@ -1155,12 +1155,37 @@ class GamerHubWidget(QWidget):
             b.setFixedHeight(32)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self.btn_disc_join.clicked.connect(lambda: self._on_discord_join() if self._on_discord_join else None)
-        self.btn_disc_mute.clicked.connect(lambda: self._on_discord_mute() if self._on_discord_mute else None)
+        def _act_join() -> None:
+            self.disc_sub_lbl.setText("Conectando a voz...")
+            if self._on_discord_join:
+                self._on_discord_join()
+
+        def _act_mute() -> None:
+            self.disc_sub_lbl.setText("Cambiando micrófono...")
+            if self._on_discord_mute:
+                self._on_discord_mute()
+
+        def _act_deafen() -> None:
+            self.disc_sub_lbl.setText("Cambiando audio...")
+            if self._on_discord_deafen:
+                self._on_discord_deafen()
+
+        def _act_leave() -> None:
+            self.disc_sub_lbl.setText("Desconectando...")
+            if self._on_discord_leave:
+                self._on_discord_leave()
+
+        def _act_refresh() -> None:
+            self.disc_sub_lbl.setText("Actualizando estado...")
+            if self._on_discord_refresh:
+                self._on_discord_refresh()
+
+        self.btn_disc_join.clicked.connect(_act_join)
+        self.btn_disc_mute.clicked.connect(_act_mute)
         self.btn_disc_deafen = self.btn_disc_deaf
-        self.btn_disc_deaf.clicked.connect(lambda: self._on_discord_deafen() if self._on_discord_deafen else None)
-        self.btn_disc_leave.clicked.connect(lambda: self._on_discord_leave() if self._on_discord_leave else None)
-        self.btn_disc_refresh.clicked.connect(lambda: self._on_discord_refresh() if self._on_discord_refresh else None)
+        self.btn_disc_deaf.clicked.connect(_act_deafen)
+        self.btn_disc_leave.clicked.connect(_act_leave)
+        self.btn_disc_refresh.clicked.connect(_act_refresh)
         self.btn_disc_settings.clicked.connect(
             lambda: self._on_open_discord_settings() if self._on_open_discord_settings else None
         )
@@ -1175,11 +1200,11 @@ class GamerHubWidget(QWidget):
 
         self._tab_indices["discord"] = self.stack.addWidget(page)
         self._tab_nav_entries["discord"] = [
-            (self.btn_disc_join, lambda: self._on_discord_join() if self._on_discord_join else None),
-            (self.btn_disc_mute, lambda: self._on_discord_mute() if self._on_discord_mute else None),
-            (self.btn_disc_deaf, lambda: self._on_discord_deafen() if self._on_discord_deafen else None),
-            (self.btn_disc_leave, lambda: self._on_discord_leave() if self._on_discord_leave else None),
-            (self.btn_disc_refresh, lambda: self._on_discord_refresh() if self._on_discord_refresh else None),
+            (self.btn_disc_join, _act_join),
+            (self.btn_disc_mute, _act_mute),
+            (self.btn_disc_deaf, _act_deafen),
+            (self.btn_disc_leave, _act_leave),
+            (self.btn_disc_refresh, _act_refresh),
             (self.btn_disc_settings, lambda: self._on_open_discord_settings() if self._on_open_discord_settings else None),
         ]
 
@@ -1238,7 +1263,7 @@ class GamerHubWidget(QWidget):
         self.btn_disc_join.setEnabled(bool(enabled))
         self.btn_disc_mute.setEnabled(bool(enabled))
         self.btn_disc_deaf.setEnabled(bool(enabled))
-        self.btn_disc_leave.setEnabled(bool(enabled and (in_call or connected)))
+        self.btn_disc_leave.setEnabled(bool(enabled))
         self._refresh_focus_styles()
 
     # ── Gestión de pestañas y eventos ────────────────────────────────────────

@@ -208,6 +208,8 @@ class ContextualActionsController(QObject):
             return
         if (w._paused_for_game and cat != "discord") or w._state in ("game_bar", "vram_alert"):
             return
+        if w._paused_for_game and not has_acts and not w.isVisible():
+            return
         if w._state == "toast" and self.toast_category == "otp" and cat != "otp":
             return
         if (
@@ -363,14 +365,14 @@ class ContextualActionsController(QObject):
             rects = compute_toast_action_rects(w._current_rect, self.toast_actions, w._font_scale)
             chosen: Optional[ToastAction] = None
             for act, a_rect in zip(self.toast_actions, rects):
-                if a_rect.contains(pos):
+                if a_rect.adjusted(-2.0, -4.0, 2.0, 4.0).contains(pos):
                     chosen = act
                     break
             # Si se hace clic rápido durante el morph de apertura, probar contra el rectángulo final
             if chosen is None and w._target_rect.width() > 0:
                 target_rects = compute_toast_action_rects(w._target_rect, self.toast_actions, w._font_scale)
                 for act, a_rect in zip(self.toast_actions, target_rects):
-                    if a_rect.contains(pos):
+                    if a_rect.adjusted(-2.0, -4.0, 2.0, 4.0).contains(pos):
                         chosen = act
                         break
             if chosen is None:
@@ -795,10 +797,46 @@ class ContextualActionsController(QObject):
             on_dismiss=_dismiss,
         )
 
+    def _sync_discord_hud_geometry(self, old_len: int, new_len: int) -> None:
+        w = self._win
+        if self.toast_hovered_idx >= new_len:
+            self.toast_hovered_idx = -1
+        if new_len != old_len and w._state == "toast":
+            from PySide6.QtCore import QPropertyAnimation
+
+            hwnd_rect, new_pill = w._window_geometry_for_state("toast")
+            w._target_rect = QRectF(new_pill)
+            if w._morph_anim.state() != QPropertyAnimation.State.Running:
+                w._atomic_set_geometry(hwnd_rect, new_pill, new_pill, new_pill)
+
     # ── Discord Local RPC / Voice HUD (Ctrl+Alt+D) ────────────────────────────
-    def on_discord_action_finished(self, ok: bool, message: str, _state: object) -> None:
+    def on_discord_action_finished(self, ok: bool, message: str, state: object) -> None:
         w = self._win
         if w._shutdown_done or not message:
+            return
+        if w.app_launch.is_discord_connecting:
+            if ok and "abriendo discord para unirte" in message.lower():
+                w.app_launch.update_discord_connecting_subtitle(message)
+                return
+            if w.app_launch.finish_discord_connecting(ok, message):
+                return
+            if w._paused_for_game and not w.isVisible():
+                return
+        if w._state == "toast" and self._discord_hud_active and self.toast_category == "discord":
+            old_len = len(self.toast_actions)
+            if isinstance(state, DiscordVoiceState):
+                title, _sub, acts = self._build_discord_hud_payload(state)
+                self.toast_title = title
+                self.toast_actions = acts
+                self._sync_discord_hud_geometry(old_len, len(acts))
+            self.toast_subtitle = message
+            self.toast_started_mono = time.monotonic()
+            self.toast_duration_ms = 8500
+            if not self.toast_hover_paused:
+                self.toast_timer.start(8500)
+            w.update()
+            return
+        if w._paused_for_game and not w.isVisible():
             return
         if w._state == "toast" and self.toast_category == "discord" and bool(self.toast_actions):
             return
@@ -851,19 +889,33 @@ class ContextualActionsController(QObject):
         def _join() -> None:
             self.discord_joined_for_game = True
             self._discord_hud_active = False
-            if not w.discord.is_discord_running():
-                w.app_launch.service.suppress_app("discord", 25.0)
+            over_paused = self.discord_hud_over_paused_game or bool(w._paused_for_game)
+            self.discord_hud_over_paused_game = False
+            discord_open = w.discord.is_discord_running()
+            if not discord_open:
+                w.app_launch.service.suppress_app("discord", 30.0)
+            w.app_launch.start_discord_connecting(
+                target,
+                launching_discord=not discord_open,
+                over_paused_game=over_paused,
+            )
             w.discord.join_target_channel_async(
                 auto_launch=True,
                 keep_minimized_over_game=bool(w._paused_for_game or w._gaming_mode_active),
             )
-            self.maybe_rehide_after_discord_hud()
 
         def _launch_only() -> None:
             self._discord_hud_active = False
-            w.app_launch.service.suppress_app("discord", 25.0)
+            over_paused = self.discord_hud_over_paused_game or bool(w._paused_for_game)
+            self.discord_hud_over_paused_game = False
+            w.app_launch.service.suppress_app("discord", 30.0)
+            w.app_launch.start_discord_connecting(
+                target,
+                launching_discord=True,
+                over_paused_game=over_paused,
+                subtitle_override="Abriendo Discord minimizado...",
+            )
             w.discord.launch_discord_only_async()
-            self.maybe_rehide_after_discord_hud()
 
         if st.in_call or st.connected:
             mute_lbl = "Desmutear" if st.muted else "Mute"
@@ -897,10 +949,12 @@ class ContextualActionsController(QObject):
         if w._shutdown_done or not isinstance(state, DiscordVoiceState):
             return
         if w._state == "toast" and self._discord_hud_active and self.toast_category == "discord":
+            old_len = len(self.toast_actions)
             title, sub, acts = self._build_discord_hud_payload(state)
             self.toast_title = title
             self.toast_subtitle = sub
             self.toast_actions = acts
+            self._sync_discord_hud_geometry(old_len, len(acts))
             w.update()
 
     def open_discord_voice_hud(self) -> None:
@@ -915,9 +969,24 @@ class ContextualActionsController(QObject):
             self.discord_hud_over_paused_game = True
             w._paused_for_game = False
             w.show()
+        discord_open = w.discord.is_discord_running()
         w.discord.refresh_voice_state_async()
         st: DiscordVoiceState = w.discord.last_voice_state
+        syncing = False
+        if discord_open and not st.connected:
+            st = DiscordVoiceState(
+                connected=True,
+                in_call=st.in_call,
+                channel_id=st.channel_id,
+                channel_name=st.channel_name,
+                guild_name=st.guild_name,
+                muted=st.muted,
+                deafened=st.deafened,
+            )
+            syncing = True
         title, sub, acts = self._build_discord_hud_payload(st)
+        if syncing:
+            sub = "Sincronizando con Discord..."
         self._discord_hud_active = True
         self.show_toast(title, sub, duration_ms=10_000, category="discord", actions=acts)
         if was_paused:
@@ -928,6 +997,15 @@ class ContextualActionsController(QObject):
         if self.discord_hud_over_paused_game:
             self.discord_hud_over_paused_game = False
             if w._paused_for_game:
+                w._morph_anim.stop()
+                self.toast_timer.stop()
+                self._discord_hud_active = False
+                self.toast_actions = []
+                self.toast_title = ""
+                self.toast_subtitle = ""
+                self.toast_hovered_idx = -1
+                self.toast_hover_paused = False
+                w._state = "compact"
                 w.hide()
 
     def should_prompt_discord_for_game(self, exe_name: str, pretty_name: str, pid: int = 0) -> bool:
@@ -977,6 +1055,7 @@ class ContextualActionsController(QObject):
 
         def _join_now() -> None:
             self.discord_joined_for_game = True
+            self.discord_game_pending_name = ""
             self.discord_game_hide_timer.stop()
             self.discord_topmost_timer.stop()
             if not w.discord.is_discord_running():
@@ -985,6 +1064,7 @@ class ContextualActionsController(QObject):
             w.gaming.finish_game_hide_with_crt()
 
         def _skip_now() -> None:
+            self.discord_game_pending_name = ""
             self.discord_game_hide_timer.stop()
             self.discord_topmost_timer.stop()
             w.gaming.finish_game_hide_with_crt()

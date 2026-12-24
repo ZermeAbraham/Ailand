@@ -2957,6 +2957,10 @@ class IslandWindow(QWidget):
                 self.expand()
                 return
             if self._state == "app_launch":
+                if self.app_launch.is_discord_connecting:
+                    self.discord.cancel_pending_actions()
+                    self.app_launch.cancel(restore_compact=True)
+                    return
                 self.app_launch.cancel(restore_compact=True)
                 self.expand()
                 return

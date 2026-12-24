@@ -1297,13 +1297,14 @@ class SettingsTab(QWidget):
         ch_lbl.setObjectName("MacRowTitle")
         self.discord_channel_combo = QComboBox()
         cur_cid = str(cfg.get("target_channel_id") or "")
+        cur_gid = str(cfg.get("target_guild_id") or "")
         cur_g = str(cfg.get("target_guild_name") or "")
         cur_c = str(cfg.get("target_channel_name") or "")
         if cur_cid:
             disp = f"{cur_g} · {cur_c}".strip(" ·") or cur_cid
-            self.discord_channel_combo.addItem(disp, (cur_g, cur_cid, cur_c))
+            self.discord_channel_combo.addItem(disp, (cur_g, cur_gid, cur_cid, cur_c))
         else:
-            self.discord_channel_combo.addItem("Sin seleccionar (conecta primero)", ("", "", ""))
+            self.discord_channel_combo.addItem("Sin seleccionar (conecta primero)", ("", "", "", ""))
         self.discord_channel_combo.currentIndexChanged.connect(self._on_discord_channel_picked)
         chl.addWidget(ch_lbl)
         chl.addWidget(self.discord_channel_combo, 1)
@@ -1403,7 +1404,9 @@ class SettingsTab(QWidget):
         )
 
         self.discord_status_lbl = QLabel(
-            "Credenciales locales cifradas con DPAPI (no se suben a GitHub ni se borran al actualizar)."
+            "Credenciales locales cifradas con DPAPI (no se suben a GitHub ni se borran al actualizar). "
+            "Para autorizar, mantén Discord de escritorio abierto y configura Redirect URI: http://127.0.0.1 "
+            "en Discord Developer Portal → OAuth2."
         )
         self.discord_status_lbl.setObjectName("MacRowSub")
         self.discord_status_lbl.setWordWrap(True)
@@ -1453,6 +1456,9 @@ class SettingsTab(QWidget):
         if self._discord_service is None:
             return
         self._save_discord_settings_ui()
+        if hasattr(self, "btn_discord_connect"):
+            self.btn_discord_connect.setEnabled(False)
+            self.btn_discord_connect.setText("Conectando...")
         self.discord_status_lbl.setText("Conectando con Discord Local RPC...")
         self._discord_service.authorize_and_load_channels_async()
 
@@ -1465,10 +1471,11 @@ class SettingsTab(QWidget):
         cfg = self._discord_service.get_config() if self._discord_service else {}
         saved_cid = str(cfg.get("target_channel_id") or "")
         for idx, ch in enumerate(channels):
+            gid = str(ch.get("guild_id") or "")
             gname = str(ch.get("guild_name") or "")
             cid = str(ch.get("channel_id") or "")
             cname = str(ch.get("channel_name") or "")
-            self.discord_channel_combo.addItem(f"{gname} · {cname}", (gname, cid, cname))
+            self.discord_channel_combo.addItem(f"{gname} · {cname}", (gname, gid, cid, cname))
             if (saved_cid and cid == saved_cid) or (not saved_cid and "pordos" in gname.lower()):
                 best_idx = idx
         if self.discord_channel_combo.count() > 0:
@@ -1480,7 +1487,15 @@ class SettingsTab(QWidget):
         if self._discord_service is None or not hasattr(self, "discord_channel_combo"):
             return
         data = self.discord_channel_combo.currentData()
-        if isinstance(data, tuple) and len(data) == 3:
+        if isinstance(data, tuple) and len(data) == 4:
+            gname, gid, cid, cname = data
+            self._discord_service.save_config(
+                target_guild_name=str(gname),
+                target_guild_id=str(gid),
+                target_channel_id=str(cid),
+                target_channel_name=str(cname),
+            )
+        elif isinstance(data, tuple) and len(data) == 3:
             gname, cid, cname = data
             self._discord_service.save_config(
                 target_guild_name=str(gname),
@@ -1489,6 +1504,9 @@ class SettingsTab(QWidget):
             )
 
     def _on_discord_action_feedback(self, ok: bool, msg: str, _state: object) -> None:
+        if hasattr(self, "btn_discord_connect"):
+            self.btn_discord_connect.setEnabled(True)
+            self.btn_discord_connect.setText("Conectar y cargar canales")
         if hasattr(self, "discord_status_lbl"):
             self.discord_status_lbl.setText(msg if msg else ("Conectado" if ok else "Error"))
 

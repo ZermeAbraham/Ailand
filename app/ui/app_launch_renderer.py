@@ -118,6 +118,7 @@ def compute_app_launch_frame(
       - "crt_hide": animación completa seguida de apagado CRT sin crt_on (para ocultar).
       - "crt_only_hide": solo colapso CRT rápido desde start_rect (al cerrar el aviso de Discord).
       - "discord_handoff": giro + expansión + hold limpio en expanded_rect (sin volver a compacto).
+      - "hold_until_done": giro + expansión + pulso continuo sin saltos hasta finalizar la operación.
       - "micro": giro + expansión + hold + encogimiento directo hacia end_rect (fullscreen_micro).
     """
     t = max(0.0, min(1.0, float(progress)))
@@ -205,6 +206,8 @@ def compute_app_launch_frame(
     # ── Modo Completo ("full") ──
     if ex == "discord_handoff":
         spin_end, exp_end = 0.36, 0.54
+    elif ex == "hold_until_done":
+        spin_end, exp_end = 0.36, 0.56
     else:
         spin_end, exp_end = 0.34, 0.50
 
@@ -262,6 +265,32 @@ def compute_app_launch_frame(
             "normal_opacity": 0.0,
             "launch_opacity": 1.0,
             "sweep_phase": u * 0.25,
+        }
+
+    if ex == "hold_until_done":
+        hold_u = (t - exp_end) / max(0.001, 1.0 - exp_end)
+        wave = 0.5 - 0.5 * math.cos(hold_u * math.pi * 2.0)
+        return {
+            "stage": "hold",
+            "draw_rect": QRectF(expanded_rect),
+            "radius": expanded_rect.height() * 0.5,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "flash_alpha": 0.0,
+            "flash_width_ratio": 0.0,
+            "logo_angle": 0.0,
+            "logo_scale": 1.0,
+            "logo_alpha": 1.0,
+            "orbit_alpha": 0.0,
+            "orbit_deg": 0.0,
+            "text_alpha": 1.0,
+            "text_slide_x": 0.0,
+            "glow_alpha": 0.76 + 0.24 * wave,
+            "pulse_ring": 0.0,
+            "show_normal_content": False,
+            "normal_opacity": 0.0,
+            "launch_opacity": 1.0,
+            "sweep_phase": wave,
         }
 
     if ex == "discord_handoff":

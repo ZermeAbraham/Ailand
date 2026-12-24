@@ -273,7 +273,8 @@ class V45FeaturesTests(unittest.TestCase):
                     isl.discord._last_state = DiscordVoiceState(
                         connected=True, in_call=True, channel_id="999888777", channel_name="Voz", muted=False
                     )
-                isl.open_discord_voice_hud()
+                with mock.patch.object(isl.discord, "refresh_voice_state_async"):
+                    isl.open_discord_voice_hud()
                 self.assertTrue(isl._discord_hud_over_paused_game)
                 self.assertEqual(isl._toast_category, "discord")
                 self.assertEqual([a.id for a in isl._toast_actions], ["mute", "deaf", "leave"])
@@ -289,6 +290,8 @@ class V45FeaturesTests(unittest.TestCase):
 
                 # Sesión con PID no vuelve a preguntar tras haber preguntado para ese (exe, pid)
                 isl._discord_joined_for_game = False
+                with isl.discord._lock:
+                    isl.discord._last_state = DiscordVoiceState(connected=False, in_call=False)
                 isl.contextual._discord_prompted_sessions.clear()
                 isl.contextual._discord_prompted_exe_until.clear()
                 with mock.patch.object(isl.discord, "is_discord_running", return_value=False):
@@ -395,6 +398,238 @@ class V45FeaturesTests(unittest.TestCase):
             isl.close()
             pump_events(0.05)
             st.close()
+
+    def test_discord_persistent_session_reuses_single_connection(self) -> None:
+        st = StorageManager(self.tmp / "disc_persist.db")
+        svc = DiscordService(st)
+        events: list[tuple[bool, str]] = []
+        svc.action_finished.connect(lambda ok, msg, _s: events.append((ok, msg)))
+        try:
+            svc.save_config(
+                enabled=True,
+                client_id="123456",
+                target_guild_name="pordos",
+                target_channel_id="999888777",
+                target_channel_name="General",
+            )
+            fake_client = mock.MagicMock()
+            fake_client.is_alive.return_value = True
+            fake_client.drain_pending.return_value = None
+
+            def _fake_cmd(cmd, args=None, timeout_sec=5.0, cancel_event=None):
+                if cmd == "GET_VOICE_SETTINGS":
+                    return {"data": {"mute": False, "deaf": False}}
+                if cmd == "GET_SELECTED_VOICE_CHANNEL":
+                    return {"data": {"id": "999888777", "name": "General", "guild_id": "111"}}
+                if cmd == "SET_VOICE_SETTINGS":
+                    return {"data": {"mute": bool((args or {}).get("mute", False)), "deaf": bool((args or {}).get("deaf", False))}}
+                if cmd == "SELECT_VOICE_CHANNEL":
+                    return {"data": None}
+                return {"data": {}}
+
+            fake_client.command.side_effect = _fake_cmd
+
+            with (
+                mock.patch.object(svc, "is_discord_running", return_value=True),
+                mock.patch.object(svc, "_open_authenticated_client", return_value=fake_client) as m_open,
+            ):
+                svc.refresh_voice_state_async()
+                svc.toggle_mute_async()
+                svc.toggle_deafen_async()
+                svc.leave_voice_async(close_discord=False)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and len(events) < 3:
+                    pump_events(0.02)
+                self.assertEqual(len(events), 3)
+                self.assertTrue(all(ok for ok, _msg in events), f"Eventos fallidos: {events}")
+                # Las 4 operaciones comparten UNA sola conexión IPC autenticada
+                self.assertEqual(m_open.call_count, 1)
+                self.assertEqual(fake_client.close.call_count, 0)
+        finally:
+            svc.shutdown()
+            st.close()
+
+    def test_discord_auth_timeout_does_not_refresh_token_and_rate_limit_sets_cooldown(self) -> None:
+        from app.services.discord_service import _DiscordRpcError
+
+        st = StorageManager(self.tmp / "disc_auth_err.db")
+        svc = DiscordService(st)
+        try:
+            svc.save_config(enabled=True, client_id="123456", client_secret="sec")
+            svc._save_tokens("tok_access", "tok_refresh")
+
+            # 1) Timeout en AUTHENTICATE NO debe disparar refresh OAuth
+            cli_timeout = mock.MagicMock()
+            cli_timeout.connect.return_value = True
+            cli_timeout.handshake.return_value = {"cmd": "DISPATCH", "evt": "READY"}
+            cli_timeout.command.side_effect = TimeoutError("Discord tardó demasiado en responder.")
+            with (
+                mock.patch("app.services.discord_service._DiscordIpcClient", return_value=cli_timeout),
+                mock.patch("app.services.discord_service._exchange_oauth_token") as m_oauth,
+            ):
+                with self.assertRaises(TimeoutError):
+                    svc._open_authenticated_client(allow_interactive_auth=False, timeout_sec=2.0)
+                m_oauth.assert_not_called()
+
+            # 2) Error 4009 (Invalid token) SÍ dispara refresh OAuth y reautentica
+            cli_bad_tok = mock.MagicMock()
+            cli_bad_tok.connect.return_value = True
+            cli_bad_tok.is_alive.return_value = True
+            cli_bad_tok.handshake.return_value = {"cmd": "DISPATCH", "evt": "READY"}
+            cli_bad_tok.command.side_effect = [
+                _DiscordRpcError(4009, "Invalid token"),
+                {"cmd": "AUTHENTICATE", "data": {"access_token": "tok_new"}},
+            ]
+            with (
+                mock.patch("app.services.discord_service._DiscordIpcClient", return_value=cli_bad_tok),
+                mock.patch(
+                    "app.services.discord_service._exchange_oauth_token",
+                    return_value={"access_token": "tok_new", "refresh_token": "ref_new"},
+                ) as m_oauth2,
+            ):
+                authed = svc._open_authenticated_client(allow_interactive_auth=False, timeout_sec=2.0)
+                self.assertIs(authed, cli_bad_tok)
+                m_oauth2.assert_called_once()
+
+            # 3) Close/Error 4002 (Rate limited) activa cooldown claro y no reintenta en bucle
+            cli_rl = mock.MagicMock()
+            cli_rl.connect.return_value = True
+            cli_rl.handshake.return_value = {"cmd": "DISPATCH", "evt": "READY"}
+            cli_rl.command.side_effect = _DiscordRpcError(4002, "Rate limited")
+            with mock.patch("app.services.discord_service._DiscordIpcClient", return_value=cli_rl):
+                with self.assertRaises(_DiscordRpcError):
+                    svc._open_authenticated_client(allow_interactive_auth=False, timeout_sec=2.0)
+            self.assertGreater(svc._rate_limit_until_mono, time.monotonic())
+            with mock.patch("app.services.discord_service._DiscordIpcClient") as m_cli_next:
+                with self.assertRaisesRegex(RuntimeError, "limitó temporalmente"):
+                    svc._open_authenticated_client(allow_interactive_auth=False, timeout_sec=2.0)
+                m_cli_next.assert_not_called()
+        finally:
+            svc.shutdown()
+            st.close()
+
+    def test_discord_hud_error_feedback_rehide_state_and_paused_game_guard(self) -> None:
+        st = StorageManager(self.tmp / "disc_hud_ui.db")
+        with (
+            mock.patch("app.services.lyrics_service.http_get_json", return_value=(404, {})),
+            mock.patch("app.services.weather_service.http_get_json", return_value=(200, {})),
+        ):
+            isl = IslandWindow(st)
+            isl.show()
+            pump_events(0.05)
+            try:
+                isl.discord.save_config(
+                    enabled=True,
+                    target_guild_name="pordos",
+                    target_channel_id="999888777",
+                    target_channel_name="Voz",
+                )
+                real_st = DiscordVoiceState(
+                    connected=True, in_call=True, channel_id="999888777", channel_name="Voz", muted=False
+                )
+                with isl.discord._lock:
+                    isl.discord._last_state = real_st
+
+                # 1) Fallo de Mute con HUD abierto muestra el error y revierte etiqueta optimista
+                with (
+                    mock.patch.object(isl.discord, "refresh_voice_state_async"),
+                    mock.patch.object(isl.discord, "toggle_mute_async"),
+                ):
+                    isl.contextual.open_discord_voice_hud()
+                    mute_act = next(a for a in isl._toast_actions if a.id == "mute")
+                    mute_act.callback()
+                    self.assertEqual(next(a for a in isl._toast_actions if a.id == "mute").label, "Desmutear")
+                    isl.contextual.on_discord_action_finished(False, "Discord ocupado", real_st)
+                    self.assertEqual(isl._toast_subtitle, "Discord ocupado")
+                    self.assertEqual(next(a for a in isl._toast_actions if a.id == "mute").label, "Mute")
+                    isl._end_toast()
+
+                # 2) maybe_rehide_after_discord_hud() limpia estado a compact al ocultar sobre juego pausado
+                isl.gaming.paused_for_game = True
+                isl.hide()
+                with (
+                    mock.patch.object(isl.discord, "is_discord_running", return_value=True),
+                    mock.patch.object(isl.discord, "refresh_voice_state_async"),
+                    mock.patch.object(isl.discord, "leave_voice_async"),
+                ):
+                    isl.open_discord_voice_hud()
+                    self.assertTrue(isl._discord_hud_over_paused_game)
+                    self.assertEqual(isl._state, "toast")
+                    isl.contextual.maybe_rehide_after_discord_hud()
+                    self.assertEqual(isl._state, "compact")
+                    self.assertFalse(isl.isVisible())
+
+                    # 3) Toast discord sin botones con juego pausado y ventana oculta NO secuestra _state
+                    isl.show_toast("Discord", "Aviso fondo", category="discord")
+                    self.assertEqual(isl._state, "compact")
+                    self.assertFalse(isl.isVisible())
+            finally:
+                isl.shutdown()
+                isl.close()
+                pump_events(0.05)
+                st.close()
+
+    def test_discord_connecting_hold_animation_loops_and_exits_cleanly(self) -> None:
+        st = StorageManager(self.tmp / "disc_hold_anim.db")
+        with (
+            mock.patch("app.services.lyrics_service.http_get_json", return_value=(404, {})),
+            mock.patch("app.services.weather_service.http_get_json", return_value=(200, {})),
+        ):
+            isl = IslandWindow(st)
+            isl.show()
+            pump_events(0.05)
+            try:
+                started = isl.app_launch.start_discord_connecting(
+                    "pordos · General",
+                    launching_discord=True,
+                    over_paused_game=False,
+                )
+                self.assertTrue(started)
+                self.assertTrue(isl.app_launch.is_discord_connecting)
+                self.assertEqual(isl._state, "app_launch")
+                self.assertEqual(isl.app_launch.exit_mode, "hold_until_done")
+                self.assertTrue(isl.app_launch._hold_safety_timer.isActive())
+
+                # Al terminar un ciclo de animación sigue en hold loop
+                isl.app_launch.anim.stop()
+                isl.app_launch._on_finished()
+                self.assertTrue(isl.app_launch.is_discord_connecting)
+                self.assertEqual(isl.app_launch.anim.startValue(), 0.56)
+
+                # Mensaje intermedio actualiza subtítulo sin cerrar el loop
+                isl.contextual.on_discord_action_finished(
+                    True,
+                    "Abriendo Discord para unirte...",
+                    DiscordVoiceState(connected=False),
+                )
+                self.assertTrue(isl.app_launch.is_discord_connecting)
+                self.assertEqual(isl.app_launch.active_event.subtitle, "Abriendo Discord para unirte...")
+
+                # Mensaje final exitoso muestra estado y programa salida tras hold
+                isl.contextual.on_discord_action_finished(
+                    True,
+                    "Conectado a pordos · General",
+                    DiscordVoiceState(connected=True, in_call=True, channel_id="1", channel_name="General"),
+                )
+                self.assertEqual(isl.app_launch.active_event.subtitle, "Conectado a pordos · General")
+                self.assertTrue(isl.app_launch._hold_finish_timer.isActive())
+
+                # Salida suave y verificación de cero timers tras shutdown
+                isl.app_launch._hold_finish_timer.stop()
+                isl.app_launch._on_hold_finish_exit()
+                self.assertEqual(isl.app_launch.exit_mode, "normal")
+                isl.app_launch.anim.stop()
+                isl.app_launch._on_finished()
+                self.assertEqual(isl._state, "compact")
+                self.assertFalse(isl.app_launch.is_discord_connecting)
+            finally:
+                isl.shutdown()
+                isl.close()
+                pump_events(0.05)
+                st.close()
+
+        active_timers = [t for t in isl.findChildren(QTimer) if t.isActive()]
+        self.assertEqual(active_timers, [], f"Timers activos tras shutdown: {active_timers}")
 
 
 if __name__ == "__main__":

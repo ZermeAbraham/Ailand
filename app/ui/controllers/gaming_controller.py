@@ -107,6 +107,19 @@ class GamingController(QObject):
         from app.ui.game_bar_widget import GamerHubWidget
 
         w = self._win
+
+        def _on_gb_discord_join() -> None:
+            if not w.discord.is_discord_running():
+                w.app_launch.service.suppress_app("discord", 25.0)
+            w.discord.join_target_channel_async(
+                auto_launch=True,
+                keep_minimized_over_game=bool(self.paused_for_game or self.gaming_mode_active),
+            )
+
+        def _on_gb_discord_settings() -> None:
+            self.collapse_game_bar()
+            w.open_settings_window(open_integrations=True)
+
         self.game_bar_widget = GamerHubWidget(
             on_select_profile=w.switch_display_profile,
             on_open_playnite=w._on_open_playnite,
@@ -122,12 +135,12 @@ class GamingController(QObject):
             on_toggle_hdr=w.toggle_monitor_hdr,
             on_quick_capture_profile=w._quick_capture_display_profile,
             on_open_display_settings=w.open_display_settings,
-            on_discord_join=w.discord.join_target_channel_async,
+            on_discord_join=_on_gb_discord_join,
             on_discord_mute=w.discord.toggle_mute_async,
             on_discord_deafen=w.discord.toggle_deafen_async,
             on_discord_leave=w.discord.leave_voice_async,
             on_discord_refresh=w.discord.refresh_voice_state_async,
-            on_open_discord_settings=lambda: w.open_settings_window(open_integrations=True),
+            on_open_discord_settings=_on_gb_discord_settings,
             parent=w._pill_clip_host,
         )
         self.game_bar_widget.hide()
@@ -279,6 +292,7 @@ class GamingController(QObject):
     def finish_game_hide_with_crt(self) -> None:
         """Cierra la isla con efecto CRT-off rápido (~340ms) antes de suspenderla durante el juego."""
         w = self._win
+        w.contextual.discord_game_pending_name = ""
         w.contextual.discord_topmost_timer.stop()
         w.contextual.discord_game_hide_timer.stop()
         if w._shutdown_done or not self.auto_gamer_from_game or self.game_mode_action != "suspend_hide":
@@ -391,6 +405,7 @@ class GamingController(QObject):
         if w.home_tab is not None:
             w.home_tab._clock_timer.stop()
         w.audio_meter.release()
+        w.discord.close_idle_connection()
         w.hide()
         w.telemetry.trim_memory()
 

@@ -6,12 +6,25 @@ import ctypes
 import logging
 import os
 import subprocess
+from ctypes import wintypes
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from app.services.notification_service import NotificationItem
 
 log = logging.getLogger("ailand.win32_helpers")
+
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
+]
+_user32.SetWindowPos.restype = wintypes.BOOL
 
 SCREENSHOT_NOTIF_MARKERS: tuple[str, ...] = (
     "snipping",
@@ -30,7 +43,15 @@ def raise_topmost_noactivate(hwnd: int) -> None:
     if not hwnd:
         return
     try:
-        ctypes.windll.user32.SetWindowPos(int(hwnd), -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        _user32.SetWindowPos(
+            wintypes.HWND(int(hwnd)),
+            wintypes.HWND(-1),
+            0,
+            0,
+            0,
+            0,
+            0x0001 | 0x0002 | 0x0010,
+        )
     except Exception:
         pass
 
