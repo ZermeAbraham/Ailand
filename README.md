@@ -23,7 +23,7 @@
 > El paquete `--onedir` incluye `LICENSE` y `THIRD_PARTY_NOTICES.md` junto a `Ailand.exe`, y mantiene las librerías de Qt/PySide6 separadas en el directorio de la aplicación para cumplir con la licencia LGPL-3.0 y acelerar el arranque.
 
 ### Opción B — Instalador para usuario (Inno Setup 6)
-Si compilas el paquete localmente con PyInstaller (`build_scripts\build_release.ps1`) y tienes **Inno Setup 6**, puedes compilar `build_scripts\Ailand.iss` para generar el instalador por usuario (`Ailand-4.7.0-Setup.exe`, sin requerir privilegios de administrador).
+Si compilas el paquete localmente con PyInstaller (`build_scripts\build_release.ps1`) y tienes **Inno Setup 6**, puedes compilar `build_scripts\Ailand.iss` para generar el instalador por usuario (`Ailand-4.7.1-Setup.exe`, sin requerir privilegios de administrador).
 
 ### Opción C — Ejecutar desde el código fuente
 Requiere **Windows 10/11** y **Python 3.12**:
