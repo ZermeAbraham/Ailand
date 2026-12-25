@@ -645,6 +645,12 @@ class IslandWindow(QWidget):
         self.screenshot.about_to_copy.connect(self.contextual._stamp_own_copy)
         self.screenshot.capture_finished.connect(self._on_screenshot_done)
         self.screenshot.capture_cancelled.connect(self._on_screenshot_cancelled)
+        self.screenshot.color_picked.connect(
+            lambda hex_col: self.show_toast("Color copiado", hex_col, duration_ms=2400)
+        )
+        self.screenshot.capture_save_failed.connect(
+            lambda err: self.show_toast("Error al guardar captura", err, duration_ms=3400)
+        )
 
         self.pomodoro.tick.connect(self._on_pomodoro_tick)
         self.pomodoro.session_completed.connect(self._on_pomodoro_completed)

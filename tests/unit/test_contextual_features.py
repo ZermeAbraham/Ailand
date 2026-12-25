@@ -14,7 +14,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from PySide6.QtCore import QRectF, QTimer
+from PySide6.QtCore import QPointF, QRectF, QTimer
 from PySide6.QtGui import QColor, QImage
 
 from app.glass import DEFAULT_NECTAR_ACCENT, extract_album_palette_and_wash
@@ -24,13 +24,26 @@ from app.services.context_service import (
     ContextService,
     classify_foreground_activity,
 )
+from app.services.screenshot_service import ScreenshotService
 from app.services.system_monitor import is_known_game_path, prettify_game_name
 from app.services.media_service import MediaSnapshot
 from app.storage import StorageManager
 from app.themes import THEMES, get_theme
 from app.ui.compact_pill import ToastAction, compute_toast_action_rects
 from app.ui.island_window import IslandWindow, _extract_zip_safely
-from app.ui.screenshot_editor import ImagePreviewDialog, ScreenshotEditorDialog, _pixelate_region
+from app.ui.screenshot_editor import (
+    ImagePreviewDialog,
+    ScreenshotEditorDialog,
+    _ArrowCmd,
+    _BlurCmd,
+    _CropCmd,
+    _RectCmd,
+    _StepCmd,
+    _TextCmd,
+    _pixelate_region,
+    _snap_arrow_end,
+    _snap_rect_square,
+)
 from tests._qt_helpers import clear_qt_warnings, ensure_qapp, pump_events, qt_warnings
 
 
@@ -181,6 +194,91 @@ class ContextualFeaturesTests(unittest.TestCase):
         prev.close()
         pump_events(0.04)
         self.assertEqual(qt_warnings, [], f"Warnings Qt en ScreenshotEditor: {qt_warnings}")
+
+    def test_phase_a_vector_editor_theme_and_cancelable_capture(self) -> None:
+        img = QImage(400, 300, QImage.Format.Format_ARGB32)
+        img.fill(QColor("#1E2430"))
+        shots_dir = self.tmp / "shots"
+        shots_dir.mkdir()
+        orig_path = shots_dir / "Captura_orig.png"
+        self.assertTrue(img.save(str(orig_path), "PNG"))
+
+        # Shift snapping helpers
+        snapped_a = _snap_arrow_end(QPointF(0, 0), QPointF(100, 12), shift_held=True)
+        self.assertLess(abs(snapped_a.y()), 1.0)
+        sq = _snap_rect_square(QPointF(10, 20), QPointF(90, 50), shift_held=True)
+        self.assertAlmostEqual(sq.width(), sq.height(), places=2)
+
+        light_theme = get_theme("minimal_snow")
+        dlg = ScreenshotEditorDialog(image_path=str(orig_path), theme=light_theme)
+        closed_flag: list[bool] = []
+        dlg.closed.connect(lambda: closed_flag.append(True))
+        dlg.show()
+        pump_events(0.04)
+
+        # Vector commands must NOT store QImage snapshots
+        c = dlg.canvas
+        c._commit_command(_ArrowCmd(QPointF(10, 10), QPointF(80, 10), QColor("#E0526D"), 4.0))
+        c._commit_command(_RectCmd(QRectF(20, 20, 60, 60), QColor("#22C55E"), 4.0))
+        c._commit_command(_StepCmd(QPointF(120, 40), c._next_step_number(), QColor("#38BDF8"), 14.0))
+        self.assertEqual(c._next_step_number(), 2)
+        c._commit_command(_StepCmd(QPointF(160, 40), c._next_step_number(), QColor("#38BDF8"), 14.0))
+        self.assertEqual(c._next_step_number(), 3)
+        c._commit_command(_TextCmd(QPointF(30, 120), "Paso clave", QColor("#FFFFFF"), 18.0))
+        c._commit_command(_BlurCmd(QRectF(200, 100, 60, 40), block_size=8))
+        c._commit_command(_CropCmd(QRectF(0, 0, 320, 240)))
+        self.assertEqual((c.image.width(), c.image.height()), (320, 240))
+        self.assertTrue(all(not isinstance(cmd, QImage) for cmd in c._undo_stack))
+
+        # Undo restores crop and step numbering coherently
+        self.assertTrue(c.undo())
+        self.assertEqual((c.image.width(), c.image.height()), (400, 300))
+        for _ in range(3):
+            self.assertTrue(c.undo())
+        self.assertEqual(c._next_step_number(), 2)
+        self.assertTrue(c.redo())
+        self.assertEqual(c._next_step_number(), 3)
+
+        # Ctrl+C copy MUST keep editor open
+        with mock.patch("PySide6.QtGui.QClipboard.setImage"):
+            dlg._copy_image()
+        pump_events(0.02)
+        self.assertFalse(closed_flag)
+
+        # _target_save_path MUST NOT overwrite the original capture
+        with mock.patch("app.ui.screenshot_editor.get_screenshots_dir", return_value=shots_dir):
+            target = dlg._target_save_path()
+            self.assertNotEqual(target.resolve(), orig_path.resolve())
+            self.assertIn("_edit", target.stem)
+            with mock.patch("PySide6.QtGui.QClipboard.setImage"):
+                saved = dlg._save_image(close_after=False)
+            self.assertIsNotNone(saved)
+            self.assertTrue(orig_path.exists())
+            self.assertEqual(dlg._target_save_path(), saved)
+
+        dlg.close()
+        pump_events(0.03)
+
+        # Light theme preview renders without Qt warnings
+        prev = ImagePreviewDialog(image_path=str(orig_path), theme=light_theme)
+        prev.show()
+        pump_events(0.03)
+        prev.resize(680, 440)
+        pump_events(0.02)
+        prev.close()
+        pump_events(0.03)
+
+        # Cancelable delayed capture timer
+        svc = ScreenshotService()
+        try:
+            svc.capture_region(delay_ms=5000)
+            self.assertTrue(svc._delay_timer.isActive())
+            self.assertTrue(svc.cancel_pending_capture())
+            self.assertFalse(svc._delay_timer.isActive())
+            self.assertFalse(svc.cancel_pending_capture())
+        finally:
+            svc.shutdown()
+        self.assertEqual(qt_warnings, [], f"Warnings Qt en Fase A: {qt_warnings}")
 
     def test_island_contextual_actions_and_clean_shutdown(self) -> None:
         st = StorageManager(self.tmp / "ctx_island.db")

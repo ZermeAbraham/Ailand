@@ -491,7 +491,7 @@ class ContextualActionsController(QObject):
         if not image_path or not Path(image_path).exists():
             return
         self._close_image_preview()
-        dlg = ImagePreviewDialog(image_path=image_path)
+        dlg = ImagePreviewDialog(image_path=image_path, theme=self._win._effective_theme())
         dlg.about_to_copy.connect(self._stamp_own_copy)
         dlg.edit_requested.connect(lambda p: QTimer.singleShot(0, lambda path=p: self.open_screenshot_editor(path)))
         dlg.closed.connect(lambda d=dlg: setattr(self, "image_preview", None) if self.image_preview is d else None)
@@ -522,7 +522,7 @@ class ContextualActionsController(QObject):
                 pass
         if w._state in ("expanded", "quick_ask"):
             w.collapse()
-        dlg = ScreenshotEditorDialog(image_path=image_path, image=image)
+        dlg = ScreenshotEditorDialog(image_path=image_path, image=image, theme=w._effective_theme())
         dlg.about_to_copy.connect(self._stamp_own_copy)
         dlg.image_copied.connect(lambda _img: self._stamp_own_copy())
         dlg.image_saved.connect(self.on_editor_image_saved)

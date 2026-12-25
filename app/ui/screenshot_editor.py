@@ -1,4 +1,4 @@
-"""Editor rápido y visor no modal de capturas de pantalla en PySide6 puro (estilo Nectar OLED-Wine)."""
+"""Editor rápido y visor no modal de capturas de pantalla en PySide6 puro (vectorial + ThemeSpec)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -14,6 +15,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
+    QFont,
     QGuiApplication,
     QIcon,
     QImage,
@@ -22,7 +24,6 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
-    QPixmap,
     QPolygonF,
     QShortcut,
 )
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -37,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from app.config import get_screenshots_dir, resource_path
 from app.icons import get_icon
+from app.themes import ThemeSpec, accent_foreground_color, get_theme, parse_css_color
 
 log = logging.getLogger("ailand.screenshot_editor")
 
@@ -56,6 +59,8 @@ _TOOL_ORDER: tuple[tuple[str, str, str], ...] = (
     ("rect", "Rect.", "4"),
     ("blur", "Difuminar", "5"),
     ("crop", "Recortar", "6"),
+    ("step", "Pasos", "7"),
+    ("text", "Texto", "8"),
 )
 
 _STROKE_PRESETS: tuple[tuple[str, float, str], ...] = (
@@ -63,6 +68,66 @@ _STROKE_PRESETS: tuple[tuple[str, float, str], ...] = (
     ("M", 3.8, "Trazo medio"),
     ("L", 6.2, "Trazo grueso"),
 )
+
+_MAX_VECTOR_UNDO = 60
+_MAX_SNAPSHOT_UNDO = 5
+
+
+@dataclass
+class _StrokeCmd:
+    points: list[QPointF]
+    color: QColor
+    width: float
+
+
+@dataclass
+class _ArrowCmd:
+    start: QPointF
+    end: QPointF
+    color: QColor
+    width: float
+
+
+@dataclass
+class _RectCmd:
+    rect: QRectF
+    color: QColor
+    width: float
+
+
+@dataclass
+class _BlurCmd:
+    rect: QRectF
+    block_size: int
+
+
+@dataclass
+class _CropCmd:
+    rect: QRectF
+
+
+@dataclass
+class _StepCmd:
+    center: QPointF
+    number: int
+    color: QColor
+    radius: float
+
+
+@dataclass
+class _TextCmd:
+    pos: QPointF
+    text: str
+    color: QColor
+    font_size: float
+
+
+@dataclass
+class _SnapshotCmd:
+    """Respaldo para llamadas directas a _push_undo() heredadas."""
+
+    before: QImage
+    after: Optional[QImage] = None
 
 
 def _load_window_icon() -> Optional[QIcon]:
@@ -150,27 +215,248 @@ def _draw_arrow(p: QPainter, start: QPointF, end: QPointF, color: QColor, width:
     p.drawPolygon(QPolygonF([end, p1, p2]))
 
 
+def _draw_step_badge(p: QPainter, center: QPointF, number: int, color: QColor, radius: float) -> None:
+    r = max(8.0, float(radius))
+    p.setPen(QPen(QColor("#FFFFFF"), max(1.5, r * 0.14)))
+    p.setBrush(color)
+    p.drawEllipse(center, r, r)
+
+    luma = (0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()) / 255.0
+    txt_col = QColor("#111318") if luma > 0.62 else QColor("#FFFFFF")
+    font = QFont("Segoe UI")
+    font.setPixelSize(max(9, int(round(r * 1.15))))
+    font.setBold(True)
+    p.setFont(font)
+    p.setPen(txt_col)
+    p.drawText(QRectF(center.x() - r, center.y() - r, r * 2.0, r * 2.0), Qt.AlignmentFlag.AlignCenter, str(number))
+
+
+def _draw_text_annotation(p: QPainter, pos: QPointF, text: str, color: QColor, font_size: float) -> None:
+    clean = str(text or "").strip()
+    if not clean:
+        return
+    font = QFont("Segoe UI")
+    font.setPixelSize(max(12, int(round(font_size))))
+    font.setBold(True)
+    p.setFont(font)
+    fm = p.fontMetrics()
+    pad_x = max(6.0, font_size * 0.35)
+    pad_y = max(3.0, font_size * 0.18)
+    tw = fm.horizontalAdvance(clean)
+    th = fm.height()
+    box = QRectF(pos.x(), pos.y(), tw + pad_x * 2.0, th + pad_y * 2.0)
+
+    luma = (0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()) / 255.0
+    bg = QColor(12, 10, 14, 195) if luma >= 0.45 else QColor(255, 255, 255, 210)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(bg)
+    p.drawRoundedRect(box, max(4.0, font_size * 0.28), max(4.0, font_size * 0.28))
+    p.setPen(color)
+    p.drawText(box, Qt.AlignmentFlag.AlignCenter, clean)
+
+
+def _snap_arrow_end(start: QPointF, end: QPointF, shift_held: bool) -> QPointF:
+    if not shift_held:
+        return end
+    dx = end.x() - start.x()
+    dy = end.y() - start.y()
+    dist = math.hypot(dx, dy)
+    if dist < 1.0:
+        return end
+    angle = math.atan2(dy, dx)
+    step = math.pi / 4.0
+    snapped = round(angle / step) * step
+    return QPointF(start.x() + math.cos(snapped) * dist, start.y() + math.sin(snapped) * dist)
+
+
+def _snap_rect_square(start: QPointF, end: QPointF, shift_held: bool) -> QRectF:
+    if not shift_held:
+        return QRectF(start, end).normalized()
+    dx = end.x() - start.x()
+    dy = end.y() - start.y()
+    side = max(abs(dx), abs(dy))
+    sx = 1.0 if dx >= 0 else -1.0
+    sy = 1.0 if dy >= 0 else -1.0
+    return QRectF(start, QPointF(start.x() + sx * side, start.y() + sy * side)).normalized()
+
+
+def _apply_command_to_image(image: QImage, cmd: object) -> QImage:
+    if image.isNull():
+        return image
+    if isinstance(cmd, _BlurCmd):
+        return _pixelate_region(image, cmd.rect, block_size=cmd.block_size)
+    if isinstance(cmd, _CropCmd):
+        r = cmd.rect.toAlignedRect().intersected(image.rect())
+        return image.copy(r) if (r.width() >= 8 and r.height() >= 8) else image
+
+    p = QPainter(image)
+    try:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if isinstance(cmd, _StrokeCmd):
+            if len(cmd.points) >= 2:
+                path = QPainterPath(cmd.points[0])
+                for q in cmd.points[1:]:
+                    path.lineTo(q)
+                p.setPen(
+                    QPen(cmd.color, cmd.width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                )
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(path)
+            elif cmd.points:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(cmd.color)
+                r_dot = cmd.width * 0.5
+                p.drawEllipse(cmd.points[0], r_dot, r_dot)
+        elif isinstance(cmd, _ArrowCmd):
+            _draw_arrow(p, cmd.start, cmd.end, cmd.color, cmd.width)
+        elif isinstance(cmd, _RectCmd):
+            p.setPen(
+                QPen(cmd.color, cmd.width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            )
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(cmd.rect, 4.0, 4.0)
+        elif isinstance(cmd, _StepCmd):
+            _draw_step_badge(p, cmd.center, cmd.number, cmd.color, cmd.radius)
+        elif isinstance(cmd, _TextCmd):
+            _draw_text_annotation(p, cmd.pos, cmd.text, cmd.color, cmd.font_size)
+    finally:
+        p.end()
+    return image
+
+
+def _build_editor_qss(theme: ThemeSpec, bar_obj: str, primary_obj: str) -> str:
+    win_bg = "#060406" if (theme.is_dark and theme.id in ("oled_black", "oled_obsidian")) else (
+        "#0E0B10" if theme.is_dark else "#F4F5F7"
+    )
+    bar_bg = "#0C070A" if (theme.is_dark and theme.id in ("oled_black", "oled_obsidian")) else (
+        parse_css_color(theme.surface_bg, "#141118" if theme.is_dark else "#FFFFFF").name()
+    )
+    text_col = theme.text_primary
+    muted_col = theme.text_muted if theme.is_dark else "#4B5563"
+    btn_bg = "rgba(255, 255, 255, 16)" if theme.is_dark else "rgba(17, 24, 39, 14)"
+    btn_hover = "rgba(255, 255, 255, 30)" if theme.is_dark else "rgba(17, 24, 39, 26)"
+    btn_dis_bg = "rgba(255, 255, 255, 7)" if theme.is_dark else "rgba(17, 24, 39, 7)"
+    btn_dis_fg = "rgba(255, 255, 255, 72)" if theme.is_dark else "rgba(17, 24, 39, 92)"
+    border_col = "rgba(255, 255, 255, 22)" if theme.is_dark else "rgba(17, 24, 39, 22)"
+    accent = theme.accent or "#E0526D"
+    on_accent = accent_foreground_color(theme)
+    return f"""
+        QWidget {{
+            background-color: {win_bg};
+            color: {text_col};
+            font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+            font-size: 12px;
+        }}
+        QFrame#{bar_obj} {{
+            background-color: {bar_bg};
+            border-bottom: 1px solid {border_col};
+        }}
+        QLabel#EditorStatus {{
+            color: {muted_col};
+            background-color: {bar_bg};
+            border-top: 1px solid {border_col};
+            font-size: 11px;
+            padding: 4px 10px;
+        }}
+        QPushButton {{
+            background-color: {btn_bg};
+            color: {text_col};
+            border: none;
+            border-radius: 8px;
+            padding: 5px 9px;
+            font-weight: 600;
+        }}
+        QPushButton:hover {{
+            background-color: {btn_hover};
+        }}
+        QPushButton:disabled {{
+            color: {btn_dis_fg};
+            background-color: {btn_dis_bg};
+        }}
+        QPushButton[active="true"] {{
+            background-color: {accent};
+            color: {on_accent};
+        }}
+        QPushButton#{primary_obj} {{
+            background-color: {accent};
+            color: {on_accent};
+        }}
+        QPushButton#{primary_obj}:hover {{
+            background-color: {QColor(accent).lighter(115).name()};
+        }}
+    """
+
+
+class _SmoothImageView(QWidget):
+    """Dibuja una QImage escalada suavemente en paintEvent sin recrear QPixmap por píxel."""
+
+    def __init__(self, image: QImage, bg_color: QColor, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._image = image
+        self._bg_color = bg_color
+        self.setMinimumSize(420, 260)
+
+    def set_theme_bg(self, bg_color: QColor) -> None:
+        self._bg_color = bg_color
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        try:
+            p.fillRect(self.rect(), self._bg_color)
+            if self._image.isNull():
+                p.setPen(QColor("#9CA3AF"))
+                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No se pudo cargar la imagen.")
+                return
+            pad = 12.0
+            avail_w = max(10.0, self.width() - pad * 2.0)
+            avail_h = max(10.0, self.height() - pad * 2.0)
+            iw = float(self._image.width())
+            ih = float(self._image.height())
+            scale = min(avail_w / iw, avail_h / ih)
+            dw = iw * scale
+            dh = ih * scale
+            target = QRectF((self.width() - dw) * 0.5, (self.height() - dh) * 0.5, dw, dh)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.drawImage(target, self._image)
+        finally:
+            p.end()
+
+
 class _AnnotationCanvas(QWidget):
-    """Lienzo escalado con mapeo exacto widget <-> píxeles reales, undo/redo y marcador."""
+    """Lienzo vectorial ligero con mapeo exacto widget <-> píxeles reales, undo/redo, Shift, pasos y texto."""
 
     crop_selection_changed = Signal(bool)
     history_changed = Signal(bool, bool)  # can_undo, can_redo
+    text_input_active_changed = Signal(bool)
 
-    def __init__(self, image: QImage, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        image: QImage,
+        bg_color: Optional[QColor] = None,
+        accent_color: Optional[QColor] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setMinimumSize(460, 280)
-        self._image = image.convertToFormat(QImage.Format.Format_ARGB32) if not image.isNull() else QImage()
-        self._undo_stack: list[QImage] = []
-        self._redo_stack: list[QImage] = []
-        self._tool = "pen"  # "pen" | "highlight" | "arrow" | "rect" | "blur" | "crop"
+        self._base_image = image.convertToFormat(QImage.Format.Format_ARGB32) if not image.isNull() else QImage()
+        self._image = self._base_image.copy() if not self._base_image.isNull() else QImage()
+        self._bg_color = bg_color if (bg_color and bg_color.isValid()) else QColor("#060406")
+        self._accent = accent_color if (accent_color and accent_color.isValid()) else QColor("#E0526D")
+        self._undo_stack: list[object] = []
+        self._redo_stack: list[object] = []
+        self._tool = "pen"  # "pen" | "highlight" | "arrow" | "rect" | "blur" | "crop" | "step" | "text"
         self._color = QColor("#E0526D")
         self._stroke_width = 3.8
         self._dragging = False
+        self._shift_held = False
         self._start_pt = QPointF()
         self._cur_pt = QPointF()
         self._pen_points: list[QPointF] = []
         self._crop_rect = QRectF()
+        self._text_edit: Optional[QLineEdit] = None
+        self._text_img_pos = QPointF()
         self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
 
     @property
@@ -192,12 +478,70 @@ class _AnnotationCanvas(QWidget):
     def _emit_history(self) -> None:
         self.history_changed.emit(bool(self._undo_stack), bool(self._redo_stack))
 
+    def _next_step_number(self) -> int:
+        return 1 + sum(1 for c in self._undo_stack if isinstance(c, _StepCmd))
+
+    def _cancel_text_input(self) -> None:
+        ed = self._text_edit
+        if ed is None:
+            return
+        self._text_edit = None
+        ed.hide()
+        ed.deleteLater()
+        self.text_input_active_changed.emit(False)
+
+    def _commit_text_input(self) -> None:
+        ed = self._text_edit
+        if ed is None:
+            return
+        text = ed.text().strip()
+        pos = QPointF(self._text_img_pos)
+        self._cancel_text_input()
+        if not text or self._image.isNull():
+            return
+        font_sz = max(14.0, self._effective_stroke_width() * 4.2)
+        cmd = _TextCmd(pos=pos, text=text, color=QColor(self._color), font_size=font_sz)
+        self._commit_command(cmd)
+
+    def _open_text_input(self, img_pt: QPointF, widget_pt: QPointF) -> None:
+        self._cancel_text_input()
+        ed = QLineEdit(self)
+        ed.setPlaceholderText("Escribe y Enter...")
+        ed.setFixedWidth(210)
+        ed.setStyleSheet(
+            f"QLineEdit {{ background: rgba(12,10,14,230); color: {self._color.name()}; "
+            f"border: 1px solid {self._accent.name()}; border-radius: 6px; padding: 3px 6px; font-weight: 600; }}"
+        )
+        wx = max(8, min(int(widget_pt.x()), max(8, self.width() - 220)))
+        wy = max(8, min(int(widget_pt.y()), max(8, self.height() - 32)))
+        ed.move(wx, wy)
+        self._text_img_pos = img_pt
+        self._text_edit = ed
+
+        orig_key = ed.keyPressEvent
+
+        def _on_key(ev) -> None:
+            if ev.key() == Qt.Key.Key_Escape:
+                ev.accept()
+                self._cancel_text_input()
+                return
+            orig_key(ev)
+
+        ed.keyPressEvent = _on_key
+        ed.returnPressed.connect(self._commit_text_input)
+        self.text_input_active_changed.emit(True)
+        ed.show()
+        ed.setFocus(Qt.FocusReason.MouseFocusReason)
+
     def set_tool(self, tool: str) -> None:
-        if tool in ("pen", "highlight", "arrow", "rect", "blur", "crop"):
+        if tool in ("pen", "highlight", "arrow", "rect", "blur", "crop", "step", "text"):
+            if tool != "text":
+                self._cancel_text_input()
             self._tool = tool
             if tool != "crop":
                 self._crop_rect = QRectF()
                 self.crop_selection_changed.emit(False)
+            self.setCursor(QCursor(Qt.CursorShape.IBeamCursor if tool == "text" else Qt.CursorShape.CrossCursor))
             self.update()
 
     def set_color(self, hex_color: str) -> None:
@@ -208,20 +552,76 @@ class _AnnotationCanvas(QWidget):
     def set_stroke_width(self, width: float) -> None:
         self._stroke_width = max(1.5, min(14.0, float(width)))
 
-    def _push_undo(self) -> None:
+    def _trim_undo_stack(self) -> None:
+        # Limitar snapshots heredados para acotar RAM y comandos vectoriales a 60
+        snaps = [i for i, c in enumerate(self._undo_stack) if isinstance(c, _SnapshotCmd)]
+        while len(snaps) > _MAX_SNAPSHOT_UNDO:
+            drop_idx = snaps.pop(0)
+            dropped = self._undo_stack.pop(drop_idx)
+            if isinstance(dropped, _SnapshotCmd) and dropped.after is not None:
+                self._base_image = dropped.after.copy()
+            snaps = [i for i, c in enumerate(self._undo_stack) if isinstance(c, _SnapshotCmd)]
+
+        while len(self._undo_stack) > _MAX_VECTOR_UNDO:
+            oldest = self._undo_stack.pop(0)
+            if isinstance(oldest, _SnapshotCmd):
+                if oldest.after is not None:
+                    self._base_image = oldest.after.copy()
+            else:
+                self._base_image = _apply_command_to_image(self._base_image, oldest)
+
+    def _commit_command(self, cmd: object) -> None:
         if self._image.isNull():
             return
-        self._undo_stack.append(self._image.copy())
-        if len(self._undo_stack) > 20:
-            self._undo_stack.pop(0)
+        self._image = _apply_command_to_image(self._image, cmd)
+        self._undo_stack.append(cmd)
         self._redo_stack.clear()
+        self._trim_undo_stack()
+        self._emit_history()
+        self.update()
+
+    def _push_undo(self) -> None:
+        """Compatibilidad heredada: guarda snapshot únicamente si se muta _image fuera de comandos."""
+        if self._image.isNull():
+            return
+        self._undo_stack.append(_SnapshotCmd(before=self._image.copy()))
+        self._redo_stack.clear()
+        self._trim_undo_stack()
         self._emit_history()
 
+    def _recompose_from_history(self) -> None:
+        if self._base_image.isNull():
+            self._image = QImage()
+            return
+        start_idx = 0
+        img = self._base_image.copy()
+        for i in range(len(self._undo_stack) - 1, -1, -1):
+            c = self._undo_stack[i]
+            if isinstance(c, _SnapshotCmd) and c.after is not None:
+                img = c.after.copy()
+                start_idx = i + 1
+                break
+        for c in self._undo_stack[start_idx:]:
+            if isinstance(c, _SnapshotCmd):
+                if c.after is not None:
+                    img = c.after.copy()
+                continue
+            img = _apply_command_to_image(img, c)
+        self._image = img
+
     def undo(self) -> bool:
+        self._cancel_text_input()
         if not self._undo_stack:
             return False
-        self._redo_stack.append(self._image.copy())
-        self._image = self._undo_stack.pop()
+        cmd = self._undo_stack.pop()
+        if isinstance(cmd, _SnapshotCmd):
+            if cmd.after is None:
+                cmd.after = self._image.copy()
+            self._image = cmd.before.copy()
+            self._redo_stack.append(cmd)
+        else:
+            self._redo_stack.append(cmd)
+            self._recompose_from_history()
         self._crop_rect = QRectF()
         self.crop_selection_changed.emit(False)
         self._emit_history()
@@ -229,10 +629,16 @@ class _AnnotationCanvas(QWidget):
         return True
 
     def redo(self) -> bool:
+        self._cancel_text_input()
         if not self._redo_stack:
             return False
-        self._undo_stack.append(self._image.copy())
-        self._image = self._redo_stack.pop()
+        cmd = self._redo_stack.pop()
+        if isinstance(cmd, _SnapshotCmd) and cmd.after is not None:
+            self._image = cmd.after.copy()
+            self._undo_stack.append(cmd)
+        else:
+            self._image = _apply_command_to_image(self._image, cmd)
+            self._undo_stack.append(cmd)
         self._crop_rect = QRectF()
         self.crop_selection_changed.emit(False)
         self._emit_history()
@@ -245,11 +651,9 @@ class _AnnotationCanvas(QWidget):
         r = self._crop_rect.toAlignedRect().intersected(self._image.rect())
         if r.width() < 8 or r.height() < 8:
             return False
-        self._push_undo()
-        self._image = self._image.copy(r)
         self._crop_rect = QRectF()
         self.crop_selection_changed.emit(False)
-        self.update()
+        self._commit_command(_CropCmd(rect=QRectF(r)))
         return True
 
     def _effective_stroke_width(self) -> float:
@@ -285,11 +689,25 @@ class _AnnotationCanvas(QWidget):
         ny = max(0.0, min(1.0, (pt.y() - disp.top()) / disp.height()))
         return QPointF(nx * self._image.width(), ny * self._image.height())
 
+    def _blur_block_size(self) -> int:
+        min_side = min(self._image.width(), self._image.height())
+        return max(8, min(28, int(round(min_side / 60.0))))
+
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton or self._image.isNull():
             return
         pt = self._widget_to_image(event.position())
+        if self._tool == "step":
+            radius = max(12.0, self._effective_stroke_width() * 3.8)
+            cmd = _StepCmd(center=pt, number=self._next_step_number(), color=QColor(self._color), radius=radius)
+            self._commit_command(cmd)
+            return
+        if self._tool == "text":
+            self._open_text_input(pt, event.position())
+            return
+
         self._dragging = True
+        self._shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         self._start_pt = pt
         self._cur_pt = pt
         if self._tool in ("pen", "highlight"):
@@ -301,6 +719,7 @@ class _AnnotationCanvas(QWidget):
     def mouseMoveEvent(self, event) -> None:
         if not self._dragging or self._image.isNull():
             return
+        self._shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         pt = self._widget_to_image(event.position())
         self._cur_pt = pt
         if self._tool in ("pen", "highlight"):
@@ -313,6 +732,8 @@ class _AnnotationCanvas(QWidget):
         if event.button() != Qt.MouseButton.LeftButton or not self._dragging or self._image.isNull():
             return
         self._dragging = False
+        shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self._shift_held = shift_held
         end_pt = self._widget_to_image(event.position())
         self._cur_pt = end_pt
 
@@ -325,63 +746,40 @@ class _AnnotationCanvas(QWidget):
         if self._tool == "blur":
             rect = QRectF(self._start_pt, end_pt).normalized()
             if rect.width() >= 4.0 and rect.height() >= 4.0:
-                self._push_undo()
-                self._image = _pixelate_region(self._image, rect, block_size=max(8, self._image.width() // 70))
-            self.update()
+                self._commit_command(_BlurCmd(rect=rect, block_size=self._blur_block_size()))
+            else:
+                self.update()
             return
 
+        stroke_w = self._effective_stroke_width()
+        col = self._effective_color()
         if self._tool == "arrow":
-            if math.hypot(end_pt.x() - self._start_pt.x(), end_pt.y() - self._start_pt.y()) < 2.0:
+            snapped_end = _snap_arrow_end(self._start_pt, end_pt, shift_held)
+            if math.hypot(snapped_end.x() - self._start_pt.x(), snapped_end.y() - self._start_pt.y()) < 2.0:
                 self.update()
                 return
-        elif self._tool == "rect":
-            r = QRectF(self._start_pt, end_pt).normalized()
+            self._commit_command(_ArrowCmd(start=QPointF(self._start_pt), end=snapped_end, color=col, width=stroke_w))
+            return
+
+        if self._tool == "rect":
+            r = _snap_rect_square(self._start_pt, end_pt, shift_held)
             if r.width() < 2.0 or r.height() < 2.0:
                 self.update()
                 return
+            self._commit_command(_RectCmd(rect=r, color=col, width=stroke_w))
+            return
 
-        self._push_undo()
-        p = QPainter(self._image)
-        try:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            stroke_w = self._effective_stroke_width()
-            col = self._effective_color()
-            if self._tool in ("pen", "highlight"):
-                if len(self._pen_points) >= 2:
-                    path = QPainterPath(self._pen_points[0])
-                    for q in self._pen_points[1:]:
-                        path.lineTo(q)
-                    p.setPen(
-                        QPen(col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-                    )
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.drawPath(path)
-                else:
-                    # Punto limpio al hacer clic simple
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(col)
-                    r_dot = stroke_w * 0.5
-                    p.drawEllipse(self._start_pt, r_dot, r_dot)
-            elif self._tool == "arrow":
-                _draw_arrow(p, self._start_pt, end_pt, col, stroke_w)
-            elif self._tool == "rect":
-                r = QRectF(self._start_pt, end_pt).normalized()
-                p.setPen(
-                    QPen(col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-                )
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRoundedRect(r, 4.0, 4.0)
-        finally:
-            p.end()
-        self._pen_points.clear()
-        self.update()
+        if self._tool in ("pen", "highlight"):
+            pts = list(self._pen_points) if self._pen_points else [QPointF(self._start_pt)]
+            self._pen_points.clear()
+            self._commit_command(_StrokeCmd(points=pts, color=col, width=stroke_w))
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         try:
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            p.fillRect(self.rect(), QColor("#060406"))
+            p.fillRect(self.rect(), self._bg_color)
 
             disp = self._image_display_rect()
             if disp.isEmpty():
@@ -418,9 +816,11 @@ class _AnnotationCanvas(QWidget):
                     r_dot = preview_w * 0.5
                     p.drawEllipse(_to_w(self._pen_points[0]), r_dot, r_dot)
             elif self._dragging and self._tool == "arrow":
-                _draw_arrow(p, _to_w(self._start_pt), _to_w(self._cur_pt), col, preview_w)
+                end_pt = _snap_arrow_end(self._start_pt, self._cur_pt, self._shift_held)
+                _draw_arrow(p, _to_w(self._start_pt), _to_w(end_pt), col, preview_w)
             elif self._dragging and self._tool == "rect":
-                r = QRectF(_to_w(self._start_pt), _to_w(self._cur_pt)).normalized()
+                r_img = _snap_rect_square(self._start_pt, self._cur_pt, self._shift_held)
+                r = QRectF(_to_w(r_img.topLeft()), _to_w(r_img.bottomRight())).normalized()
                 p.setPen(
                     QPen(col, preview_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
                 )
@@ -429,7 +829,9 @@ class _AnnotationCanvas(QWidget):
             elif self._dragging and self._tool == "blur":
                 r = QRectF(_to_w(self._start_pt), _to_w(self._cur_pt)).normalized()
                 p.setPen(QPen(QColor(255, 255, 255, 190), 1.4, Qt.PenStyle.DashLine))
-                p.setBrush(QColor(224, 82, 109, 44))
+                fill = QColor(self._accent)
+                fill.setAlpha(44)
+                p.setBrush(fill)
                 p.drawRect(r)
             elif self._tool == "crop" and not self._crop_rect.isEmpty():
                 cr = QRectF(_to_w(self._crop_rect.topLeft()), _to_w(self._crop_rect.bottomRight())).normalized()
@@ -438,11 +840,10 @@ class _AnnotationCanvas(QWidget):
                 cut = QPainterPath()
                 cut.addRect(cr)
                 p.fillPath(shade.subtracted(cut), QColor(0, 0, 0, 152))
-                p.setPen(QPen(QColor("#E0526D"), 1.6))
+                p.setPen(QPen(self._accent, 1.6))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(cr)
 
-                # Guías de esquina
                 gl = min(14.0, cr.width() * 0.25, cr.height() * 0.25)
                 if gl >= 4.0:
                     p.setPen(QPen(QColor("#FFFFFF"), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
@@ -455,7 +856,6 @@ class _AnnotationCanvas(QWidget):
                         p.drawLine(QPointF(cx, cy), QPointF(cx + dx, cy))
                         p.drawLine(QPointF(cx, cy), QPointF(cx, cy + dy))
 
-                # Badge de dimensiones reales
                 aligned = self._crop_rect.toAlignedRect().intersected(self._image.rect())
                 if aligned.width() >= 4 and aligned.height() >= 4:
                     txt = f"{aligned.width()} × {aligned.height()} px"
@@ -463,7 +863,11 @@ class _AnnotationCanvas(QWidget):
                     bw = fm.horizontalAdvance(txt) + 14.0
                     bh = 22.0
                     bx = max(disp.left() + 4.0, min(cr.left(), disp.right() - bw - 4.0))
-                    by = cr.top() - bh - 6.0 if cr.top() - disp.top() > bh + 10.0 else min(disp.bottom() - bh - 4.0, cr.bottom() + 6.0)
+                    by = (
+                        cr.top() - bh - 6.0
+                        if cr.top() - disp.top() > bh + 10.0
+                        else min(disp.bottom() - bh - 4.0, cr.bottom() + 6.0)
+                    )
                     badge = QRectF(bx, by, bw, bh)
                     p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
                     p.setBrush(QColor(10, 6, 9, 224))
@@ -475,14 +879,20 @@ class _AnnotationCanvas(QWidget):
 
 
 class ImagePreviewDialog(QWidget):
-    """Visor no modal independiente para imágenes del portapapeles (sin dlg.exec() peligroso)."""
+    """Visor no modal independiente para imágenes del portapapeles (sin QPixmap recreado por píxel)."""
 
     closed = Signal()
     edit_requested = Signal(str)
     about_to_copy = Signal()
 
-    def __init__(self, image_path: str, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        image_path: str,
+        theme: Optional[ThemeSpec] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
+        self._theme = theme or get_theme("oled_obsidian")
         self._image_path = str(image_path or "").strip()
         self._image = _load_image_safe(self._image_path)
         self.setWindowTitle(f"Ailand — {Path(self._image_path).name if self._image_path else 'Vista previa'}")
@@ -492,38 +902,9 @@ class ImagePreviewDialog(QWidget):
         if icon is not None:
             self.setWindowIcon(icon)
 
-        self.setStyleSheet(
-            """
-            QWidget {
-                background-color: #060506;
-                color: #F5F5F7;
-                font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
-                font-size: 12px;
-            }
-            QFrame#PreviewBar {
-                background-color: #0C070A;
-                border-bottom: 1px solid rgba(255, 255, 255, 20);
-            }
-            QPushButton {
-                background-color: rgba(255, 255, 255, 14);
-                color: #F5F5F7;
-                border: none;
-                border-radius: 8px;
-                padding: 5px 10px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: rgba(255, 255, 255, 28);
-            }
-            QPushButton#EditBtn {
-                background-color: #E0526D;
-                color: #FFFFFF;
-            }
-            QPushButton#EditBtn:hover {
-                background-color: #F0758C;
-            }
-            """
-        )
+        self.setStyleSheet(_build_editor_qss(self._theme, "PreviewBar", "EditBtn"))
+        on_accent = accent_foreground_color(self._theme)
+        btn_fg = self._theme.text_primary
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -537,17 +918,19 @@ class ImagePreviewDialog(QWidget):
 
         name = Path(self._image_path).name if self._image_path else "Imagen"
         dims = f"{self._image.width()} × {self._image.height()} px" if not self._image.isNull() else ""
-        title_lbl = QLabel(f"<b>{name}</b>" + (f"  <span style='color:rgba(255,255,255,140)'>{dims}</span>" if dims else ""))
+        muted_css = "rgba(255,255,255,140)" if self._theme.is_dark else "#6B7280"
+        title_lbl = QLabel(f"<b>{name}</b>" + (f"  <span style='color:{muted_css}'>{dims}</span>" if dims else ""))
         bl.addWidget(title_lbl, 1)
 
         btn_edit = QPushButton("Editar")
         btn_edit.setObjectName("EditBtn")
+        btn_edit.setStyleSheet(f"color: {on_accent};")
         btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_edit.clicked.connect(self._on_edit_clicked)
         bl.addWidget(btn_edit)
 
         btn_copy = QPushButton("Copiar")
-        btn_copy.setIcon(get_icon("copy", 13, "#FFFFFF"))
+        btn_copy.setIcon(get_icon("copy", 13, btn_fg))
         btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_copy.clicked.connect(self._on_copy_clicked)
         bl.addWidget(btn_copy)
@@ -563,11 +946,9 @@ class ImagePreviewDialog(QWidget):
         bl.addWidget(btn_close)
         root.addWidget(bar)
 
-        self._img_lbl = QLabel()
-        self._img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._img_lbl.setStyleSheet("padding: 12px; background: #060506;")
-        self._img_lbl.setMinimumSize(420, 260)
-        root.addWidget(self._img_lbl, 1)
+        bg = QColor("#060506" if self._theme.is_dark else "#F4F5F7")
+        self._img_view = _SmoothImageView(self._image, bg, self)
+        root.addWidget(self._img_view, 1)
 
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
         QShortcut(QKeySequence.StandardKey.Copy, self, self._on_copy_clicked)
@@ -581,25 +962,6 @@ class ImagePreviewDialog(QWidget):
             self.move(ag.center().x() - w // 2, ag.center().y() - h // 2)
         else:
             self.resize(720, 480)
-        self._refresh_pixmap()
-
-    def _refresh_pixmap(self) -> None:
-        if self._image.isNull():
-            self._img_lbl.setText("No se pudo cargar la imagen.")
-            return
-        avail_w = max(120, self._img_lbl.width() - 24)
-        avail_h = max(120, self._img_lbl.height() - 24)
-        px = QPixmap.fromImage(self._image).scaled(
-            avail_w,
-            avail_h,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self._img_lbl.setPixmap(px)
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._refresh_pixmap()
 
     def _on_edit_clicked(self) -> None:
         path = self._image_path
@@ -629,7 +991,7 @@ class ImagePreviewDialog(QWidget):
 
 
 class ScreenshotEditorDialog(QWidget):
-    """Ventana ligera para anotar, difuminar, recortar y guardar capturas cerrándose al instante."""
+    """Ventana ligera vectorial para anotar, difuminar, recortar y guardar capturas."""
 
     image_saved = Signal(str, QImage)
     image_copied = Signal(QImage)
@@ -641,9 +1003,11 @@ class ScreenshotEditorDialog(QWidget):
         self,
         image_path: str = "",
         image: Optional[QImage] = None,
+        theme: Optional[ThemeSpec] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self._theme = theme or get_theme("oled_obsidian")
         self.setWindowTitle("Ailand — Editor rápido de capturas")
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -652,7 +1016,8 @@ class ScreenshotEditorDialog(QWidget):
             self.setWindowIcon(icon)
 
         self._source_path = str(image_path or "").strip()
-        self._active_color = "#E0526D"
+        self._saved_edit_path: Optional[Path] = None
+        self._active_color = self._theme.accent or "#E0526D"
         self._active_stroke = 3.8
 
         loaded = (
@@ -663,46 +1028,8 @@ class ScreenshotEditorDialog(QWidget):
         if loaded.isNull() and self._source_path:
             loaded = _load_image_safe(self._source_path)
 
-        self.setStyleSheet(
-            """
-            QWidget {
-                background-color: #060406;
-                color: #F5F5F7;
-                font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
-                font-size: 12px;
-            }
-            QFrame#EditorBar {
-                background-color: #0C070A;
-                border-bottom: 1px solid rgba(255, 255, 255, 20);
-            }
-            QPushButton {
-                background-color: rgba(255, 255, 255, 14);
-                color: #F5F5F7;
-                border: none;
-                border-radius: 8px;
-                padding: 5px 9px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: rgba(255, 255, 255, 28);
-            }
-            QPushButton:disabled {
-                color: rgba(255, 255, 255, 70);
-                background-color: rgba(255, 255, 255, 7);
-            }
-            QPushButton[active="true"] {
-                background-color: #E0526D;
-                color: #FFFFFF;
-            }
-            QPushButton#SaveBtn {
-                background-color: #E0526D;
-                color: #FFFFFF;
-            }
-            QPushButton#SaveBtn:hover {
-                background-color: #F0758C;
-            }
-            """
-        )
+        self.setStyleSheet(_build_editor_qss(self._theme, "EditorBar", "SaveBtn"))
+        btn_fg = self._theme.text_primary
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -767,12 +1094,12 @@ class ScreenshotEditorDialog(QWidget):
         bl.addWidget(self.btn_redo)
 
         self.btn_copy = QPushButton("Copiar")
-        self.btn_copy.setIcon(get_icon("copy", 13, "#FFFFFF"))
+        self.btn_copy.setIcon(get_icon("copy", 13, btn_fg))
         self.btn_copy.clicked.connect(self._copy_image)
         bl.addWidget(self.btn_copy)
 
         self.btn_shelf = QPushButton("Estante")
-        self.btn_shelf.setIcon(get_icon("shelf", 13, "#FFFFFF"))
+        self.btn_shelf.setIcon(get_icon("shelf", 13, btn_fg))
         self.btn_shelf.clicked.connect(self._send_to_shelf)
         bl.addWidget(self.btn_shelf)
 
@@ -788,18 +1115,20 @@ class ScreenshotEditorDialog(QWidget):
 
         root.addWidget(bar)
 
-        self.canvas = _AnnotationCanvas(loaded, self)
+        canvas_bg = QColor("#060406" if self._theme.is_dark else "#ECEFF3")
+        canvas_accent = QColor(self._theme.accent or "#E0526D")
+        self.canvas = _AnnotationCanvas(loaded, bg_color=canvas_bg, accent_color=canvas_accent, parent=self)
+        self.canvas.set_color(self._active_color)
         self.canvas.crop_selection_changed.connect(self.btn_apply_crop.setVisible)
         self.canvas.history_changed.connect(self._on_history_changed)
+        self.canvas.text_input_active_changed.connect(self._set_single_key_shortcuts_enabled)
         root.addWidget(self.canvas, 1)
 
         self._status = QLabel(
             f" {Path(self._source_path).name if self._source_path else 'Captura'}"
-            "  •  1-6 herramientas  •  Ctrl+Z/Y deshacer/rehacer  •  Ctrl+S guardar y cerrar  •  Esc cerrar"
+            "  •  1-8 herramientas  •  Shift rectas/cuadrados  •  Ctrl+C copiar  •  Ctrl+S guardar y cerrar  •  Esc cerrar"
         )
-        self._status.setStyleSheet(
-            "color: rgba(255,255,255,140); font-size: 11px; padding: 4px 10px; background: #0B0609;"
-        )
+        self._status.setObjectName("EditorStatus")
         root.addWidget(self._status)
 
         QShortcut(QKeySequence.StandardKey.Undo, self, self._undo)
@@ -807,11 +1136,13 @@ class ScreenshotEditorDialog(QWidget):
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self._redo)
         QShortcut(QKeySequence.StandardKey.Copy, self, self._copy_image)
         QShortcut(QKeySequence.StandardKey.Save, self, lambda: self._save_image(close_after=True))
-        QShortcut(QKeySequence(Qt.Key.Key_Return), self, self._apply_crop)
-        QShortcut(QKeySequence(Qt.Key.Key_Enter), self, self._apply_crop)
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
+
+        self._single_key_shortcuts: list[QShortcut] = []
+        self._single_key_shortcuts.append(QShortcut(QKeySequence(Qt.Key.Key_Return), self, self._apply_crop))
+        self._single_key_shortcuts.append(QShortcut(QKeySequence(Qt.Key.Key_Enter), self, self._apply_crop))
+        self._single_key_shortcuts.append(QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close))
         for tid, _lbl, key_hint in _TOOL_ORDER:
-            QShortcut(QKeySequence(key_hint), self, lambda t=tid: self._select_tool(t))
+            self._single_key_shortcuts.append(QShortcut(QKeySequence(key_hint), self, lambda t=tid: self._select_tool(t)))
 
         scr = QGuiApplication.primaryScreen()
         if scr is not None:
@@ -823,14 +1154,20 @@ class ScreenshotEditorDialog(QWidget):
         else:
             self.resize(920, 580)
 
+    def _set_single_key_shortcuts_enabled(self, text_active: bool) -> None:
+        enabled = not bool(text_active)
+        for sc in self._single_key_shortcuts:
+            sc.setEnabled(enabled)
+
     def _on_history_changed(self, can_undo: bool, can_redo: bool) -> None:
         self.btn_undo.setEnabled(bool(can_undo))
         self.btn_redo.setEnabled(bool(can_redo))
 
     def _apply_color_dot_styles(self) -> None:
+        ring = "#FFFFFF" if self._theme.is_dark else "#111827"
         for col, btn in self._color_btns.items():
             is_active = col.upper() == self._active_color.upper()
-            border = "2px solid #FFFFFF" if is_active else "2px solid transparent"
+            border = f"2px solid {ring}" if is_active else "2px solid transparent"
             btn.setProperty("active", is_active)
             btn.setStyleSheet(
                 f"QPushButton#ColorDot {{ background-color: {col}; border-radius: 9px; padding: 0px; border: {border}; }}"
@@ -868,14 +1205,26 @@ class ScreenshotEditorDialog(QWidget):
             self._status.setText(f" Recorte aplicado ({img.width()} × {img.height()} px).")
 
     def _target_save_path(self) -> Path:
+        if self._saved_edit_path is not None:
+            return self._saved_edit_path
+
         shots_dir = get_screenshots_dir()
         if self._source_path:
             sp = Path(self._source_path)
+            stem = sp.stem
+            base_dir = shots_dir
             try:
                 if sp.resolve().parent == shots_dir.resolve():
-                    return sp
+                    base_dir = sp.parent
             except OSError:
                 pass
+            candidate = base_dir / f"{stem}_edit.png"
+            idx = 2
+            while candidate.exists():
+                candidate = base_dir / f"{stem}_edit_{idx}.png"
+                idx += 1
+            return candidate
+
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out = shots_dir / f"Captura_Editada_{stamp}.png"
         idx = 1
@@ -893,8 +1242,7 @@ class ScreenshotEditorDialog(QWidget):
         if cb is not None:
             cb.setImage(img)
         self.image_copied.emit(img)
-        self._status.setText(" Copiada al portapapeles.")
-        self.close()
+        self._status.setText(" Copiada al portapapeles (editor abierto — Esc o Guardar para cerrar).")
 
     def _save_image(self, close_after: bool = True) -> Optional[Path]:
         if self.canvas.has_crop_selection:
@@ -906,6 +1254,7 @@ class ScreenshotEditorDialog(QWidget):
         out = self._target_save_path()
         try:
             if img.save(str(out), "PNG"):
+                self._saved_edit_path = out
                 self._source_path = str(out)
                 self.about_to_copy.emit()
                 cb = QGuiApplication.clipboard()
