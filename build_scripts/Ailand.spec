@@ -1,104 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand v4.5.0."""
+"""Especificación PyInstaller (--onedir) para arranque instantáneo de Ailand."""
 
+import sys
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all, collect_data_files
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 winrt_datas, winrt_bins, winrt_imports = collect_all("winrt")
 tz_datas = collect_data_files("tzdata")
+app_imports = collect_submodules("app", on_error="raise")
+module_imports = collect_submodules("modules", on_error="raise")
+if not app_imports or not module_imports:
+    raise RuntimeError(
+        f"collect_submodules incompleto: app={len(app_imports)}, modules={len(module_imports)}"
+    )
 
 hidden_imports = sorted(
-    set(
-        winrt_imports
-        + [
-            "zoneinfo",
-            "app.ui.design_widgets",
-            "app.ui.minimal_hub",
-            "app.ui.weather_tab",
-            "app.ui.clipboard_tab",
-            "app.ui.gemini_tab",
-            "app.ui.shelf_tab",
-            "app.ui.settings",
-            "app.ui.settings.widgets",
-            "app.ui.settings.general_page",
-            "app.ui.settings.appearance_page",
-            "app.ui.settings.displays_page",
-            "app.ui.settings.modules_page",
-            "app.ui.settings.integrations_page",
-            "app.ui.settings.system_page",
-            "app.ui.settings_tab",
-            "app.ui.settings_window",
-            "app.ui.notifications_tab",
-            "app.ui.onboarding_dialog",
-            "app.ui.gamer_hub",
-            "app.ui.gamer_hub.widgets",
-            "app.ui.gamer_hub.perf_page",
-            "app.ui.gamer_hub.games_page",
-            "app.ui.gamer_hub.display_page",
-            "app.ui.gamer_hub.devices_page",
-            "app.ui.gamer_hub.media_page",
-            "app.ui.gamer_hub.discord_page",
-            "app.ui.gamer_hub.resource_alert",
-            "app.ui.game_bar_widget",
-            "app.ui.perf_overlay",
-            "app.ui.mascot",
-            "app.ui.screenshot_editor",
-            "app.ui.app_launch_renderer",
-            "app.ui.hotkey_filter",
-            "app.ui.controllers",
-            "app.ui.controllers.app_launch_controller",
-            "app.ui.controllers.gaming_controller",
-            "app.ui.controllers.contextual_actions_controller",
-            "app.ui.controllers.drag_drop_controller",
-            "app.ui.controllers.hub_factory",
-            "app.ui.controllers.island_layout",
-            "app.ui.controllers.otp_controller",
-            "app.ui.controllers.updater_controller",
-            "app.ui.controllers.media_aura_controller",
-            "app.ui.controllers.morph_renderer",
-            "app.version",
-            "app.crypto",
-            "app.services.archive_utils",
-            "app.services.app_launch_service",
-            "app.services.win32_common",
-            "app.services.win32_helpers",
-            "app.services.win32_windows",
-            "app.services.updater_service",
-            "app.services.download_monitor",
-            "app.services.context_service",
-            "app.services.discord_ipc",
-            "app.services.discord_oauth",
-            "app.services.discord_service",
-            "modules.game_tracker",
-            "modules.gamepad",
-            "modules.gamepad.controller_parser",
-            "modules.gamepad.battery_bt",
-            "modules.gamepad.hid_io",
-            "modules.gamepad.monitor",
-            "modules.gamepad_monitor",
-            "modules.vram",
-            "modules.vram.dxgi_reader",
-            "modules.vram.adlx_reader",
-            "modules.vram.pdh_reader",
-            "modules.vram.monitor",
-            "modules.vram_guard",
-            "modules.display",
-            "modules.display.oled_detect",
-            "modules.display.display_config",
-            "modules.display.audio_endpoint",
-            "modules.display.profiles_store",
-            "modules.display_audio",
-            "modules.game_library",
-            "modules.otp",
-            "modules.otp.extractor",
-            "modules.otp.clipboard_win32",
-            "modules.otp.input_automation",
-            "modules.otp.imap_watcher",
-            "modules.otp_reader",
-        ]
-    )
+    set(winrt_imports + app_imports + module_imports + ["zoneinfo"])
 )
 
 excludes = [
@@ -183,7 +104,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=excludes,
     noarchive=False,
-    optimize=1,
+    optimize=0,
 )
 
 _DROP_BINARY_PREFIXES = (

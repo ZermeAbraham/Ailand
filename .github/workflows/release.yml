@@ -12,6 +12,7 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,45 +21,41 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Validate release tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python build_scripts/sync_version.py --check --expected-tag "${{ github.ref_name }}"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller ruff
+          pip install -r requirements.txt -r requirements-dev.txt
 
-      - name: Lint with Ruff
+      - name: Run verification suite
+        shell: pwsh
         run: |
-          ruff check .
-
-      - name: Check version consistency
-        run: |
-          python build_scripts/sync_version.py --check
-
-      - name: Run unit tests
-        env:
-          AILAND_NO_AUTO_UPDATE: "1"
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          python -m unittest discover -s tests/unit -p "test_*.py" -v
-
-      - name: Run integration tests
-        env:
-          AILAND_NO_AUTO_UPDATE: "1"
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          python -m unittest discover -s tests/integration -p "test_*.py" -v
-
-      - name: Run automated verification suite
-        env:
-          AILAND_NO_AUTO_UPDATE: "1"
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          python tests/verify_app.py
+          .\build_scripts\verify.ps1
 
       - name: Build fast onedir package and run smoke test
         shell: pwsh
         run: |
           .\build_scripts\build_release.ps1
+
+      - name: Upload workflow artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ailand-Windows-build
+          retention-days: 7
+          path: |
+            release/Ailand-Windows.zip
+            release/Ailand-Windows.zip.sha256
+            release/update_manifest.json
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -67,8 +64,5 @@ jobs:
           files: |
             release/Ailand-Windows.zip
             release/Ailand-Windows.zip.sha256
-            release/SHA256SUMS.txt
             release/update_manifest.json
-            LICENSE
-            THIRD_PARTY_NOTICES.md
           generate_release_notes: true

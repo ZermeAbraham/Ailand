@@ -121,11 +121,23 @@ def sync_version_files(root: Path = ROOT) -> list[Path]:
     return updated
 
 
+def check_expected_tag(expected_tag: str, version: str) -> str | None:
+    """Valida que el tag de release (ej. v4.7.1) coincida exactamente con APP_VERSION."""
+    tag = expected_tag.strip()
+    if tag.startswith("refs/tags/"):
+        tag = tag[len("refs/tags/") :]
+    expected = f"v{version}"
+    if tag != expected:
+        return f"Tag de release ({tag!r}) no coincide con APP_VERSION ({expected!r}) en app/version.py"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verifica/sincroniza la versión de Ailand desde app/version.py")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--check", action="store_true", help="Verifica consistencia de versión")
     group.add_argument("--sync", action="store_true", help="Sincroniza version_info.txt y Ailand.iss")
+    parser.add_argument("--expected-tag", default="", help="Valida que el tag (ej. v4.7.1) coincida con APP_VERSION")
     args = parser.parse_args(argv)
 
     if args.sync:
@@ -134,12 +146,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"SYNCED: {p.relative_to(ROOT)}")
 
     errors = check_version_consistency(ROOT)
+    ver, _tup = _read_source_version(ROOT)
+    if args.expected_tag:
+        tag_err = check_expected_tag(args.expected_tag, ver)
+        if tag_err:
+            errors.append(tag_err)
     if errors:
         for err in errors:
             print(f"VERSION_MISMATCH: {err}", file=sys.stderr)
         return 1
 
-    ver, _tup = _read_source_version(ROOT)
     print(f"VERSION_CHECK_OK: {ver}")
     return 0
 

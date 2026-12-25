@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Compila el paquete rapido (--onedir) de Ailand v4.6.0, valida --smoke-test y genera Ailand-Windows.zip + SHA-256.
+Compila el paquete rapido (--onedir) de Ailand, valida --smoke-test y genera Ailand-Windows.zip + SHA-256 + update_manifest.json.
 #>
 
 param([switch]$SkipPyInstaller)
@@ -60,24 +60,36 @@ foreach ($LegalFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
     Copy-Item -Path $SrcLegal -Destination (Join-Path $AppDist $LegalFile) -Force
 }
 
-$env:AILAND_NO_AUTO_UPDATE = "1"
-$SmokeOut = & $DistExe --smoke-test 2>&1 | Out-String
-$SmokeExit = $LASTEXITCODE
-Write-Host $SmokeOut.Trim()
-if ($SmokeExit -ne 0 -or $SmokeOut -notmatch "FROZEN_SMOKE_OK") {
-    throw "Fallo smoke-test de Ailand.exe (exit=$SmokeExit)"
+$PrevNoAutoUpdate = $env:AILAND_NO_AUTO_UPDATE
+try {
+    $env:AILAND_NO_AUTO_UPDATE = "1"
+    $SmokeOut = & $DistExe --smoke-test 2>&1 | Out-String
+    $SmokeExit = $LASTEXITCODE
+    Write-Host $SmokeOut.Trim()
+    if ($SmokeExit -ne 0 -or $SmokeOut -notmatch "FROZEN_SMOKE_OK") {
+        throw "Fallo smoke-test de Ailand.exe (exit=$SmokeExit)"
+    }
+} finally {
+    if ($null -eq $PrevNoAutoUpdate) {
+        Remove-Item Env:AILAND_NO_AUTO_UPDATE -ErrorAction SilentlyContinue
+    } else {
+        $env:AILAND_NO_AUTO_UPDATE = $PrevNoAutoUpdate
+    }
 }
 
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 Compress-Archive -Path (Join-Path $AppDist "*") -DestinationPath $ZipPath -CompressionLevel Optimal
 
-Write-Host "[4/4] Generando hashes SHA-256 y update_manifest.json..."
+Write-Host "[4/4] Generando hash SHA-256 y update_manifest.json..."
 $HashHex = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $ZipSize = (Get-Item $ZipPath).Length
-Set-Content -Path "$ZipPath.sha256" -Value "$HashHex  Ailand-Windows.zip" -Encoding UTF8
-Set-Content -Path (Join-Path $ReleaseDir "SHA256SUMS.txt") -Value "$HashHex  release/Ailand-Windows.zip" -Encoding UTF8
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText("$ZipPath.sha256", "$HashHex  Ailand-Windows.zip`n", $Utf8NoBom)
 
-$VerPy = (& $Py -c "from app.version import APP_VERSION; print(APP_VERSION)").Trim()
+$VerPy = (& $Py -c "import sys; sys.path.insert(0, sys.argv[1]); from app.version import APP_VERSION; print(APP_VERSION)" $Root).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($VerPy)) {
+    throw "No se pudo leer APP_VERSION desde $Root\app\version.py"
+}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $ZipObj = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
 try {
@@ -96,7 +108,7 @@ $ManifestObj = [ordered]@{
     built_at       = (Get-Date).ToUniversalTime().ToString("o")
 }
 $ManifestPath = Join-Path $ReleaseDir "update_manifest.json"
-[System.IO.File]::WriteAllText($ManifestPath, ($ManifestObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText($ManifestPath, ($ManifestObj | ConvertTo-Json -Depth 4), $Utf8NoBom)
 
 $SizeMb = [math]::Round($ZipSize / 1MB, 2)
 Write-Host "Build completado: $DistExe y $ZipPath ($SizeMb MB)"
