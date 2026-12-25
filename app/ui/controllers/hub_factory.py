@@ -494,6 +494,8 @@ class HubFactory:
             w.shelf_ocr,
             on_toast=w.show_toast,
             on_drag_state=w._set_outgoing_drag_state,
+            on_edit_image=w.open_screenshot_editor,
+            on_stamp_copy=w.contextual._stamp_own_copy,
         )
         w.shelf_ocr.shelf_changed.connect(tab.refresh)
         tab.refresh()

@@ -5,10 +5,23 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 from PySide6.QtCore import QPointF, QTimer
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QImage, QPixmap
 
 if TYPE_CHECKING:
     from app.ui.island_window import IslandWindow
+
+
+def _extract_mime_image(mime) -> Optional[QImage]:
+    """Normaliza mime.imageData() devolviendo siempre una QImage válida (soporta QPixmap)."""
+    if mime is None or not mime.hasImage():
+        return None
+    data = mime.imageData()
+    if isinstance(data, QImage):
+        return data if not data.isNull() else None
+    if isinstance(data, QPixmap):
+        img = data.toImage()
+        return img if not img.isNull() else None
+    return None
 
 
 class DragDropController:
@@ -16,6 +29,22 @@ class DragDropController:
 
     def __init__(self, window: IslandWindow) -> None:
         self._win = window
+        self._open_shelf_timer = QTimer(window)
+        self._open_shelf_timer.setSingleShot(True)
+        self._open_shelf_timer.setInterval(120)
+        self._open_shelf_timer.timeout.connect(self.open_shelf_on_drag)
+
+    def shutdown(self) -> None:
+        self._open_shelf_timer.stop()
+
+    def _exit_orb_cleanly(self) -> None:
+        w = self._win
+        if getattr(w, "_morph_anim", None) is not None:
+            w._morph_anim.stop()
+        w._morph_kind = ""
+        if getattr(w, "_orb_pulse_anim", None) is not None:
+            w._orb_pulse_anim.stop()
+        w._state = "compact"
 
     def sync_minimal_drag_pos(self, window_pos: QPointF) -> None:
         w = self._win
@@ -37,12 +66,13 @@ class DragDropController:
             if w._state in ("compact", "orb", "app_launch"):
                 if w._state == "app_launch":
                     w.app_launch.cancel(restore_compact=False)
-                if w._state in ("orb", "app_launch"):
                     w._state = "compact"
+                elif w._state == "orb":
+                    self._exit_orb_cleanly()
                 w._refresh_compact_geometry()
                 w._update_pulse_rate()
                 w.update()
-                QTimer.singleShot(120, w, w._open_shelf_on_drag)
+                self._open_shelf_timer.start()
             elif w._state == "expanded":
                 if w._ui_mode == "minimal":
                     hub = w._ensure_minimal_hub()
@@ -79,6 +109,7 @@ class DragDropController:
 
     def handle_drag_leave(self, _event) -> None:
         w = self._win
+        self._open_shelf_timer.stop()
         w._drag_drop_in_progress = False
         w._drag_hover_visual = False
         w._drag_local_pos = QPointF(-1.0, -1.0)
@@ -91,6 +122,7 @@ class DragDropController:
 
     def handle_drop(self, event) -> None:
         w = self._win
+        self._open_shelf_timer.stop()
         if not w._modules.get("shelf", True) or w._outgoing_drag_active or event.source() is not None:
             event.ignore()
             return
@@ -107,9 +139,9 @@ class DragDropController:
             if paths:
                 added = w.shelf_ocr.add_files(paths)
                 if added:
-                    summary = f"{added} archivo(s) agregado(s)"
+                    summary = f"{added} elemento(s) agregado(s)"
         elif mime.hasImage():
-            img = mime.imageData()
+            img = _extract_mime_image(mime)
             if img is not None and w.shelf_ocr.add_image(img) is not None:
                 summary = "Imagen agregada al estante"
         elif mime.hasText():
@@ -149,6 +181,8 @@ class DragDropController:
     def set_outgoing_drag_state(self, active: bool) -> None:
         w = self._win
         active = bool(active)
+        if active:
+            self._open_shelf_timer.stop()
         w._outgoing_drag_active = active
         w._suppress_auto_collapse = active
         w.setAcceptDrops(not active)
@@ -169,7 +203,7 @@ class DragDropController:
 
     def send_recent_clip_to_shelf(self) -> None:
         w = self._win
-        if not w._recent_clip:
+        if not w._modules.get("shelf", True) or not w._recent_clip:
             return
         kind = w._recent_clip.get("item_type", "text")
         added = False
@@ -192,6 +226,8 @@ class DragDropController:
 
     def paste_to_shelf_from_clipboard(self) -> bool:
         w = self._win
+        if not w._modules.get("shelf", True):
+            return False
         cb = QGuiApplication.clipboard()
         if cb is None:
             return False
@@ -204,11 +240,18 @@ class DragDropController:
             if paths:
                 added = w.shelf_ocr.add_files(paths)
                 if added:
-                    summary = f"{added} archivo(s) pegado(s)"
+                    summary = f"{added} elemento(s) pegado(s)"
         elif mime.hasImage():
-            img = cb.image()
-            if not img.isNull() and w.shelf_ocr.add_image(img) is not None:
+            img = _extract_mime_image(mime)
+            if img is None:
+                cb_img = cb.image()
+                img = cb_img if not cb_img.isNull() else None
+            if img is not None and w.shelf_ocr.add_image(img) is not None:
                 summary = "Imagen pegada en Estante"
+        elif mime.hasText():
+            txt = mime.text()
+            if txt and txt.strip() and w.shelf_ocr.add_text_snippet(txt) is not None:
+                summary = "Texto pegado en Estante"
         if not summary:
             return False
         self.trigger_drop_burst(w._current_rect.center())

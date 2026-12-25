@@ -761,6 +761,30 @@ def _draw_file_type_pixmap_cached(ext: str, size: int, dpr: float) -> QPixmap:
     s = float(size)
     accent = QColor(bg_hex)
 
+    if clean == "folder":
+        # Icono vectorial de carpeta (#F59E0B)
+        tab_p = QPainterPath()
+        tab_p.moveTo(s * 0.12, s * 0.34)
+        tab_p.lineTo(s * 0.12, s * 0.24)
+        tab_p.quadTo(s * 0.12, s * 0.18, s * 0.19, s * 0.18)
+        tab_p.lineTo(s * 0.40, s * 0.18)
+        tab_p.lineTo(s * 0.48, s * 0.28)
+        tab_p.lineTo(s * 0.81, s * 0.28)
+        tab_p.quadTo(s * 0.88, s * 0.28, s * 0.88, s * 0.35)
+        tab_p.lineTo(s * 0.88, s * 0.40)
+        tab_p.lineTo(s * 0.12, s * 0.40)
+        tab_p.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#D97706"))
+        p.drawPath(tab_p)
+
+        body = QRectF(s * 0.10, s * 0.32, s * 0.80, s * 0.52)
+        p.setPen(QPen(QColor(255, 255, 255, 55), 1.0))
+        p.setBrush(QColor("#F59E0B"))
+        p.drawRoundedRect(body, max(3.0, s * 0.10), max(3.0, s * 0.10))
+        p.end()
+        return px
+
     # Hoja con esquina doblada
     doc = QPainterPath()
     left, top, right, bot = s * 0.16, s * 0.08, s * 0.84, s * 0.92

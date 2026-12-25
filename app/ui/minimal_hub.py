@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -244,9 +245,10 @@ class _DesktopShelfTile(_DraggableShelfCard):
         on_open_full: Callable[[], None],
         on_clear_all: Callable[[], None],
         icon_color: str,
+        on_consumed: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
-        super().__init__(item, on_drag_state=on_drag_state, parent=parent)
+        super().__init__(item, on_drag_state=on_drag_state, on_consumed=on_consumed, parent=parent)
         self.setObjectName("DesktopTile")
         self.setFixedSize(82, 84)
         self._on_open_file = on_open_file
@@ -255,13 +257,16 @@ class _DesktopShelfTile(_DraggableShelfCard):
         self._on_clear_all = on_clear_all
 
         p_obj = Path(item.path)
-        size_part = ""
-        if p_obj.exists():
-            try:
-                size_part = _fmt_size(p_obj.stat().st_size)
-            except OSError:
-                size_part = ""
-        self.setToolTip(f"{item.name} ({size_part})" if size_part else item.name)
+        if item.kind == "folder":
+            self.setToolTip(f"{item.name} (Carpeta)")
+        else:
+            size_part = ""
+            if p_obj.exists():
+                try:
+                    size_part = _fmt_size(p_obj.stat().st_size)
+                except OSError:
+                    size_part = ""
+            self.setToolTip(f"{item.name} ({size_part})" if size_part else item.name)
 
         vl = QVBoxLayout(self)
         vl.setContentsMargins(6, 7, 6, 5)
@@ -270,7 +275,9 @@ class _DesktopShelfTile(_DraggableShelfCard):
         ico_lbl = QLabel()
         ico_lbl.setFixedSize(44, 44)
         ico_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        if item.kind == "image" and p_obj.exists():
+        if item.kind == "folder":
+            ico_lbl.setPixmap(draw_file_type_pixmap("folder", 42))
+        elif item.kind == "image" and p_obj.exists():
             px = _round_tile_pixmap(load_thumb(item.path, 44, 44, expand=True), 44, 10)
             if px.isNull():
                 px = draw_file_type_pixmap(p_obj.suffix, 42)
@@ -311,12 +318,21 @@ class _DesktopShelfTile(_DraggableShelfCard):
 
     def contextMenuEvent(self, event) -> None:
         menu = QMenu(self)
-        menu.addAction("Abrir archivo", lambda: self._on_open_file(self._item_path))
+        menu.addAction("Abrir", lambda: self._on_open_file(self._item_path))
+        menu.addAction("Mostrar en Explorer", lambda: self._reveal_in_explorer(self._item_path))
         menu.addAction("Quitar del Estante", lambda: self._on_remove(self._item.id))
         menu.addSeparator()
         menu.addAction("Abrir Estante completo", self._on_open_full)
         menu.addAction("Vaciar Estante", self._on_clear_all)
         menu.exec(event.globalPos())
+
+    @staticmethod
+    def _reveal_in_explorer(path: str) -> None:
+        if path and Path(path).exists():
+            try:
+                subprocess.Popen(["explorer.exe", f"/select,{os.path.normpath(path)}"])
+            except Exception:
+                pass
 
 
 class _ShelfPageContainer(QWidget):
@@ -997,6 +1013,11 @@ class MinimalHubWidget(QWidget):
             return
 
         icon_col = self._theme.text_secondary if self._theme else "#C2C7D6"
+        consume_cb = (
+            (lambda iid: self._remove_shelf_item(iid) if (self.shelf and self.shelf.consume_on_drag) else None)
+            if self.shelf is not None
+            else None
+        )
         for idx, item in enumerate(items):
             tile = _DesktopShelfTile(
                 item=item,
@@ -1006,6 +1027,7 @@ class MinimalHubWidget(QWidget):
                 on_open_full=lambda: self._on_open_full_tab("shelf"),
                 on_clear_all=self._clear_shelf,
                 icon_color=icon_col,
+                on_consumed=consume_cb,
             )
             self.s_lay.insertWidget(idx, tile)
         self.drop_overlay.raise_()

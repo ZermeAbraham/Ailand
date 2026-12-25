@@ -656,6 +656,10 @@ class IslandWindow(QWidget):
         self.pomodoro.session_completed.connect(self._on_pomodoro_completed)
 
         self.shelf_ocr.shelf_changed.connect(self._on_shelf_changed)
+        self.shelf_ocr.zip_created.connect(self._on_shelf_zip_created)
+        self.shelf_ocr.zip_failed.connect(
+            lambda err: self.show_toast("Error creando ZIP", err, duration_ms=3400)
+        )
 
         self.notifications.notification_arrived.connect(self._on_realtime_notification)
         self.notifications.raw_toast_with_aumid.connect(self._on_raw_toast_for_otp)
@@ -1091,6 +1095,11 @@ class IslandWindow(QWidget):
 
     def _on_shelf_changed(self) -> None:
         self.drag_drop.on_shelf_changed()
+
+    def _on_shelf_zip_created(self, zip_path: str) -> None:
+        if zip_path and Path(zip_path).exists():
+            self.shelf_ocr.add_files([zip_path])
+            self.show_toast("ZIP creado", Path(zip_path).name, duration_ms=2600)
 
     def _on_recent_clip_captured(self, item: dict) -> None:
         self._recent_clip = dict(item)
@@ -2496,8 +2505,9 @@ class IslandWindow(QWidget):
         _safe_call("destroy_quick_ask", lambda: self._destroy_quick_ask_widget(force=True))
         _safe_call("destroy_full_hub", self._destroy_full_hub)
         _safe_call("destroy_minimal_hub", self._destroy_minimal_hub)
+        _safe_call("drag_drop.shutdown", self.drag_drop.shutdown)
         _safe_call("otp_reader.shutdown", self.otp_reader.shutdown)
-        _safe_call("shelf_ocr.clear_temporary", self.shelf_ocr.clear_temporary)
+        _safe_call("shelf_ocr.shutdown", self.shelf_ocr.shutdown)
         if self._settings_window is not None:
             sw = self._settings_window
             self._settings_window = None
