@@ -19,8 +19,15 @@ from PySide6.QtGui import QColor, QImage, QWheelEvent
 from app.services.gemini_service import GeminiService
 from app.services.screenshot_service import ScreenshotService
 from app.storage import StorageManager
+from app.themes import THEMES, get_theme
 from app.ui.island_window import IslandWindow
-from app.ui.screenshot_editor import PinnedScreenshotWindow, ScreenshotEditorDialog, _ArrowCmd
+from app.ui.screenshot_editor import (
+    PinnedScreenshotWindow,
+    ScreenshotEditorDialog,
+    _ArrowCmd,
+    _relative_luma,
+    _resolve_editor_palette,
+)
 from tests._qt_helpers import ensure_qapp, pump_events
 
 
@@ -174,6 +181,40 @@ class PhaseDOcrPinZoomTests(unittest.TestCase):
             self.assertEqual(c._zoom, 1.0)
             self.assertEqual(c._pan, QPointF(0.0, 0.0))
             self.assertEqual(dlg.btn_zoom.text(), "100%")
+        finally:
+            dlg.close()
+            pump_events(0.02)
+
+    def test_editor_palette_contrast_and_toolbar_width_all_themes(self) -> None:
+        for theme in THEMES.values():
+            pal = _resolve_editor_palette(theme)
+            bar_luma = _relative_luma(QColor(pal["bar_bg"]))
+            txt_luma = _relative_luma(QColor(pal["text_col"]))
+            acc_luma = _relative_luma(QColor(pal["accent"]))
+            on_acc_luma = _relative_luma(QColor(pal["on_accent"]))
+            if theme.is_dark:
+                self.assertLess(bar_luma, 0.30, f"Barra demasiado clara en tema oscuro {theme.id}: {pal['bar_bg']}")
+                self.assertGreater(txt_luma, 0.75, f"Texto poco claro en tema oscuro {theme.id}: {pal['text_col']}")
+            else:
+                self.assertGreater(bar_luma, 0.80, f"Barra demasiado oscura en tema claro {theme.id}: {pal['bar_bg']}")
+                self.assertLess(txt_luma, 0.25, f"Texto poco oscuro en tema claro {theme.id}: {pal['text_col']}")
+            self.assertGreaterEqual(
+                abs(acc_luma - on_acc_luma),
+                0.35,
+                f"Contraste insuficiente en acento para {theme.id}: {pal['accent']} vs {pal['on_accent']}",
+            )
+
+        img = QImage(320, 200, QImage.Format.Format_ARGB32)
+        img.fill(QColor("#1A1F2B"))
+        dlg = ScreenshotEditorDialog(image=img, theme=get_theme("album_aura"))
+        try:
+            dlg.show()
+            pump_events(0.02)
+            # La fuente monoespaciada de fallback en offscreen es ~30% más ancha que Segoe UI Variable
+            import os
+
+            max_w = 1150 if os.environ.get("QT_QPA_PLATFORM") == "offscreen" else 920
+            self.assertLessEqual(dlg.minimumSizeHint().width(), max_w)
         finally:
             dlg.close()
             pump_events(0.02)

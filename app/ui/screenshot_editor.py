@@ -34,13 +34,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from app.config import get_screenshots_dir, resource_path
 from app.icons import get_icon
-from app.themes import ThemeSpec, accent_foreground_color, get_theme, parse_css_color
+from app.themes import ThemeSpec, get_theme, parse_css_color
 
 log = logging.getLogger("ailand.screenshot_editor")
 
@@ -325,65 +326,129 @@ def _apply_command_to_image(image: QImage, cmd: object) -> QImage:
     return image
 
 
+def _relative_luma(c: QColor) -> float:
+    return (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255.0
+
+
+def _blend_over(fg: QColor, bg: QColor) -> QColor:
+    a = max(0.0, min(1.0, fg.alpha() / 255.0))
+    r = int(round(fg.red() * a + bg.red() * (1.0 - a)))
+    g = int(round(fg.green() * a + bg.green() * (1.0 - a)))
+    b = int(round(fg.blue() * a + bg.blue() * (1.0 - a)))
+    return QColor(r, g, b, 255)
+
+
+def _resolve_editor_palette(theme: ThemeSpec) -> dict[str, str]:
+    """Resuelve colores 100% opacos y con contraste verificado para temas translúcidos, oscuros y claros."""
+    if theme.is_dark:
+        raw_win = parse_css_color(theme.window_bg, "#0E0B10")
+        win_q = QColor(raw_win.red(), raw_win.green(), raw_win.blue(), 255)
+        if _relative_luma(win_q) > 0.25:
+            win_q = QColor("#0E0B10")
+        raw_surf = parse_css_color(theme.surface_bg, "#18131B")
+        bar_q = _blend_over(raw_surf, win_q)
+        if _relative_luma(bar_q) > 0.25:
+            bar_q = QColor("#18131B")
+        text_q = parse_css_color(theme.text_primary, "#F5F5F7")
+        text_q.setAlpha(255)
+        if _relative_luma(text_q) < 0.72:
+            text_q = QColor("#F5F5F7")
+        muted_col = "#B5B9C4"
+        btn_bg = "#2A242D"
+        btn_hover = "#3B3240"
+        btn_dis_bg = "#1D1820"
+        btn_dis_fg = "#6D6773"
+        border_col = "rgba(255, 255, 255, 28)"
+    else:
+        raw_win = parse_css_color(theme.window_bg, "#F3F5F9")
+        win_q = QColor(raw_win.red(), raw_win.green(), raw_win.blue(), 255)
+        if _relative_luma(win_q) < 0.78:
+            win_q = QColor("#F3F5F9")
+        raw_surf = parse_css_color(theme.surface_bg, "#FFFFFF")
+        bar_q = _blend_over(raw_surf, win_q)
+        if _relative_luma(bar_q) < 0.85:
+            bar_q = QColor("#FFFFFF")
+        text_q = parse_css_color(theme.text_primary, "#141821")
+        text_q.setAlpha(255)
+        if _relative_luma(text_q) > 0.30:
+            text_q = QColor("#141821")
+        muted_col = "#4B5563"
+        btn_bg = "#E5E7EB"
+        btn_hover = "#D1D5DB"
+        btn_dis_bg = "#F1F3F5"
+        btn_dis_fg = "#9CA3AF"
+        border_col = "rgba(17, 24, 39, 24)"
+
+    acc_q = parse_css_color(theme.accent or "#E0526D", "#E0526D")
+    acc_q.setAlpha(255)
+    on_accent = "#111318" if _relative_luma(acc_q) > 0.62 else "#FFFFFF"
+    return {
+        "win_bg": win_q.name(),
+        "bar_bg": bar_q.name(),
+        "text_col": text_q.name(),
+        "muted_col": muted_col,
+        "btn_bg": btn_bg,
+        "btn_hover": btn_hover,
+        "btn_dis_bg": btn_dis_bg,
+        "btn_dis_fg": btn_dis_fg,
+        "border_col": border_col,
+        "accent": acc_q.name(),
+        "accent_hover": acc_q.lighter(115).name(),
+        "on_accent": on_accent,
+    }
+
+
 def _build_editor_qss(theme: ThemeSpec, bar_obj: str, primary_obj: str) -> str:
-    win_bg = "#060406" if (theme.is_dark and theme.id in ("oled_black", "oled_obsidian")) else (
-        "#0E0B10" if theme.is_dark else "#F4F5F7"
-    )
-    bar_bg = "#0C070A" if (theme.is_dark and theme.id in ("oled_black", "oled_obsidian")) else (
-        parse_css_color(theme.surface_bg, "#141118" if theme.is_dark else "#FFFFFF").name()
-    )
-    text_col = theme.text_primary
-    muted_col = theme.text_muted if theme.is_dark else "#4B5563"
-    btn_bg = "rgba(255, 255, 255, 16)" if theme.is_dark else "rgba(17, 24, 39, 14)"
-    btn_hover = "rgba(255, 255, 255, 30)" if theme.is_dark else "rgba(17, 24, 39, 26)"
-    btn_dis_bg = "rgba(255, 255, 255, 7)" if theme.is_dark else "rgba(17, 24, 39, 7)"
-    btn_dis_fg = "rgba(255, 255, 255, 72)" if theme.is_dark else "rgba(17, 24, 39, 92)"
-    border_col = "rgba(255, 255, 255, 22)" if theme.is_dark else "rgba(17, 24, 39, 22)"
-    accent = theme.accent or "#E0526D"
-    on_accent = accent_foreground_color(theme)
+    pal = _resolve_editor_palette(theme)
     return f"""
         QWidget {{
-            background-color: {win_bg};
-            color: {text_col};
+            background-color: {pal['win_bg']};
+            color: {pal['text_col']};
             font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
             font-size: 12px;
         }}
         QFrame#{bar_obj} {{
-            background-color: {bar_bg};
-            border-bottom: 1px solid {border_col};
+            background-color: {pal['bar_bg']};
+            border-bottom: 1px solid {pal['border_col']};
+        }}
+        QLabel {{
+            background-color: transparent;
+            color: {pal['text_col']};
         }}
         QLabel#EditorStatus {{
-            color: {muted_col};
-            background-color: {bar_bg};
-            border-top: 1px solid {border_col};
+            color: {pal['muted_col']};
+            background-color: {pal['bar_bg']};
+            border-top: 1px solid {pal['border_col']};
             font-size: 11px;
             padding: 4px 10px;
         }}
         QPushButton {{
-            background-color: {btn_bg};
-            color: {text_col};
-            border: none;
+            background-color: {pal['btn_bg']};
+            color: {pal['text_col']};
+            border: 1px solid {pal['border_col']};
             border-radius: 8px;
             padding: 5px 9px;
             font-weight: 600;
         }}
         QPushButton:hover {{
-            background-color: {btn_hover};
+            background-color: {pal['btn_hover']};
         }}
         QPushButton:disabled {{
-            color: {btn_dis_fg};
-            background-color: {btn_dis_bg};
+            color: {pal['btn_dis_fg']};
+            background-color: {pal['btn_dis_bg']};
         }}
         QPushButton[active="true"] {{
-            background-color: {accent};
-            color: {on_accent};
+            background-color: {pal['accent']};
+            color: {pal['on_accent']};
+            border: 1px solid {pal['accent']};
         }}
         QPushButton#{primary_obj} {{
-            background-color: {accent};
-            color: {on_accent};
+            background-color: {pal['accent']};
+            color: {pal['on_accent']};
+            border: 1px solid {pal['accent']};
         }}
         QPushButton#{primary_obj}:hover {{
-            background-color: {QColor(accent).lighter(115).name()};
+            background-color: {pal['accent_hover']};
         }}
     """
 
@@ -1227,9 +1292,10 @@ class ImagePreviewDialog(QWidget):
         if icon is not None:
             self.setWindowIcon(icon)
 
+        pal = _resolve_editor_palette(self._theme)
         self.setStyleSheet(_build_editor_qss(self._theme, "PreviewBar", "EditBtn"))
-        on_accent = accent_foreground_color(self._theme)
-        btn_fg = self._theme.text_primary
+        on_accent = pal["on_accent"]
+        btn_fg = pal["text_col"]
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1283,7 +1349,7 @@ class ImagePreviewDialog(QWidget):
         bl.addWidget(btn_close)
         root.addWidget(bar)
 
-        bg = QColor("#060506" if self._theme.is_dark else "#F4F5F7")
+        bg = QColor(pal["win_bg"])
         self._img_view = _SmoothImageView(self._image, bg, self)
         root.addWidget(self._img_view, 1)
 
@@ -1367,8 +1433,9 @@ class ScreenshotEditorDialog(QWidget):
         if loaded.isNull() and self._source_path:
             loaded = _load_image_safe(self._source_path)
 
+        pal = _resolve_editor_palette(self._theme)
         self.setStyleSheet(_build_editor_qss(self._theme, "EditorBar", "SaveBtn"))
-        btn_fg = self._theme.text_primary
+        btn_fg = pal["text_col"]
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1376,9 +1443,13 @@ class ScreenshotEditorDialog(QWidget):
 
         bar = QFrame()
         bar.setObjectName("EditorBar")
-        bl = QHBoxLayout(bar)
-        bl.setContentsMargins(10, 8, 10, 8)
-        bl.setSpacing(5)
+        bar_v = QVBoxLayout(bar)
+        bar_v.setContentsMargins(10, 7, 10, 7)
+        bar_v.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(5)
 
         self._tool_btns: dict[str, QPushButton] = {}
         for tid, label, key_hint in _TOOL_ORDER:
@@ -1388,26 +1459,27 @@ class ScreenshotEditorDialog(QWidget):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, t=tid: self._select_tool(t))
             self._tool_btns[tid] = btn
-            bl.addWidget(btn)
+            row1.addWidget(btn)
 
         self.btn_apply_crop = QPushButton("Aplicar recorte")
         self.btn_apply_crop.setVisible(False)
         self.btn_apply_crop.clicked.connect(self._apply_crop)
-        bl.addWidget(self.btn_apply_crop)
+        row1.addWidget(self.btn_apply_crop)
 
-        bl.addSpacing(4)
+        row1.addSpacing(6)
         self._stroke_btns: dict[str, QPushButton] = {}
         for sid, sw, tip in _STROKE_PRESETS:
             sb = QPushButton(sid)
             sb.setFixedWidth(28)
+            sb.setStyleSheet("padding: 4px 0px;")
             sb.setToolTip(tip)
             sb.setProperty("active", sid == "M")
             sb.setCursor(Qt.CursorShape.PointingHandCursor)
             sb.clicked.connect(lambda _=False, k=sid, w=sw: self._select_stroke(k, w))
             self._stroke_btns[sid] = sb
-            bl.addWidget(sb)
+            row1.addWidget(sb)
 
-        bl.addSpacing(6)
+        row1.addSpacing(8)
         self._color_btns: dict[str, QPushButton] = {}
         for hex_col, tip in _PALETTE_COLORS:
             cb = QPushButton()
@@ -1417,60 +1489,67 @@ class ScreenshotEditorDialog(QWidget):
             cb.setCursor(Qt.CursorShape.PointingHandCursor)
             cb.clicked.connect(lambda _=False, c=hex_col: self._select_color(c))
             self._color_btns[hex_col] = cb
-            bl.addWidget(cb)
+            row1.addWidget(cb)
         self._apply_color_dot_styles()
+        row1.addStretch()
+        bar_v.addLayout(row1)
 
-        bl.addStretch()
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(6)
 
         self.btn_zoom = QPushButton("100%")
         self.btn_zoom.setToolTip("Restablecer zoom (Ctrl+0) • Ctrl+Rueda zoom • Botón medio desplazar")
         self.btn_zoom.clicked.connect(lambda: self.canvas.reset_zoom())
-        bl.addWidget(self.btn_zoom)
+        row2.addWidget(self.btn_zoom)
 
         self.btn_undo = QPushButton("Deshacer")
         self.btn_undo.setEnabled(False)
         self.btn_undo.clicked.connect(self._undo)
-        bl.addWidget(self.btn_undo)
+        row2.addWidget(self.btn_undo)
 
         self.btn_redo = QPushButton("Rehacer")
         self.btn_redo.setEnabled(False)
         self.btn_redo.clicked.connect(self._redo)
-        bl.addWidget(self.btn_redo)
+        row2.addWidget(self.btn_redo)
+
+        row2.addStretch()
 
         self.btn_ocr = QPushButton("Extraer texto")
         self.btn_ocr.setToolTip("Extraer texto de la captura o recorte (Ctrl+E)")
         self.btn_ocr.clicked.connect(self._extract_text)
-        bl.addWidget(self.btn_ocr)
+        row2.addWidget(self.btn_ocr)
 
         self.btn_pin = QPushButton("Fijar")
         self.btn_pin.setToolTip("Fijar en pantalla encima de otras ventanas")
         self.btn_pin.clicked.connect(self._pin_image)
-        bl.addWidget(self.btn_pin)
+        row2.addWidget(self.btn_pin)
 
         self.btn_copy = QPushButton("Copiar")
         self.btn_copy.setIcon(get_icon("copy", 13, btn_fg))
         self.btn_copy.clicked.connect(self._copy_image)
-        bl.addWidget(self.btn_copy)
+        row2.addWidget(self.btn_copy)
 
         self.btn_shelf = QPushButton("Estante")
         self.btn_shelf.setIcon(get_icon("shelf", 13, btn_fg))
         self.btn_shelf.clicked.connect(self._send_to_shelf)
-        bl.addWidget(self.btn_shelf)
+        row2.addWidget(self.btn_shelf)
 
         self.btn_paint = QPushButton("Paint")
         self.btn_paint.setToolTip("Abrir en Microsoft Paint")
         self.btn_paint.clicked.connect(self._open_in_paint)
-        bl.addWidget(self.btn_paint)
+        row2.addWidget(self.btn_paint)
 
         self.btn_save = QPushButton("Guardar")
         self.btn_save.setObjectName("SaveBtn")
         self.btn_save.clicked.connect(lambda: self._save_image(close_after=True))
-        bl.addWidget(self.btn_save)
+        row2.addWidget(self.btn_save)
+        bar_v.addLayout(row2)
 
         root.addWidget(bar)
 
-        canvas_bg = QColor("#060406" if self._theme.is_dark else "#ECEFF3")
-        canvas_accent = QColor(self._theme.accent or "#E0526D")
+        canvas_bg = QColor(pal["win_bg"])
+        canvas_accent = QColor(pal["accent"])
         self.canvas = _AnnotationCanvas(loaded, bg_color=canvas_bg, accent_color=canvas_accent, parent=self)
         self.canvas.set_color(self._active_color)
         self.canvas.crop_selection_changed.connect(self.btn_apply_crop.setVisible)
@@ -1484,6 +1563,7 @@ class ScreenshotEditorDialog(QWidget):
             "  •  1-8 herramientas  •  Ctrl+Rueda zoom  •  Ctrl+E extraer texto  •  Ctrl+C copiar  •  Ctrl+S guardar  •  Esc cerrar"
         )
         self._status.setObjectName("EditorStatus")
+        self._status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         root.addWidget(self._status)
 
         QShortcut(QKeySequence.StandardKey.Undo, self, self._undo)
@@ -1522,9 +1602,10 @@ class ScreenshotEditorDialog(QWidget):
 
     def _apply_color_dot_styles(self) -> None:
         ring = "#FFFFFF" if self._theme.is_dark else "#111827"
+        idle_border = "rgba(255,255,255,48)" if self._theme.is_dark else "rgba(17,24,39,72)"
         for col, btn in self._color_btns.items():
             is_active = col.upper() == self._active_color.upper()
-            border = f"2px solid {ring}" if is_active else "2px solid transparent"
+            border = f"2px solid {ring}" if is_active else f"1px solid {idle_border}"
             btn.setProperty("active", is_active)
             btn.setStyleSheet(
                 f"QPushButton#ColorDot {{ background-color: {col}; border-radius: 9px; padding: 0px; border: {border}; }}"
