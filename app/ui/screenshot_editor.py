@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -423,12 +424,242 @@ class _SmoothImageView(QWidget):
             p.end()
 
 
+class PinnedScreenshotWindow(QWidget):
+    """Sticky Screenshot flotante topmost, arrastrable, redimensionable y con opacidad por Ctrl+Rueda."""
+
+    closed = Signal(object)
+    about_to_copy = Signal()
+    edit_requested = Signal(QImage)
+    extract_text_requested = Signal(QImage)
+
+    def __init__(
+        self,
+        image: QImage,
+        theme: Optional[ThemeSpec] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._theme = theme or get_theme("oled_obsidian")
+        self._image = image.convertToFormat(QImage.Format.Format_ARGB32) if not image.isNull() else QImage()
+        self._aspect = (
+            float(self._image.width()) / max(1.0, float(self._image.height()))
+            if not self._image.isNull()
+            else 1.5
+        )
+        self._opacity = 1.0
+        self._hovered = False
+        self._dragging = False
+        self._resizing = False
+        self._drag_offset = QPointF()
+        self._resize_start_size = (0, 0)
+        self._resize_start_pos = QPointF()
+
+        self.setWindowTitle("Ailand — Pin")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setMouseTracking(True)
+
+        scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if scr is not None:
+            ag = scr.availableGeometry()
+            max_w = int(ag.width() * 0.70)
+            max_h = int(ag.height() * 0.70)
+            iw = max(120, self._image.width() if not self._image.isNull() else 280)
+            ih = max(90, self._image.height() if not self._image.isNull() else 180)
+            scale = min(1.0, max_w / float(iw), max_h / float(ih))
+            w = max(120, int(round(iw * scale)))
+            h = max(90, int(round(ih * scale)))
+            self.resize(w, h)
+            self.move(ag.center().x() - w // 2, ag.center().y() - h // 2)
+        else:
+            self.resize(320, 220)
+
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
+        QShortcut(QKeySequence.StandardKey.Copy, self, self._copy_image)
+
+    def _close_btn_rect(self) -> QRectF:
+        return QRectF(self.width() - 28.0, 6.0, 22.0, 22.0)
+
+    def _in_resize_corner(self, pt: QPointF) -> bool:
+        return pt.x() >= self.width() - 18.0 and pt.y() >= self.height() - 18.0
+
+    def _set_opacity_clamped(self, val: float) -> None:
+        self._opacity = max(0.25, min(1.0, float(val)))
+        self.setWindowOpacity(self._opacity)
+        self.update()
+
+    def _scale_by(self, factor: float) -> None:
+        scr = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
+        max_w = int(scr.availableGeometry().width() * 0.85) if scr is not None else 1600
+        max_h = int(scr.availableGeometry().height() * 0.85) if scr is not None else 1000
+        new_w = max(120, min(max_w, int(round(self.width() * factor))))
+        new_h = max(90, min(max_h, int(round(new_w / max(0.1, self._aspect)))))
+        if new_h > max_h:
+            new_h = max_h
+            new_w = max(120, int(round(new_h * self._aspect)))
+        center = self.geometry().center()
+        self.resize(new_w, new_h)
+        self.move(center.x() - new_w // 2, center.y() - new_h // 2)
+        self.update()
+
+    def _copy_image(self) -> None:
+        if self._image.isNull():
+            return
+        self.about_to_copy.emit()
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setImage(self._image)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        if not self._dragging and not self._resizing:
+            self.unsetCursor()
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.close()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            pt = event.position()
+            if self._hovered and self._close_btn_rect().contains(pt):
+                self.close()
+                return
+            if self._in_resize_corner(pt):
+                self._resizing = True
+                self._resize_start_size = (self.width(), self.height())
+                self._resize_start_pos = event.globalPosition()
+                return
+            self._dragging = True
+            self._drag_offset = event.globalPosition() - QPointF(self.pos())
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._resizing:
+            delta = event.globalPosition() - self._resize_start_pos
+            target_w = max(120, int(round(self._resize_start_size[0] + delta.x())))
+            target_h = max(90, int(round(target_w / max(0.1, self._aspect))))
+            self.resize(target_w, target_h)
+            return
+        if self._dragging:
+            new_pos = event.globalPosition() - self._drag_offset
+            self.move(int(new_pos.x()), int(new_pos.y()))
+            return
+        if self._in_resize_corner(event.position()):
+            self.setCursor(QCursor(Qt.CursorShape.SizeFDiagCursor))
+        else:
+            self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+
+    def mouseReleaseEvent(self, _event) -> None:
+        self._dragging = False
+        self._resizing = False
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._copy_image()
+            event.accept()
+
+    def wheelEvent(self, event) -> None:
+        dy = event.angleDelta().y()
+        if dy == 0:
+            return
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            step = 0.08 if dy > 0 else -0.08
+            self._set_opacity_clamped(self._opacity + step)
+        else:
+            self._scale_by(1.10 if dy > 0 else (1.0 / 1.10))
+        event.accept()
+
+    def contextMenuEvent(self, event) -> None:
+        menu = QMenu(self)
+        act_copy = menu.addAction("Copiar imagen")
+        act_edit = menu.addAction("Editar")
+        act_ocr = menu.addAction("Extraer texto (OCR)")
+        act_op = menu.addAction("Opacidad 100%")
+        menu.addSeparator()
+        act_close = menu.addAction("Cerrar pin")
+        chosen = menu.exec(event.globalPos())
+        if chosen is act_copy:
+            self._copy_image()
+        elif chosen is act_edit:
+            self.edit_requested.emit(self._image.copy())
+        elif chosen is act_ocr:
+            self.extract_text_requested.emit(self._image.copy())
+        elif chosen is act_op:
+            self._set_opacity_clamped(1.0)
+        elif chosen is act_close:
+            self.close()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.fillRect(self.rect(), QColor("#000000"))
+            if not self._image.isNull():
+                p.drawImage(QRectF(self.rect()), self._image)
+            border_col = (
+                QColor(self._theme.accent or "#E0526D")
+                if self._hovered
+                else QColor(255, 255, 255, 85)
+            )
+            p.setPen(QPen(border_col, 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75))
+
+            if self._hovered:
+                cbr = self._close_btn_rect()
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(12, 10, 14, 215))
+                p.drawEllipse(cbr)
+                p.setPen(QColor("#FFFFFF"))
+                font = QFont("Segoe UI")
+                font.setPixelSize(13)
+                font.setBold(True)
+                p.setFont(font)
+                p.drawText(cbr, Qt.AlignmentFlag.AlignCenter, "×")
+
+                pct_txt = f"{int(round(self._opacity * 100))}%"
+                badge = QRectF(6.0, 6.0, 42.0, 20.0)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(12, 10, 14, 200))
+                p.drawRoundedRect(badge, 6.0, 6.0)
+                f_sm = QFont("Segoe UI")
+                f_sm.setPixelSize(10)
+                f_sm.setBold(True)
+                p.setFont(f_sm)
+                p.setPen(QColor("#FFFFFF"))
+                p.drawText(badge, Qt.AlignmentFlag.AlignCenter, pct_txt)
+
+                # Guía esquina redimensionar
+                w, h = float(self.width()), float(self.height())
+                p.setPen(QPen(QColor(255, 255, 255, 190), 1.6))
+                p.drawLine(QPointF(w - 11, h - 4), QPointF(w - 4, h - 11))
+                p.drawLine(QPointF(w - 7, h - 4), QPointF(w - 4, h - 7))
+        finally:
+            p.end()
+
+    def closeEvent(self, event) -> None:
+        self.closed.emit(self)
+        super().closeEvent(event)
+
+
 class _AnnotationCanvas(QWidget):
-    """Lienzo vectorial ligero con mapeo exacto widget <-> píxeles reales, undo/redo, Shift, pasos y texto."""
+    """Lienzo vectorial ligero con mapeo exacto widget <-> píxeles reales, zoom/pan, undo/redo, Shift, pasos y texto."""
 
     crop_selection_changed = Signal(bool)
     history_changed = Signal(bool, bool)  # can_undo, can_redo
     text_input_active_changed = Signal(bool)
+    zoom_changed = Signal(float)
 
     def __init__(
         self,
@@ -457,6 +688,10 @@ class _AnnotationCanvas(QWidget):
         self._crop_rect = QRectF()
         self._text_edit: Optional[QLineEdit] = None
         self._text_img_pos = QPointF()
+        self._zoom: float = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self._panning = False
+        self._pan_last_pos = QPointF()
         self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
 
     @property
@@ -654,7 +889,73 @@ class _AnnotationCanvas(QWidget):
         self._crop_rect = QRectF()
         self.crop_selection_changed.emit(False)
         self._commit_command(_CropCmd(rect=QRectF(r)))
+        self.reset_zoom()
         return True
+
+    def cropped_selection_image(self) -> Optional[QImage]:
+        """Devuelve un recorte temporal de la selección actual sin modificar el lienzo."""
+        if not self.has_crop_selection or self._image.isNull():
+            return None
+        r = self._crop_rect.toAlignedRect().intersected(self._image.rect())
+        if r.width() < 8 or r.height() < 8:
+            return None
+        return self._image.copy(r)
+
+    def _base_image_display_rect(self) -> QRectF:
+        if self._image.isNull() or self.width() <= 4 or self.height() <= 4:
+            return QRectF()
+        pad = 14.0
+        avail_w = max(10.0, self.width() - pad * 2.0)
+        avail_h = max(10.0, self.height() - pad * 2.0)
+        iw = float(self._image.width())
+        ih = float(self._image.height())
+        scale = min(avail_w / iw, avail_h / ih)
+        dw = iw * scale
+        dh = ih * scale
+        return QRectF((self.width() - dw) * 0.5, (self.height() - dh) * 0.5, dw, dh)
+
+    def _clamp_pan(self, pan: QPointF, base_rect: QRectF, zoom: float) -> QPointF:
+        if zoom <= 1.001 or base_rect.isEmpty():
+            return QPointF(0.0, 0.0)
+        max_dx = max(0.0, (base_rect.width() * zoom - self.width()) * 0.5 + 48.0)
+        max_dy = max(0.0, (base_rect.height() * zoom - self.height()) * 0.5 + 48.0)
+        return QPointF(max(-max_dx, min(max_dx, pan.x())), max(-max_dy, min(max_dy, pan.y())))
+
+    def set_zoom(self, zoom: float, anchor: Optional[QPointF] = None) -> None:
+        new_z = max(1.0, min(6.0, float(zoom)))
+        old_z = self._zoom
+        if abs(new_z - old_z) < 1e-4:
+            return
+        base = self._base_image_display_rect()
+        if new_z <= 1.001:
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+        else:
+            if anchor is not None and not base.isEmpty():
+                old_disp = self._image_display_rect()
+                if not old_disp.isEmpty():
+                    nx = (anchor.x() - old_disp.left()) / old_disp.width()
+                    ny = (anchor.y() - old_disp.top()) / old_disp.height()
+                    new_w = base.width() * new_z
+                    new_h = base.height() * new_z
+                    cx = self.width() * 0.5
+                    cy = self.height() * 0.5
+                    desired_left = anchor.x() - nx * new_w
+                    desired_top = anchor.y() - ny * new_h
+                    raw_pan = QPointF(desired_left + new_w * 0.5 - cx, desired_top + new_h * 0.5 - cy)
+                    self._pan = self._clamp_pan(raw_pan, base, new_z)
+            else:
+                self._pan = self._clamp_pan(self._pan * (new_z / old_z), base, new_z)
+            self._zoom = new_z
+        self.zoom_changed.emit(self._zoom)
+        self.update()
+
+    def reset_zoom(self) -> None:
+        if self._zoom != 1.0 or self._pan != QPointF(0.0, 0.0):
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+            self.zoom_changed.emit(1.0)
+            self.update()
 
     def _effective_stroke_width(self) -> float:
         base = max(2.0, self._stroke_width * max(1.0, self._image.width() / 900.0))
@@ -667,18 +968,13 @@ class _AnnotationCanvas(QWidget):
         return c
 
     def _image_display_rect(self) -> QRectF:
-        if self._image.isNull() or self.width() <= 4 or self.height() <= 4:
+        base = self._base_image_display_rect()
+        if base.isEmpty():
             return QRectF()
-        pad = 14.0
-        avail_w = max(10.0, self.width() - pad * 2.0)
-        avail_h = max(10.0, self.height() - pad * 2.0)
-        iw = float(self._image.width())
-        ih = float(self._image.height())
-        scale = min(avail_w / iw, avail_h / ih)
-        dw = iw * scale
-        dh = ih * scale
-        dx = (self.width() - dw) * 0.5
-        dy = (self.height() - dh) * 0.5
+        dw = base.width() * self._zoom
+        dh = base.height() * self._zoom
+        dx = (self.width() - dw) * 0.5 + self._pan.x()
+        dy = (self.height() - dh) * 0.5 + self._pan.y()
         return QRectF(dx, dy, dw, dh)
 
     def _widget_to_image(self, pt: QPointF) -> QPointF:
@@ -693,7 +989,23 @@ class _AnnotationCanvas(QWidget):
         min_side = min(self._image.width(), self._image.height())
         return max(8, min(28, int(round(min_side / 60.0))))
 
+    def wheelEvent(self, event) -> None:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            dy = event.angleDelta().y()
+            if dy != 0:
+                factor = 1.15 if dy > 0 else (1.0 / 1.15)
+                self.set_zoom(self._zoom * factor, anchor=event.position())
+                event.accept()
+                return
+        super().wheelEvent(event)
+
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.MiddleButton and self._zoom > 1.0:
+            self._panning = True
+            self._pan_last_pos = event.position()
+            self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            event.accept()
+            return
         if event.button() != Qt.MouseButton.LeftButton or self._image.isNull():
             return
         pt = self._widget_to_image(event.position())
@@ -717,6 +1029,12 @@ class _AnnotationCanvas(QWidget):
         self.update()
 
     def mouseMoveEvent(self, event) -> None:
+        if self._panning:
+            delta = event.position() - self._pan_last_pos
+            self._pan_last_pos = event.position()
+            self._pan = self._clamp_pan(self._pan + delta, self._base_image_display_rect(), self._zoom)
+            self.update()
+            return
         if not self._dragging or self._image.isNull():
             return
         self._shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
@@ -729,6 +1047,11 @@ class _AnnotationCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.MiddleButton and self._panning:
+            self._panning = False
+            self.setCursor(QCursor(Qt.CursorShape.IBeamCursor if self._tool == "text" else Qt.CursorShape.CrossCursor))
+            event.accept()
+            return
         if event.button() != Qt.MouseButton.LeftButton or not self._dragging or self._image.isNull():
             return
         self._dragging = False
@@ -884,6 +1207,8 @@ class ImagePreviewDialog(QWidget):
     closed = Signal()
     edit_requested = Signal(str)
     about_to_copy = Signal()
+    pin_requested = Signal(QImage)
+    extract_text_requested = Signal(QImage)
 
     def __init__(
         self,
@@ -921,6 +1246,18 @@ class ImagePreviewDialog(QWidget):
         muted_css = "rgba(255,255,255,140)" if self._theme.is_dark else "#6B7280"
         title_lbl = QLabel(f"<b>{name}</b>" + (f"  <span style='color:{muted_css}'>{dims}</span>" if dims else ""))
         bl.addWidget(title_lbl, 1)
+
+        btn_ocr = QPushButton("Extraer texto")
+        btn_ocr.setToolTip("Extraer texto (OCR) de la imagen")
+        btn_ocr.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ocr.clicked.connect(lambda: self.extract_text_requested.emit(self._image.copy()) if not self._image.isNull() else None)
+        bl.addWidget(btn_ocr)
+
+        btn_pin = QPushButton("Fijar")
+        btn_pin.setToolTip("Fijar como imagen flotante encima de otras ventanas")
+        btn_pin.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_pin.clicked.connect(lambda: self.pin_requested.emit(self._image.copy()) if not self._image.isNull() else None)
+        bl.addWidget(btn_pin)
 
         btn_edit = QPushButton("Editar")
         btn_edit.setObjectName("EditBtn")
@@ -997,6 +1334,8 @@ class ScreenshotEditorDialog(QWidget):
     image_copied = Signal(QImage)
     about_to_copy = Signal()
     send_to_shelf = Signal(str)
+    pin_requested = Signal(QImage)
+    extract_text_requested = Signal(QImage)
     closed = Signal()
 
     def __init__(
@@ -1083,6 +1422,11 @@ class ScreenshotEditorDialog(QWidget):
 
         bl.addStretch()
 
+        self.btn_zoom = QPushButton("100%")
+        self.btn_zoom.setToolTip("Restablecer zoom (Ctrl+0) • Ctrl+Rueda zoom • Botón medio desplazar")
+        self.btn_zoom.clicked.connect(lambda: self.canvas.reset_zoom())
+        bl.addWidget(self.btn_zoom)
+
         self.btn_undo = QPushButton("Deshacer")
         self.btn_undo.setEnabled(False)
         self.btn_undo.clicked.connect(self._undo)
@@ -1092,6 +1436,16 @@ class ScreenshotEditorDialog(QWidget):
         self.btn_redo.setEnabled(False)
         self.btn_redo.clicked.connect(self._redo)
         bl.addWidget(self.btn_redo)
+
+        self.btn_ocr = QPushButton("Extraer texto")
+        self.btn_ocr.setToolTip("Extraer texto de la captura o recorte (Ctrl+E)")
+        self.btn_ocr.clicked.connect(self._extract_text)
+        bl.addWidget(self.btn_ocr)
+
+        self.btn_pin = QPushButton("Fijar")
+        self.btn_pin.setToolTip("Fijar en pantalla encima de otras ventanas")
+        self.btn_pin.clicked.connect(self._pin_image)
+        bl.addWidget(self.btn_pin)
 
         self.btn_copy = QPushButton("Copiar")
         self.btn_copy.setIcon(get_icon("copy", 13, btn_fg))
@@ -1122,11 +1476,12 @@ class ScreenshotEditorDialog(QWidget):
         self.canvas.crop_selection_changed.connect(self.btn_apply_crop.setVisible)
         self.canvas.history_changed.connect(self._on_history_changed)
         self.canvas.text_input_active_changed.connect(self._set_single_key_shortcuts_enabled)
+        self.canvas.zoom_changed.connect(lambda z: self.btn_zoom.setText(f"{int(round(z * 100))}%"))
         root.addWidget(self.canvas, 1)
 
         self._status = QLabel(
             f" {Path(self._source_path).name if self._source_path else 'Captura'}"
-            "  •  1-8 herramientas  •  Shift rectas/cuadrados  •  Ctrl+C copiar  •  Ctrl+S guardar y cerrar  •  Esc cerrar"
+            "  •  1-8 herramientas  •  Ctrl+Rueda zoom  •  Ctrl+E extraer texto  •  Ctrl+C copiar  •  Ctrl+S guardar  •  Esc cerrar"
         )
         self._status.setObjectName("EditorStatus")
         root.addWidget(self._status)
@@ -1136,6 +1491,8 @@ class ScreenshotEditorDialog(QWidget):
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self._redo)
         QShortcut(QKeySequence.StandardKey.Copy, self, self._copy_image)
         QShortcut(QKeySequence.StandardKey.Save, self, lambda: self._save_image(close_after=True))
+        QShortcut(QKeySequence("Ctrl+E"), self, self._extract_text)
+        QShortcut(QKeySequence("Ctrl+0"), self, lambda: self.canvas.reset_zoom())
 
         self._single_key_shortcuts: list[QShortcut] = []
         self._single_key_shortcuts.append(QShortcut(QKeySequence(Qt.Key.Key_Return), self, self._apply_crop))
@@ -1232,6 +1589,21 @@ class ScreenshotEditorDialog(QWidget):
             out = shots_dir / f"Captura_Editada_{stamp}_{idx}.png"
             idx += 1
         return out
+
+    def _extract_text(self) -> None:
+        img = self.canvas.cropped_selection_image() or self.canvas.image
+        if img.isNull():
+            self._status.setText(" No hay imagen válida para extraer texto.")
+            return
+        self._status.setText(" Enviando imagen para extraer texto (OCR)...")
+        self.extract_text_requested.emit(img.copy())
+
+    def _pin_image(self) -> None:
+        img = self.canvas.cropped_selection_image() or self.canvas.image
+        if img.isNull():
+            return
+        self.pin_requested.emit(img.copy())
+        self._status.setText(" Imagen fijada en pantalla.")
 
     def _copy_image(self) -> None:
         img = self.canvas.image

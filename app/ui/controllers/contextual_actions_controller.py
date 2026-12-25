@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QObject, QRectF, QTimer, Qt
+from PySide6.QtCore import QBuffer, QEasingCurve, QIODevice, QObject, QRectF, QTimer, Qt
+from PySide6.QtGui import QImage
 
 from app.services.context_service import (
     IDLE_CONTEXT,
@@ -75,6 +76,7 @@ class ContextualActionsController(QObject):
         self.pending_ext_screenshot: Optional[dict] = None
         self.screenshot_editor = None
         self.image_preview = None
+        self.pinned_screenshots: list = []
         self.active_download: Optional[DownloadProgress] = None
 
         self.discord_joined_for_game = False
@@ -484,6 +486,132 @@ class ContextualActionsController(QObject):
             except RuntimeError:
                 pass
 
+    def extract_text_from_image(
+        self,
+        image: Optional[QImage] = None,
+        image_path: str = "",
+        label: str = "Captura",
+    ) -> bool:
+        """Envía una imagen o recorte al extractor OCR efímero de Gemini."""
+        w = self._win
+        if not w._modules.get("gemini", True):
+            self.show_toast("Módulo Gemini desactivado", "Actívalo en Configuración → Módulos para extraer texto.", duration_ms=3400)
+            return False
+        if not w.gemini.get_api_key():
+            self.show_toast(
+                "Falta API Key de Gemini",
+                "Configúrala para extraer texto de capturas",
+                duration_ms=5200,
+                actions=[ToastAction("cfg_gemini", "Configurar", True, w._open_integrations_in_settings)],
+            )
+            return False
+
+        if image is not None and not image.isNull():
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            ok_save = image.save(buf, "PNG")
+            raw = bytes(buf.data())
+            buf.close()
+            if not ok_save or not raw:
+                self.show_toast("Extracción de texto", "No se pudo codificar la imagen.", duration_ms=2600)
+                return False
+            started = w.gemini.extract_text_from_image(image_png_bytes=raw, source_label=label)
+        elif image_path and Path(image_path).is_file():
+            started = w.gemini.extract_text_from_image(
+                image_path=image_path,
+                source_label=label or Path(image_path).name,
+            )
+        else:
+            self.show_toast("Extracción de texto", "No hay imagen válida para leer.", duration_ms=2600)
+            return False
+
+        if started:
+            self.show_toast("Extrayendo texto...", label or "Captura", duration_ms=2200, category="info")
+        return started
+
+    def on_ocr_region_captured(self, img: QImage) -> None:
+        w = self._win
+        w._suppress_auto_collapse = False
+        w.show()
+        self.extract_text_from_image(image=img, label="Región OCR")
+
+    def on_ocr_text_ready(self, text: str, _label: str) -> None:
+        w = self._win
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        w.clipboard.record_text(clean)
+        w.clipboard.copy_text_to_clipboard(clean)
+        preview = " ".join(clean.splitlines())[:72]
+        acts: list[ToastAction] = []
+        if w._modules.get("shelf", True):
+            acts.append(
+                ToastAction(
+                    "ocr_shelf",
+                    "+ Estante",
+                    True,
+                    lambda t=clean: self._save_ocr_text_to_shelf(t),
+                )
+            )
+        if w._modules.get("gemini", True):
+            acts.append(
+                ToastAction(
+                    "ocr_gemini",
+                    "Gemini",
+                    False,
+                    lambda t=clean: w._send_clipboard_item_to_gemini({"item_type": "text", "content_text": t}),
+                )
+            )
+        self.show_toast("Texto extraído y copiado", preview, duration_ms=5200, category="screenshot", actions=acts)
+
+    def _save_ocr_text_to_shelf(self, text: str) -> None:
+        w = self._win
+        if w.shelf_ocr.add_text_snippet(text) is not None:
+            w._trigger_drop_burst()
+            self.show_toast("Estante Flotante", "Texto OCR guardado como nota", duration_ms=2400)
+
+    def on_ocr_failed(self, err: str) -> None:
+        w = self._win
+        if err == "MISSING_API_KEY":
+            self.show_toast(
+                "Falta API Key de Gemini",
+                "Configúrala para extraer texto de capturas",
+                duration_ms=5200,
+                actions=[ToastAction("cfg_gemini", "Configurar", True, w._open_integrations_in_settings)],
+            )
+            return
+        self.show_toast("Extracción de texto", str(err or "No se pudo extraer texto."), duration_ms=3600)
+
+    def pin_screenshot_image(self, image: QImage):
+        """Fija una imagen como Sticky Screenshot flotante encima de otras ventanas."""
+        from app.ui.screenshot_editor import PinnedScreenshotWindow
+
+        if image is None or image.isNull():
+            return None
+        w = self._win
+        while len(self.pinned_screenshots) >= 8:
+            oldest = self.pinned_screenshots.pop(0)
+            try:
+                oldest.close()
+            except RuntimeError:
+                pass
+        pin = PinnedScreenshotWindow(image=image, theme=w._effective_theme())
+        pin.about_to_copy.connect(self._stamp_own_copy)
+        pin.edit_requested.connect(lambda img: QTimer.singleShot(0, lambda i=img: self.open_screenshot_editor("", image=i)))
+        pin.extract_text_requested.connect(lambda img: self.extract_text_from_image(image=img, label="Pin"))
+
+        def _on_pin_closed(obj) -> None:
+            try:
+                self.pinned_screenshots.remove(obj)
+            except ValueError:
+                pass
+
+        pin.closed.connect(_on_pin_closed)
+        self.pinned_screenshots.append(pin)
+        pin.show()
+        pin.raise_()
+        return pin
+
     def open_image_preview(self, image_path: str) -> None:
         """Abre el visor no modal independiente de imágenes (sin QDialog.exec())."""
         from app.ui.screenshot_editor import ImagePreviewDialog
@@ -494,6 +622,8 @@ class ContextualActionsController(QObject):
         dlg = ImagePreviewDialog(image_path=image_path, theme=self._win._effective_theme())
         dlg.about_to_copy.connect(self._stamp_own_copy)
         dlg.edit_requested.connect(lambda p: QTimer.singleShot(0, lambda path=p: self.open_screenshot_editor(path)))
+        dlg.pin_requested.connect(self.pin_screenshot_image)
+        dlg.extract_text_requested.connect(lambda img: self.extract_text_from_image(image=img, label=Path(image_path).name))
         dlg.closed.connect(lambda d=dlg: setattr(self, "image_preview", None) if self.image_preview is d else None)
         self.image_preview = dlg
         dlg.show()
@@ -527,6 +657,8 @@ class ContextualActionsController(QObject):
         dlg.image_copied.connect(lambda _img: self._stamp_own_copy())
         dlg.image_saved.connect(self.on_editor_image_saved)
         dlg.send_to_shelf.connect(self.add_file_to_shelf_with_toast)
+        dlg.pin_requested.connect(self.pin_screenshot_image)
+        dlg.extract_text_requested.connect(lambda img: self.extract_text_from_image(image=img, label="Captura"))
         dlg.closed.connect(lambda d=dlg: setattr(self, "screenshot_editor", None) if self.screenshot_editor is d else None)
         self.screenshot_editor = dlg
         dlg.show()
@@ -1159,6 +1291,16 @@ class ContextualActionsController(QObject):
             except Exception as exc:
                 log.warning("Error deteniendo timer contextual: %s", exc)
         self._close_image_preview()
+        for pin in list(self.pinned_screenshots):
+            try:
+                pin.closed.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                pin.close()
+            except RuntimeError:
+                pass
+        self.pinned_screenshots.clear()
         if self.screenshot_editor is not None:
             ed = self.screenshot_editor
             self.screenshot_editor = None

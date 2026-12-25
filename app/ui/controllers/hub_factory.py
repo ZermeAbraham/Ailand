@@ -465,6 +465,8 @@ class HubFactory:
             on_snip_full_all=lambda: w.screenshot.capture_fullscreen(all_monitors=True),
             on_send_to_shelf=w._send_clipboard_item_to_shelf,
             on_send_to_gemini=w._send_clipboard_item_to_gemini,
+            on_snip_ocr=w.capture_region_for_ocr,
+            on_extract_text_path=w.extract_text_from_image_path,
         )
         w.clipboard.suspended_changed.connect(tab.set_paused_state)
         w._clipboard_dirty = False
@@ -496,6 +498,7 @@ class HubFactory:
             on_drag_state=w._set_outgoing_drag_state,
             on_edit_image=w.open_screenshot_editor,
             on_stamp_copy=w.contextual._stamp_own_copy,
+            on_extract_text_path=w.extract_text_from_image_path,
         )
         w.shelf_ocr.shelf_changed.connect(tab.refresh)
         tab.refresh()

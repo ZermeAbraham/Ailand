@@ -156,6 +156,8 @@ class ClipboardTab(QWidget):
         on_snip_full_all: Optional[Callable[[], None]] = None,
         on_send_to_shelf: Optional[Callable[[dict], None]] = None,
         on_send_to_gemini: Optional[Callable[[dict], None]] = None,
+        on_snip_ocr: Optional[Callable[[], None]] = None,
+        on_extract_text_path: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -171,6 +173,8 @@ class ClipboardTab(QWidget):
         self._on_snip_full_all = on_snip_full_all
         self._on_send_to_shelf = on_send_to_shelf
         self._on_send_to_gemini = on_send_to_gemini
+        self._on_snip_ocr = on_snip_ocr
+        self._on_extract_text_path = on_extract_text_path
         self._preview_win: Optional[QWidget] = None
         self._filter = "all"
         self._theme: Optional[ThemeSpec] = None
@@ -221,6 +225,15 @@ class ClipboardTab(QWidget):
 
         cl.addWidget(self.btn_region)
         cl.addWidget(btn_full)
+        if self._on_snip_ocr is not None:
+            btn_ocr_cap = QPushButton("Extraer texto")
+            btn_ocr_cap.setObjectName("ChipBtn")
+            btn_ocr_cap.setToolTip("Seleccionar una región y copiar el texto que contiene (OCR)")
+            btn_ocr_cap.setFixedHeight(30)
+            btn_ocr_cap.setStyleSheet("border-radius: 15px; padding: 0px 12px;")
+            btn_ocr_cap.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_ocr_cap.clicked.connect(self._on_snip_ocr)
+            cl.addWidget(btn_ocr_cap)
         cl.addWidget(self.btn_delay)
         cl.addStretch()
         cl.addWidget(btn_folder)
@@ -505,6 +518,16 @@ class ClipboardTab(QWidget):
                 info.addWidget(t_lbl)
                 info.addWidget(s_lbl)
                 hl.addLayout(info, 1)
+
+                if self._on_extract_text_path is not None and img_path:
+                    btn_ocr_row = QPushButton("OCR")
+                    btn_ocr_row.setObjectName("ChipBtn")
+                    btn_ocr_row.setToolTip("Extraer texto de esta imagen")
+                    btn_ocr_row.setFixedHeight(26)
+                    btn_ocr_row.setStyleSheet("border-radius: 13px; padding: 0px 8px;")
+                    btn_ocr_row.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_ocr_row.clicked.connect(lambda _=False, p=img_path: self._on_extract_text_path(p))
+                    hl.addWidget(btn_ocr_row)
 
                 if self._on_edit_image is not None and img_path:
                     btn_edit = QPushButton("Editar")

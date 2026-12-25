@@ -197,6 +197,7 @@ class RegionSnipOverlay(QWidget):
     """Overlay fullscreen por monitor con DPR nativo, detección de ventana, lupa y cuentagotas #HEX."""
 
     region_captured = Signal(QImage)
+    ocr_region_captured = Signal(QImage)
     color_picked = Signal(str)
     cancelled = Signal()
 
@@ -206,6 +207,7 @@ class RegionSnipOverlay(QWidget):
         screen_geom: QRect,
         accent_hex: str = "#E0526D",
         window_rects: Optional[list[QRect]] = None,
+        ocr_mode: bool = False,
     ) -> None:
         super().__init__(None)
         self._desktop = screen_pixmap
@@ -213,6 +215,7 @@ class RegionSnipOverlay(QWidget):
         self._screen_geom = screen_geom
         self._virtual_rect = screen_geom  # alias de compatibilidad
         self._accent = QColor(accent_hex)
+        self._ocr_mode = bool(ocr_mode)
         self._window_rects: list[QRect] = list(window_rects or [])
         self._hovered_win_rect = QRect()
         self._origin: Optional[QPoint] = None
@@ -310,7 +313,10 @@ class RegionSnipOverlay(QWidget):
                 cropped = self._crop_logical_rect(sel)
                 self.close()
                 if not cropped.isNull():
-                    self.region_captured.emit(cropped)
+                    if self._ocr_mode:
+                        self.ocr_region_captured.emit(cropped)
+                    else:
+                        self.region_captured.emit(cropped)
                 else:
                     self.cancelled.emit()
                 return
@@ -322,7 +328,10 @@ class RegionSnipOverlay(QWidget):
                 cropped = self._crop_logical_rect(win_r)
                 self.close()
                 if not cropped.isNull():
-                    self.region_captured.emit(cropped)
+                    if self._ocr_mode:
+                        self.ocr_region_captured.emit(cropped)
+                    else:
+                        self.region_captured.emit(cropped)
                 else:
                     self.cancelled.emit()
                 return
@@ -332,6 +341,10 @@ class RegionSnipOverlay(QWidget):
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
             self._finish_cancelled()
+            return
+        if event.key() == Qt.Key.Key_T and not self._finished:
+            self._ocr_mode = not self._ocr_mode
+            self.update()
             return
         if event.key() == Qt.Key.Key_C and not self._finished:
             sample_pt = self._cursor_pos if self._cursor_pos.x() >= 0 else self.mapFromGlobal(QCursor.pos())
@@ -436,15 +449,16 @@ class RegionSnipOverlay(QWidget):
 
             sel = self._selection_rect()
             dpr = float(self._desktop.devicePixelRatio() or 1.0)
+            active_accent = QColor("#38BDF8") if self._ocr_mode else self._accent
             if not sel.isEmpty():
                 src = QRectF(sel.x() * dpr, sel.y() * dpr, sel.width() * dpr, sel.height() * dpr)
                 p.drawPixmap(QRectF(sel), self._desktop, src)
-                p.setPen(QPen(self._accent, 2))
+                p.setPen(QPen(active_accent, 2))
                 p.drawRect(sel)
 
                 pw = int(round(sel.width() * dpr))
                 ph = int(round(sel.height() * dpr))
-                label = f"{pw} × {ph} px"
+                label = f"OCR  {pw} × {ph} px" if self._ocr_mode else f"{pw} × {ph} px"
                 font = QFont("Segoe UI", 11)
                 font.setPixelSize(12)
                 font.setBold(True)
@@ -458,17 +472,21 @@ class RegionSnipOverlay(QWidget):
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(12, 8, 10, 226))
                 p.drawRoundedRect(badge_rect, 6, 6)
-                p.setPen(QColor("#FFFFFF"))
+                p.setPen(QColor("#38BDF8" if self._ocr_mode else "#FFFFFF"))
                 p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, label)
             else:
                 if not self._hovered_win_rect.isEmpty():
                     wr = self._hovered_win_rect
                     src = QRectF(wr.x() * dpr, wr.y() * dpr, wr.width() * dpr, wr.height() * dpr)
                     p.drawPixmap(QRectF(wr), self._desktop, src)
-                    p.setPen(QPen(self._accent, 2.2))
+                    p.setPen(QPen(active_accent, 2.2))
                     p.drawRect(wr)
 
-                hint = "Arrastra región o clic en ventana  •  C copiar #HEX  •  Clic derecho / Esc cancelar"
+                hint = (
+                    "MODO EXTRAER TEXTO (OCR): arrastra sobre el texto  •  T volver a captura  •  Esc cancelar"
+                    if self._ocr_mode
+                    else "Arrastra región o clic en ventana  •  T modo texto (OCR)  •  C copiar #HEX  •  Esc cancelar"
+                )
                 font = QFont("Segoe UI", 12)
                 font.setPixelSize(13)
                 font.setBold(True)
@@ -477,10 +495,10 @@ class RegionSnipOverlay(QWidget):
                 tw = fm.horizontalAdvance(hint) + 28
                 rx = max(8, (self.width() - tw) // 2)
                 box = QRectF(rx, 28, tw, 36)
-                p.setPen(QPen(QColor(255, 255, 255, 65), 1))
-                p.setBrush(QColor(10, 6, 9, 226))
+                p.setPen(QPen(QColor("#38BDF8") if self._ocr_mode else QColor(255, 255, 255, 65), 1.4 if self._ocr_mode else 1))
+                p.setBrush(QColor(10, 18, 28, 232) if self._ocr_mode else QColor(10, 6, 9, 226))
                 p.drawRoundedRect(box, 18, 18)
-                p.setPen(QColor("#FFFFFF"))
+                p.setPen(QColor("#E0F2FE" if self._ocr_mode else "#FFFFFF"))
                 p.drawText(box, Qt.AlignmentFlag.AlignCenter, hint)
 
             if self._cursor_pos.x() >= 0:
@@ -495,6 +513,7 @@ class ScreenshotService(QObject):
     prepare_capture = Signal()  # Pide ocultar temporalmente IslandWindow
     about_to_copy = Signal()    # Permite marcar marca temporal antes de copiar al portapapeles
     capture_finished = Signal(str, QImage)  # saved_path, QImage
+    ocr_region_captured = Signal(QImage)    # recorte efímero para OCR
     capture_cancelled = Signal()
     color_picked = Signal(str)  # #RRGGBB
     capture_save_failed = Signal(str)  # error message
@@ -547,6 +566,7 @@ class ScreenshotService(QObject):
         for ov in overlays:
             for sig, slot in (
                 (ov.region_captured, self._on_region_captured),
+                (ov.ocr_region_captured, self._on_ocr_region_captured),
                 (ov.color_picked, self._on_color_picked),
                 (ov.cancelled, self._on_region_cancelled),
             ):
@@ -599,7 +619,9 @@ class ScreenshotService(QObject):
         self._pending_mode = ""
         self._hide_timer.setProperty("prepared", False)
         if mode == "region":
-            self._open_region_overlay()
+            self._open_region_overlay(ocr_mode=False)
+        elif mode == "region_ocr":
+            self._open_region_overlay(ocr_mode=True)
         elif mode == "fullscreen":
             self._do_fullscreen(all_monitors=False)
         elif mode == "fullscreen_all":
@@ -621,7 +643,11 @@ class ScreenshotService(QObject):
     def capture_region(self, delay_ms: int = 170) -> None:
         self._schedule_capture("region", delay_ms)
 
-    def _open_region_overlay(self) -> None:
+    def capture_region_for_ocr(self, delay_ms: int = 170) -> None:
+        """Abre el selector directamente en modo extracción de texto (OCR)."""
+        self._schedule_capture("region_ocr", delay_ms)
+
+    def _open_region_overlay(self, ocr_mode: bool = False) -> None:
         if self._overlays:
             return
         screens = QGuiApplication.screens()
@@ -637,8 +663,15 @@ class ScreenshotService(QObject):
             geom = sc.geometry()
             dpr = float(shot.devicePixelRatio() or sc.devicePixelRatio() or 1.0)
             win_rects = _enumerate_visible_windows_for_screen(geom, dpr)
-            ov = RegionSnipOverlay(shot, geom, accent_hex=self._accent_hex, window_rects=win_rects)
+            ov = RegionSnipOverlay(
+                shot,
+                geom,
+                accent_hex=self._accent_hex,
+                window_rects=win_rects,
+                ocr_mode=ocr_mode,
+            )
             ov.region_captured.connect(self._on_region_captured)
+            ov.ocr_region_captured.connect(self._on_ocr_region_captured)
             ov.color_picked.connect(self._on_color_picked)
             ov.cancelled.connect(self._on_region_cancelled)
             created.append(ov)
@@ -665,6 +698,10 @@ class ScreenshotService(QObject):
     def _on_region_captured(self, img: QImage) -> None:
         self._dismiss_all_overlays()
         self._save_and_emit(img)
+
+    def _on_ocr_region_captured(self, img: QImage) -> None:
+        self._dismiss_all_overlays()
+        self.ocr_region_captured.emit(img)
 
     def _on_color_picked(self, hex_color: str) -> None:
         self._dismiss_all_overlays()

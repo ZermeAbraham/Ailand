@@ -437,6 +437,8 @@ def main() -> int:
         act_gemini_quick.triggered.connect(island.open_gemini_quick)
         act_snip = menu.addAction("Capturar Región (Alt+Shift+S)")
         act_snip.triggered.connect(island.screenshot.capture_region)
+        act_snip_ocr = menu.addAction("Extraer texto de región (OCR)")
+        act_snip_ocr.triggered.connect(island.capture_region_for_ocr)
         act_full = menu.addAction("Capturar Pantalla Completa")
         act_full.triggered.connect(island.screenshot.capture_fullscreen)
         menu.addSeparator()

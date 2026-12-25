@@ -239,6 +239,7 @@ class ShelfTab(QWidget):
         on_drag_state: Optional[Callable[[bool], None]] = None,
         on_edit_image: Optional[Callable[[str], None]] = None,
         on_stamp_copy: Optional[Callable[[], None]] = None,
+        on_extract_text_path: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -247,6 +248,7 @@ class ShelfTab(QWidget):
         self._on_drag_state = on_drag_state
         self._on_edit_image = on_edit_image
         self._on_stamp_copy = on_stamp_copy
+        self._on_extract_text_path = on_extract_text_path
         self._theme: Optional[ThemeSpec] = None
         self.setAcceptDrops(False)  # Centralizado en IslandWindow para evitar dragLeave prematuro
 
@@ -377,6 +379,7 @@ class ShelfTab(QWidget):
         act_exp = menu.addAction("Mostrar en Explorer")
         act_copy = menu.addAction("Copiar imagen" if item.kind == "image" else ("Copiar texto" if item.kind == "text" else "Copiar ruta"))
         act_edit = menu.addAction("Editar imagen") if (item.kind == "image" and self._on_edit_image is not None) else None
+        act_ocr = menu.addAction("Extraer texto (OCR)") if (item.kind == "image" and self._on_extract_text_path is not None) else None
         menu.addSeparator()
         act_rm = menu.addAction("Quitar del Estante")
 
@@ -389,6 +392,8 @@ class ShelfTab(QWidget):
             self._copy_item(item)
         elif act_edit is not None and chosen is act_edit and self._on_edit_image is not None:
             self._on_edit_image(item.path)
+        elif act_ocr is not None and chosen is act_ocr and self._on_extract_text_path is not None:
+            self._on_extract_text_path(item.path)
         elif chosen is act_rm:
             self.shelf.remove_item(item.id)
 

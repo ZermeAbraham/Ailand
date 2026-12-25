@@ -81,6 +81,8 @@ class GeminiService(QObject):
     quick_response_ready = Signal(str, str)  # reply_text, model_used
     quick_error_occurred = Signal(str)
     quick_stream_chunk = Signal(str, str)    # accumulated_text, model_used
+    ocr_text_ready = Signal(str, str)        # extracted_text, source_label
+    ocr_failed = Signal(str)                 # error_message (or "MISSING_API_KEY")
     model_changed = Signal(str)
     models_updated = Signal()
 
@@ -120,6 +122,7 @@ class GeminiService(QObject):
         self._main_queue: deque[tuple] = deque()
         self._main_worker_running = False
         self._main_worker_thread: Optional[threading.Thread] = None
+        self._ocr_threads: list[threading.Thread] = []
         rows = self.storage.list_gemini_messages(limit=80)
         self.history: list[dict[str, str]] = [
             {
@@ -145,8 +148,13 @@ class GeminiService(QObject):
                 ev.set()
             self._active_requests.clear()
             wt = self._main_worker_thread
+            ocr_ts = list(self._ocr_threads)
+            self._ocr_threads.clear()
         if wt is not None and wt.is_alive() and wt is not threading.current_thread():
             wt.join(timeout=0.5)
+        for ot in ocr_ts:
+            if ot.is_alive() and ot is not threading.current_thread():
+                ot.join(timeout=1.0)
 
     def _next_request_id(self) -> int:
         with self._lock:
@@ -483,6 +491,98 @@ class GeminiService(QObject):
 
     def ask_quick(self, prompt: str, system_context: str = "") -> int:
         return self.ask(prompt, image_path="", system_context=system_context, quick_mode=True)
+
+    def extract_text_from_image(
+        self,
+        image_path: str = "",
+        image_png_bytes: bytes = b"",
+        source_label: str = "",
+    ) -> bool:
+        """Extrae texto literal (OCR) de una imagen usando Gemini de forma efímera sin tocar el historial."""
+        if self._stop_event.is_set():
+            return False
+        api_key = self.get_api_key()
+        if not api_key:
+            self._safe_emit(self.ocr_failed, "MISSING_API_KEY")
+            return False
+
+        raw_bytes = bytes(image_png_bytes) if image_png_bytes else b""
+        mime = "image/png"
+        label = str(source_label or "").strip()
+        if not raw_bytes and image_path:
+            p = Path(image_path)
+            if p.is_file():
+                try:
+                    raw_bytes = p.read_bytes()
+                    mime = "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+                    if not label:
+                        label = p.name
+                except OSError as exc:
+                    self._safe_emit(self.ocr_failed, f"No se pudo leer la imagen: {exc}")
+                    return False
+
+        if not raw_bytes:
+            self._safe_emit(self.ocr_failed, "No hay imagen válida para extraer texto.")
+            return False
+
+        model = self.get_model()
+        prompt = (
+            "Transcribe exactamente todo el texto visible en esta imagen respetando saltos de línea. "
+            "Devuelve únicamente el texto transcrito, sin explicaciones, sin comillas ni bloques markdown. "
+            "Si no hay texto visible, responde exactamente: [SIN_TEXTO]."
+        )
+        gen_cfg: dict[str, Any] = {"maxOutputTokens": 2048}
+        model_low = self._normalize_model_id(model).lower()
+        if model_low.startswith("gemini-3"):
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
+
+        payload: dict[str, Any] = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "inline_data": {
+                                "mime_type": mime,
+                                "data": base64.b64encode(raw_bytes).decode("ascii"),
+                            }
+                        },
+                        {"text": prompt},
+                    ],
+                }
+            ],
+            "generationConfig": gen_cfg,
+        }
+
+        def _ocr_worker() -> None:
+            try:
+                if self._stop_event.is_set():
+                    return
+                data = self._post_generate_content(api_key, model, payload, timeout=25.0)
+                if self._stop_event.is_set():
+                    return
+                candidates = data.get("candidates") or []
+                parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+                clean_text = "".join(
+                    p.get("text", "") for p in parts if p.get("text") and not p.get("thought")
+                ).strip()
+                if not clean_text or clean_text == "[SIN_TEXTO]":
+                    self._safe_emit(self.ocr_failed, "No se detectó texto legible en la imagen.")
+                    return
+                self._safe_emit(self.ocr_text_ready, clean_text, label or "Captura")
+            except Exception as exc:
+                self._safe_emit(self.ocr_failed, self._format_api_error(exc) if hasattr(self, "_format_api_error") else str(exc)[:140])
+            finally:
+                with self._lock:
+                    cur = threading.current_thread()
+                    self._ocr_threads = [th for th in self._ocr_threads if th is not cur and th.is_alive()]
+
+        t = threading.Thread(target=_ocr_worker, name="ailand-gemini-ocr", daemon=True)
+        with self._lock:
+            self._ocr_threads = [th for th in self._ocr_threads if th.is_alive()]
+            self._ocr_threads.append(t)
+        t.start()
+        return True
 
     def _emit_error(self, message: str, quick_mode: bool) -> None:
         self._safe_emit(
