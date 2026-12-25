@@ -612,6 +612,7 @@ class UpdaterRecoveryIntegrationTests(unittest.TestCase):
         res2 = upd.reconcile_update_state_on_startup(updates_dir=upd_dir2)
         self.assertEqual(res2.get("action"), "rollback_incomplete")
         self.assertTrue((bak2 / "Ailand.exe").exists())
+        self.assertIsNotNone(upd.read_update_state(upd_dir2))
 
     @unittest.skipUnless(os.name == "nt", "Scripts PowerShell solo en Windows")
     def test_concurrent_update_lock_blocks_second_updater(self) -> None:

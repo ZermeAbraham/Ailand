@@ -507,7 +507,6 @@ def reconcile_update_state_on_startup(
             clear_update_state(updates_dir)
             return {"action": phase, "detail": detail}
         # rollback_incomplete conserva backup_prev y el registro para diagnóstico/soporte
-        clear_update_state(updates_dir)
         return {"action": phase, "detail": detail}
 
     _cleanup_stale_update_artifacts(updates_dir)
@@ -1292,8 +1291,8 @@ def _cleanup_stale_update_artifacts(updates_dir: Path = UPDATES_DIR) -> None:
             except OSError:
                 pass
         stage = updates_dir / "stage_unzip"
-        if stage.exists() and stage.is_dir():
-            shutil.rmtree(stage, ignore_errors=True)
+        if stage.exists() or stage.is_symlink():
+            _safe_remove_tree(stage)
     except OSError:
         pass
 

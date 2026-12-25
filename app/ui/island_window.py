@@ -148,32 +148,23 @@ class IslandWindow(QWidget):
     _manual_desktop_override = DelegateAttr("gaming", "manual_desktop_override")
     _connected_controller_count = DelegateAttr("gaming", "connected_controller_count")
     _game_bar_over_paused_game = DelegateAttr("gaming", "game_bar_over_paused_game")
-    _active_game_name = DelegateAttr("gaming", "active_game_name")
-    _auto_gamer_from_game = DelegateAttr("gaming", "auto_gamer_from_game")
-    _game_session_started_mono = DelegateAttr("gaming", "game_session_started_mono")
-    _oled_pixel_shift_idx = DelegateAttr("gaming", "oled_pixel_shift_idx")
     _oled_pixel_shift = DelegateAttr("gaming", "oled_pixel_shift")
-    _pending_launcher_game = DelegateAttr("gaming", "pending_launcher_game")
     _perf_overlay = DelegateAttr("gaming", "perf_overlay")
     _perf_overlay_enabled = DelegateAttr("gaming", "perf_overlay_enabled")
     _gamer_isolated = DelegateAttr("gaming", "gamer_isolated")
     _last_batteries = DelegateAttr("gaming", "last_batteries")
-    _active_vram_alert = DelegateAttr("gaming", "active_vram_alert")
     _pending_phase_toast = DelegateAttr("gaming", "pending_phase_toast")
     _game_bar_widget = DelegateAttr("gaming", "game_bar_widget")
     _vram_alert_widget = DelegateAttr("gaming", "vram_alert_widget")
     _pixel_shift_timer = DelegateAttr("gaming", "pixel_shift_timer")
     _vram_alert_timer = DelegateAttr("gaming", "vram_alert_timer")
-    _launcher_close_timer = DelegateAttr("gaming", "launcher_close_timer")
     _toast_phase_timer = DelegateAttr("gaming", "toast_phase_timer")
 
     # Atributos, timers e hilos delegados 1:1 a ContextualActionsController (compatibilidad Facade)
     _contextual_mode = DelegateAttr("contextual", "contextual_mode")
     _contextual_suggestions = DelegateAttr("contextual", "contextual_suggestions")
     _current_context = DelegateAttr("contextual", "current_context")
-    _last_own_screenshot_mono = DelegateAttr("contextual", "last_own_screenshot_mono")
     _last_screenshot_toast_mono = DelegateAttr("contextual", "last_screenshot_toast_mono")
-    _pending_ext_screenshot = DelegateAttr("contextual", "pending_ext_screenshot")
     _screenshot_editor = DelegateAttr("contextual", "screenshot_editor")
     _active_download = DelegateAttr("contextual", "active_download")
     _discord_joined_for_game = DelegateAttr("contextual", "discord_joined_for_game")
@@ -185,23 +176,16 @@ class IslandWindow(QWidget):
     _toast_badge = DelegateAttr("contextual", "toast_badge")
     _toast_actions = DelegateAttr("contextual", "toast_actions")
     _toast_hovered_idx = DelegateAttr("contextual", "toast_hovered_idx")
-    _toast_paused_remaining_ms = DelegateAttr("contextual", "toast_paused_remaining_ms")
-    _toast_hover_paused = DelegateAttr("contextual", "toast_hover_paused")
     _toast_started_mono = DelegateAttr("contextual", "toast_started_mono")
     _toast_duration_ms = DelegateAttr("contextual", "toast_duration_ms")
     _toast_timer = DelegateAttr("contextual", "toast_timer")
     _toast_banner_timer = DelegateAttr("contextual", "toast_banner_timer")
-    _ext_screenshot_timer = DelegateAttr("contextual", "ext_screenshot_timer")
     _discord_game_hide_timer = DelegateAttr("contextual", "discord_game_hide_timer")
-    _bg_cancel_event = DelegateAttr("contextual", "bg_cancel_event")
-    _bg_threads = DelegateAttr("contextual", "bg_threads")
 
     # Atributos delegados 1:1 a OtpController (compatibilidad Facade)
     _otp_reader_enabled = DelegateAttr("otp", "otp_reader_enabled")
     _otp_allow_any_app = DelegateAttr("otp", "otp_allow_any_app")
     _otp_paste_hotkey = DelegateAttr("otp", "otp_paste_hotkey")
-    _otp_paste_hotkey_registered = DelegateAttr("otp", "otp_paste_hotkey_registered")
-    _last_external_hwnd = DelegateAttr("otp", "last_external_hwnd")
 
     # Atributos, animaciones y timer delegados 1:1 a MediaAuraController (compatibilidad Facade)
     _dynamic_accent = DelegateAttr("media_aura", "dynamic_accent")
@@ -213,10 +197,6 @@ class IslandWindow(QWidget):
     _oled_mix = DelegateAttr("media_aura", "oled_mix")
     _oled_mix_anim = DelegateAttr("media_aura", "oled_mix_anim")
     _lyric_fade = DelegateAttr("media_aura", "lyric_fade")
-    _lyric_fade_anim = DelegateAttr("media_aura", "lyric_fade_anim")
-    _aura_from_p = DelegateAttr("media_aura", "aura_from_p")
-    _aura_from_s = DelegateAttr("media_aura", "aura_from_s")
-    _aura_from_t = DelegateAttr("media_aura", "aura_from_t")
     _aura_to_p = DelegateAttr("media_aura", "aura_to_p")
     _aura_to_s = DelegateAttr("media_aura", "aura_to_s")
     _aura_to_t = DelegateAttr("media_aura", "aura_to_t")
@@ -224,7 +204,6 @@ class IslandWindow(QWidget):
     _aura_anim = DelegateAttr("media_aura", "aura_anim")
     _active_lyrics = DelegateAttr("media_aura", "active_lyrics")
     _active_plain_lyrics = DelegateAttr("media_aura", "active_plain_lyrics")
-    _lyrics_cache_key = DelegateAttr("media_aura", "lyrics_cache_key")
     _lyrics_offset_ms = DelegateAttr("media_aura", "lyrics_offset_ms")
     _active_lyric_line = DelegateAttr("media_aura", "active_lyric_line")
     _anim_phase = DelegateAttr("media_aura", "anim_phase")
@@ -239,7 +218,6 @@ class IslandWindow(QWidget):
     _orb_spin_angle = DelegateAttr("media_aura", "orb_spin_angle")
     _orb_spin_vel = DelegateAttr("media_aura", "orb_spin_vel")
     _orb_spin_last_mono = DelegateAttr("media_aura", "orb_spin_last_mono")
-    _last_media_source = DelegateAttr("media_aura", "last_media_source")
     _compact_pulse_timer = DelegateAttr("media_aura", "compact_pulse_timer")
 
     # Atributos, animaciones y timer delegados 1:1 a MorphRenderer (compatibilidad Facade)
@@ -250,25 +228,18 @@ class IslandWindow(QWidget):
     _collapse_snapshot = DelegateAttr("renderer", "collapse_snapshot")
     _collapse_snapshot_rect = DelegateAttr("renderer", "collapse_snapshot_rect")
     _expand_snapshot = DelegateAttr("renderer", "expand_snapshot")
-    _expand_snapshot_rect = DelegateAttr("renderer", "expand_snapshot_rect")
     _morph_kind = DelegateAttr("renderer", "morph_kind")
     _morph_progress = DelegateAttr("renderer", "morph_progress")
     _raw_morph_progress = DelegateAttr("renderer", "raw_morph_progress")
     _overlap_fade_started = DelegateAttr("renderer", "overlap_fade_started")
     _compact_resizing = DelegateAttr("renderer", "compact_resizing")
-    _active_tab_fade_anim = DelegateAttr("renderer", "active_tab_fade_anim")
-    _active_fade_target = DelegateAttr("renderer", "active_fade_target")
     _last_collapse_mono = DelegateAttr("renderer", "last_collapse_mono")
-    _pre_fs_state = DelegateAttr("renderer", "pre_fs_state")
     _morph_anim = DelegateAttr("renderer", "morph_anim")
 
     # Atributos y servicio delegados 1:1 a AppLaunchController (compatibilidad Facade)
     _app_launch_animations = DelegateAttr("app_launch", "animations_enabled")
     _app_launch_return_style = DelegateAttr("app_launch", "return_style")
-    _app_launch_event = DelegateAttr("app_launch", "active_event")
-    _app_launch_progress = DelegateAttr("app_launch", "progress")
     app_launch_service = DelegateAttr("app_launch", "service")
-    _updater_silent_check = DelegateAttr("updater_ctrl", "silent_check")
 
     def __init__(self, storage: StorageManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -444,7 +415,8 @@ class IslandWindow(QWidget):
         self.gamepad_monitor.set_haptics_enabled(self._gamepad_haptics)
         self.vram_guard = VramGuard(parent=self)
         self.display_audio = DisplayAudioManager(parent=self)
-        QTimer.singleShot(1500, self.display_audio.refresh_baseline)
+        if self._modules.get("monitors", True):
+            QTimer.singleShot(1500, self.display_audio.refresh_baseline)
         self.discord = DiscordService(storage, parent=self)
         self.otp_reader = OtpReader(parent=self)
 
@@ -637,9 +609,7 @@ class IslandWindow(QWidget):
 
     def _on_settings_window_closed(self) -> None:
         self._settings_window = None
-        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        QPixmapCache.clear()
-        gc.collect()
+        self._release_qt_caches()
         QTimer.singleShot(250, self, self._trim_if_compact)
 
     def _ask_gemini_from_home(self, prompt_text: str) -> None:
@@ -1086,7 +1056,7 @@ class IslandWindow(QWidget):
         if self._minimal_hub is not None:
             self._minimal_hub.update_todos_summary()
             self._minimal_hub.refresh_todos()
-        if self._state == "compact" and (pending != prev_pending or True):
+        if self._state == "compact" and pending != prev_pending:
             self._refresh_compact_geometry()
             self.update()
 
@@ -1276,9 +1246,7 @@ class IslandWindow(QWidget):
         if was_expanded:
             QTimer.singleShot(320, self, self._deferred_post_switch_cleanup)
         else:
-            QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-            QPixmapCache.clear()
-            gc.collect()
+            self._release_qt_caches()
         if not (target == "full" and was_expanded):
             self._apply_theme_everywhere()
         if self._settings_window is not None:
@@ -1468,8 +1436,10 @@ class IslandWindow(QWidget):
                 if self._state in ("game_bar", "vram_alert"):
                     self.collapse()
         elif module_id == "monitors":
-            if not enabled:
-                self.display_audio.stop()
+            if enabled:
+                self.display_audio.refresh_baseline()
+            else:
+                self.display_audio.stop(cancel_watcher=True)
 
         if not enabled and self._hub_container is not None and module_id in self._tabs:
             tab = self._tabs.get(module_id)
@@ -1762,10 +1732,13 @@ class IslandWindow(QWidget):
     def _sync_clip_host_during_morph(self) -> None:
         self.renderer.sync_clip_host_during_morph()
 
-    def _deferred_post_switch_cleanup(self) -> None:
+    def _release_qt_caches(self) -> None:
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         QPixmapCache.clear()
         gc.collect()
+
+    def _deferred_post_switch_cleanup(self) -> None:
+        self._release_qt_caches()
 
     def _capture_expand_snapshot(self, hub: Optional[QWidget], target_pill: QRectF) -> None:
         self.renderer.capture_expand_snapshot(hub, target_pill)
@@ -2152,7 +2125,7 @@ class IslandWindow(QWidget):
                     msg.message == 0x007E
                     or (msg.message == 0x0219 and int(msg.wParam) == 0x0007)
                 ):
-                    if self._modules.get("monitors", True) and not getattr(self, "_shutting_down", False):
+                    if self._modules.get("monitors", True) and not getattr(self, "_shutdown_done", False):
                         self.display_audio.on_system_display_event()
             except Exception:
                 pass
@@ -2369,23 +2342,7 @@ class IslandWindow(QWidget):
                         self._last_wheel_mono = now
                         self.step_tab(-1 if dy > 0 else 1)
                     return True
-        morph_anim = getattr(self, "_morph_anim", None)
-        if (
-            state in ("expanded", "quick_ask")
-            and not self._pinned_open
-            and not self._suppress_auto_collapse
-            and not self._drag_drop_in_progress
-            and (morph_anim is None or morph_anim.state() != QPropertyAnimation.State.Running)
-            and event.type() == QEvent.Type.ApplicationDeactivate
-        ):
-            self.collapse()
         return super().eventFilter(obj, event)
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-
-    def hideEvent(self, event) -> None:
-        super().hideEvent(event)
 
     def paintEvent(self, event) -> None:
         self.renderer.paint_event(event)
