@@ -1101,7 +1101,65 @@ class IslandWindow(QWidget):
             self._minimal_hub.set_recent_clip(self._recent_clip, animate=True)
         if self._state == "compact":
             self._trigger_clip_pulse()
+        # Evaluador instantáneo '=' al copiar expresiones o conversiones
+        if item.get("item_type") == "text":
+            raw = str(item.get("content_text") or "").strip()
+            if 0 < len(raw) <= 64 and raw.endswith("="):
+                res = self.converter.evaluate(raw, require_equals=True)
+                if res is not None:
+                    self.show_toast(
+                        res.result_text,
+                        res.detail,
+                        duration_ms=4200,
+                        actions=[
+                            ToastAction(
+                                "copy_eval",
+                                "Copiar resultado",
+                                True,
+                                lambda r=res.result_text: self._copy_eval_result(r),
+                            )
+                        ],
+                    )
+                    return
         self.contextual.maybe_queue_external_screenshot(item)
+
+    def _copy_eval_result(self, result_text: str) -> None:
+        clean = str(result_text or "").lstrip("= ").strip()
+        if clean and self.clipboard.copy_text_to_clipboard(clean):
+            self.show_toast("Resultado copiado", clean, duration_ms=2000)
+
+    def _send_clipboard_item_to_shelf(self, item: dict) -> None:
+        if not self._modules.get("shelf", True):
+            return
+        added = False
+        if item.get("item_type") == "image":
+            img_path = str(item.get("image_path") or "")
+            if img_path:
+                added = self.shelf_ocr.add_files([img_path]) > 0
+        else:
+            txt = str(item.get("content_text") or "")
+            if txt.strip():
+                added = self.shelf_ocr.add_text_snippet(txt) is not None
+        if added:
+            self._trigger_drop_burst()
+            self.show_toast("Estante Flotante", "Guardado desde portapapeles", duration_ms=2200)
+
+    def _send_clipboard_item_to_gemini(self, item: dict) -> None:
+        if not self._modules.get("gemini", True):
+            return
+        self.switch_tab("gemini")
+        tab = self._ensure_tab("gemini")
+        if item.get("item_type") == "image":
+            img_path = str(item.get("image_path") or "")
+            if img_path and Path(img_path).exists():
+                tab._attached_image_path = img_path
+                tab.attach_lbl.setText(f"Adjunto: {Path(img_path).name}")
+                tab.attach_lbl.setVisible(True)
+                tab.prompt_in.setFocus()
+        else:
+            txt = str(item.get("content_text") or "").strip()
+            if txt:
+                tab.prefill_prompt(txt)
 
     def _show_pending_ext_screenshot_toast(self) -> None:
         self.contextual.show_pending_ext_screenshot_toast()
@@ -1139,15 +1197,6 @@ class IslandWindow(QWidget):
         self.drag_drop.send_recent_clip_to_shelf()
 
     def _on_clipboard_item_captured(self, msg: str) -> None:
-        # Bonus tipo Nusa: si el texto copiado termina en '=' y es una conversión/cálculo, mostrar resultado
-        clips = self.clipboard.list_items("text", "")
-        if clips:
-            latest = clips[0].get("content_text", "").strip()
-            if len(latest) <= 64 and latest.endswith("="):
-                res = self.converter.evaluate(latest, require_equals=True)
-                if res is not None:
-                    self.show_toast(res.result_text, res.detail, duration_ms=3400)
-                    return
         self.show_toast("Portapapeles", msg)
 
     def _on_clipboard_changed(self) -> None:
@@ -1158,7 +1207,7 @@ class IslandWindow(QWidget):
                 self._clipboard_dirty = False
             else:
                 self._clipboard_dirty = True
-        total = len(self.clipboard.list_items("all", ""))
+        total = sum(self.clipboard.counts())
         if self._hub_container is not None:
             self.home_tab.update_clipboard_count(total)
         if self._minimal_hub is not None and hasattr(self._minimal_hub, "refresh_more"):

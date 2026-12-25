@@ -610,6 +610,24 @@ class StorageManager:
             return [dict(r) for r in rows]
 
     # ── Clipboard Items ──────────────────────────────────────────────────────
+    def touch_clipboard_item_by_hash(self, item_type: str, content_hash: str) -> tuple[int, str] | None:
+        """Actualiza timestamp si ya existe un ítem con ese hash (y archivo en disco para imágenes)."""
+        with self._transaction():
+            row = self._conn.execute(
+                "SELECT id, image_path FROM clipboard_items WHERE content_hash = ? AND item_type = ?",
+                (content_hash, item_type),
+            ).fetchone()
+            if row is None:
+                return None
+            img_path = str(row["image_path"] or "")
+            if item_type == "image" and (not img_path or not Path(img_path).exists()):
+                return None
+            self._conn.execute(
+                "UPDATE clipboard_items SET created_at = ? WHERE id = ?",
+                (_now_iso(), int(row["id"])),
+            )
+            return int(row["id"]), img_path
+
     def upsert_clipboard_item(
         self,
         item_type: str,

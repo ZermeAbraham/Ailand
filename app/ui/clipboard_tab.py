@@ -1,18 +1,20 @@
-"""Pestaña de Portapapeles (texto e imágenes) y Capturas de Pantalla sin bordes anidados."""
+"""Pestaña de Portapapeles (texto e imágenes) y Capturas de Pantalla con búsqueda con debounce y acciones inteligentes."""
 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Callable, Optional
 
 from PySide6.QtCore import QMimeData, QPoint, QRectF, QTimer, QUrl, Qt
-from PySide6.QtGui import QColor, QDrag, QFont, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QDrag, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -22,10 +24,32 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon
 from app.services.clipboard_service import ClipboardService
 from app.services.screenshot_service import ScreenshotService
-from app.themes import ThemeSpec, accent_foreground_color
+from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet
 from app.ui.design_widgets import ElidedLabel, make_h_divider, make_hairline_sep
 from app.ui.motion import SlidingNavCapsule
 from app.ui.thumbs import load_thumb
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+
+
+class _ClickableClipboardTextRow(QFrame):
+    """Fila de texto del Portapapeles que se copia al hacer clic izquierdo en ella."""
+
+    def __init__(self, on_click: Callable[[], None], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._on_click = on_click
+        self.setObjectName("FlatRow")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if not isinstance(child, QPushButton):
+                self._on_click()
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
 
 class _DraggableClipboardImageRow(QFrame):
@@ -125,10 +149,13 @@ class ClipboardTab(QWidget):
         on_snip_region: Callable[[], None],
         on_snip_full: Callable[[], None],
         on_toast: Callable[[str, str], None],
-        on_dialog_state: Callable[[bool], None],
+        on_dialog_state: Optional[Callable[[bool], None]] = None,
         on_drag_state: Optional[Callable[[bool], None]] = None,
         on_edit_image: Optional[Callable[[str], None]] = None,
         on_preview_image: Optional[Callable[[str], None]] = None,
+        on_snip_full_all: Optional[Callable[[], None]] = None,
+        on_send_to_shelf: Optional[Callable[[dict], None]] = None,
+        on_send_to_gemini: Optional[Callable[[dict], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -141,9 +168,18 @@ class ClipboardTab(QWidget):
         self._on_drag_state = on_drag_state
         self._on_edit_image = on_edit_image
         self._on_preview_image = on_preview_image
+        self._on_snip_full_all = on_snip_full_all
+        self._on_send_to_shelf = on_send_to_shelf
+        self._on_send_to_gemini = on_send_to_gemini
         self._preview_win: Optional[QWidget] = None
         self._filter = "all"
         self._theme: Optional[ThemeSpec] = None
+        self._needs_initial_refresh = True
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self.refresh)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(2, 2, 2, 2)
@@ -162,19 +198,20 @@ class ClipboardTab(QWidget):
         self.btn_region.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_region.clicked.connect(on_snip_region)
 
-        btn_full = QPushButton("Pantalla Completa")
+        btn_full = QPushButton("Pantalla")
         btn_full.setObjectName("ChipBtn")
+        btn_full.setToolTip("Capturar el monitor bajo el cursor")
         btn_full.setFixedHeight(30)
         btn_full.setStyleSheet("border-radius: 15px; padding: 0px 12px;")
         btn_full.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_full.clicked.connect(on_snip_full)
 
-        btn_delay = QPushButton("Timer 3s")
-        btn_delay.setObjectName("ChipBtn")
-        btn_delay.setFixedHeight(30)
-        btn_delay.setStyleSheet("border-radius: 15px; padding: 0px 12px;")
-        btn_delay.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_delay.clicked.connect(self._capture_delayed)
+        self.btn_delay = QPushButton("Timer ▾")
+        self.btn_delay.setObjectName("ChipBtn")
+        self.btn_delay.setFixedHeight(30)
+        self.btn_delay.setStyleSheet("border-radius: 15px; padding: 0px 12px;")
+        self.btn_delay.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_delay.clicked.connect(self._on_delay_clicked)
 
         btn_folder = QPushButton("Carpeta")
         btn_folder.setObjectName("GhostBtn")
@@ -184,7 +221,7 @@ class ClipboardTab(QWidget):
 
         cl.addWidget(self.btn_region)
         cl.addWidget(btn_full)
-        cl.addWidget(btn_delay)
+        cl.addWidget(self.btn_delay)
         cl.addStretch()
         cl.addWidget(btn_folder)
         root.addWidget(cap_card)
@@ -192,7 +229,7 @@ class ClipboardTab(QWidget):
 
         filt_row = QHBoxLayout()
         filt_row.setContentsMargins(2, 0, 2, 0)
-        filt_row.setSpacing(8)
+        filt_row.setSpacing(6)
 
         self.filter_capsule = SlidingNavCapsule()
         self.filter_capsule.setFixedHeight(28)
@@ -218,10 +255,20 @@ class ClipboardTab(QWidget):
         filt_row.addWidget(self.filter_capsule)
 
         self.search_in = QLineEdit()
-        self.search_in.setPlaceholderText("Buscar en portapapeles...")
+        self.search_in.setPlaceholderText("Buscar...")
         self.search_in.setFixedHeight(30)
-        self.search_in.textChanged.connect(lambda _: self.refresh())
+        self.search_in.textChanged.connect(lambda _t: self._search_timer.start())
         filt_row.addWidget(self.search_in, 1)
+
+        self.btn_pause = QPushButton("Pausar")
+        self.btn_pause.setObjectName("GhostBtn")
+        self.btn_pause.setFixedHeight(26)
+        self.btn_pause.setToolTip("Pausar captura del portapapeles (clic derecho para modo incógnito temporal)")
+        self.btn_pause.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pause.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_pause.clicked.connect(self._toggle_pause)
+        self.btn_pause.customContextMenuRequested.connect(self._open_pause_menu)
+        filt_row.addWidget(self.btn_pause)
 
         btn_clear = QPushButton("Limpiar")
         btn_clear.setObjectName("GhostBtn")
@@ -248,7 +295,15 @@ class ClipboardTab(QWidget):
         scroll.setWidget(self.items_container)
         root.addWidget(scroll, 1)
 
-        self.refresh()
+        self.set_paused_state(self.clip.is_suspended)
+
+    def cleanup(self) -> None:
+        self._search_timer.stop()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._needs_initial_refresh:
+            self.refresh()
 
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
@@ -267,9 +322,75 @@ class ClipboardTab(QWidget):
         self.filter_capsule.set_active_button(self._filter_btns.get(self._filter), animate=False)
         self.refresh()
 
-    def _capture_delayed(self) -> None:
-        self._on_toast("Captura en 3 segundos...", "Prepárate para capturar toda la pantalla")
-        QTimer.singleShot(3000, lambda: self.screenshot.capture_fullscreen(delay_ms=160))
+    def set_paused_state(self, paused: bool) -> None:
+        self.btn_pause.setText("Reanudar" if paused else "Pausar")
+        self.btn_pause.setProperty("active", bool(paused))
+        self.btn_pause.style().unpolish(self.btn_pause)
+        self.btn_pause.style().polish(self.btn_pause)
+
+    def _toggle_pause(self) -> None:
+        next_state = not self.clip.is_suspended
+        self.clip.set_suspended(next_state)
+        self._on_toast(
+            "Portapapeles en pausa" if next_state else "Portapapeles activo",
+            "No se registrarán nuevas copias hasta reanudar" if next_state else "Capturando copias nuevamente",
+            duration_ms=2200,
+        )
+
+    def _open_pause_menu(self, pos: QPoint) -> None:
+        menu = QMenu(self)
+        if self._theme is not None:
+            menu.setStyleSheet(build_stylesheet(self._theme))
+        act_15 = menu.addAction("Incógnito 15 min")
+        act_30 = menu.addAction("Incógnito 30 min")
+        act_resume = menu.addAction("Reanudar ahora")
+        act_resume.setEnabled(self.clip.is_suspended)
+        chosen = menu.exec(self.btn_pause.mapToGlobal(pos))
+        if chosen is act_15:
+            self.clip.set_suspended(True, auto_resume_minutes=15)
+            self._on_toast("Modo incógnito", "Portapapeles pausado por 15 minutos", duration_ms=2600)
+        elif chosen is act_30:
+            self.clip.set_suspended(True, auto_resume_minutes=30)
+            self._on_toast("Modo incógnito", "Portapapeles pausado por 30 minutos", duration_ms=2600)
+        elif chosen is act_resume:
+            self.clip.set_suspended(False)
+            self._on_toast("Portapapeles activo", "Capturando copias nuevamente", duration_ms=2000)
+
+    def _on_delay_clicked(self) -> None:
+        if self.screenshot.cancel_pending_capture():
+            self.btn_delay.setText("Timer ▾")
+            self._on_toast("Captura cancelada", "Se canceló el temporizador de captura", duration_ms=2000)
+            return
+
+        menu = QMenu(self)
+        if self._theme is not None:
+            menu.setStyleSheet(build_stylesheet(self._theme))
+        act_r3 = menu.addAction("Región en 3s")
+        act_r5 = menu.addAction("Región en 5s")
+        act_f3 = menu.addAction("Pantalla en 3s")
+        act_all = menu.addAction("Todos los monitores") if self._on_snip_full_all is not None else None
+        chosen = menu.exec(self.btn_delay.mapToGlobal(QPoint(0, self.btn_delay.height() + 4)))
+        if chosen is None:
+            return
+        if chosen is act_r3:
+            self._on_toast("Región en 3 segundos...", "Pulsa Timer para cancelar", duration_ms=2600)
+            self.btn_delay.setText("Cancelar")
+            self.screenshot.capture_region(delay_ms=3000)
+        elif chosen is act_r5:
+            self._on_toast("Región en 5 segundos...", "Pulsa Timer para cancelar", duration_ms=3200)
+            self.btn_delay.setText("Cancelar")
+            self.screenshot.capture_region(delay_ms=5000)
+        elif chosen is act_f3:
+            self._on_toast("Pantalla en 3 segundos...", "Pulsa Timer para cancelar", duration_ms=2600)
+            self.btn_delay.setText("Cancelar")
+            self.screenshot.capture_fullscreen(delay_ms=3000, all_monitors=False)
+        elif act_all is not None and chosen is act_all:
+            self._on_snip_full_all()
+        QTimer.singleShot(3500, self, self._sync_delay_button_label)
+
+    def _sync_delay_button_label(self) -> None:
+        if not self.screenshot._delay_timer.isActive() and not self.screenshot._hide_timer.isActive():
+            self.btn_delay.setText("Timer ▾")
 
     def _open_folder(self) -> None:
         folder = self.screenshot.screenshots_folder()
@@ -306,7 +427,7 @@ class ClipboardTab(QWidget):
             except RuntimeError:
                 pass
             self._preview_win = None
-        dlg = ImagePreviewDialog(img_path)
+        dlg = ImagePreviewDialog(img_path, theme=self._theme)
         if self._on_edit_image is not None:
             edit_cb = self._on_edit_image
             dlg.edit_requested.connect(lambda p, fn=edit_cb: QTimer.singleShot(0, lambda: fn(p)))
@@ -323,6 +444,7 @@ class ClipboardTab(QWidget):
         QTimer.singleShot(0, lambda fn=cb, p=img_path: fn(p))
 
     def refresh(self) -> None:
+        self._needs_initial_refresh = False
         while self.items_layout.count() > 1:
             it = self.items_layout.takeAt(0)
             w = it.widget()
@@ -348,6 +470,7 @@ class ClipboardTab(QWidget):
         is_dark = self._theme.is_dark if self._theme else True
         icon_col = "rgba(255, 255, 255, 148)" if is_dark else "#4B5563"
         pin_active_col = "#FFFFFF" if is_dark else "#141821"
+        swatch_border = "rgba(255,255,255,110)" if is_dark else "rgba(17,24,39,90)"
 
         ins = 0
         for idx, item in enumerate(items):
@@ -355,16 +478,16 @@ class ClipboardTab(QWidget):
                 self.items_layout.insertWidget(ins, make_hairline_sep())
                 ins += 1
 
-            if item["item_type"] == "image":
+            is_image = item["item_type"] == "image"
+            if is_image:
                 row = _DraggableClipboardImageRow(item, on_drag_state=self._on_drag_state)
             else:
-                row = QFrame()
-                row.setObjectName("FlatRow")
+                row = _ClickableClipboardTextRow(on_click=lambda it=item: self._copy_item(it))
             hl = QHBoxLayout(row)
             hl.setContentsMargins(8, 8, 6, 8)
-            hl.setSpacing(10)
+            hl.setSpacing(6)
 
-            if item["item_type"] == "image":
+            if is_image:
                 thumb = QLabel()
                 thumb.setFixedSize(56, 38)
                 thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -387,7 +510,7 @@ class ClipboardTab(QWidget):
                     btn_edit = QPushButton("Editar")
                     btn_edit.setObjectName("ChipBtn")
                     btn_edit.setFixedHeight(26)
-                    btn_edit.setStyleSheet("border-radius: 13px; padding: 0px 10px;")
+                    btn_edit.setStyleSheet("border-radius: 13px; padding: 0px 9px;")
                     btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
                     btn_edit.clicked.connect(lambda _=False, p=img_path: self._edit_image_deferred(p))
                     hl.addWidget(btn_edit)
@@ -395,19 +518,59 @@ class ClipboardTab(QWidget):
                 btn_view = QPushButton("Ver")
                 btn_view.setObjectName("ChipBtn")
                 btn_view.setFixedHeight(26)
-                btn_view.setStyleSheet("border-radius: 13px; padding: 0px 10px;")
+                btn_view.setStyleSheet("border-radius: 13px; padding: 0px 9px;")
                 btn_view.clicked.connect(lambda _=False, p=img_path: self._preview_image(p))
                 hl.addWidget(btn_view)
             else:
-                raw_txt = item["content_text"]
+                raw_txt = str(item.get("content_text") or "")
+                stripped = raw_txt.strip()
                 preview = " ".join(raw_txt.splitlines())
+                row.setToolTip(raw_txt[:600])
+
+                if _HEX_COLOR_RE.match(stripped):
+                    swatch = QLabel()
+                    swatch.setFixedSize(14, 14)
+                    swatch.setStyleSheet(
+                        f"background-color: {stripped}; border: 1px solid {swatch_border}; border-radius: 4px;"
+                    )
+                    hl.addWidget(swatch)
+
                 txt_lbl = ElidedLabel(preview)
                 hl.addWidget(txt_lbl, 1)
+
+                if _URL_RE.match(stripped):
+                    btn_url = QPushButton("Abrir")
+                    btn_url.setObjectName("ChipBtn")
+                    btn_url.setFixedHeight(24)
+                    btn_url.setStyleSheet("border-radius: 12px; padding: 0px 8px;")
+                    btn_url.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_url.clicked.connect(lambda _=False, u=stripped: QDesktopServices.openUrl(QUrl(u)))
+                    hl.addWidget(btn_url)
+
+                if self._on_send_to_gemini is not None:
+                    btn_ai = QPushButton("+IA")
+                    btn_ai.setObjectName("GhostBtn")
+                    btn_ai.setFixedHeight(24)
+                    btn_ai.setToolTip("Enviar a Gemini")
+                    btn_ai.setStyleSheet("border-radius: 12px; padding: 0px 6px;")
+                    btn_ai.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn_ai.clicked.connect(lambda _=False, it=item: self._on_send_to_gemini(it))
+                    hl.addWidget(btn_ai)
+
+            if self._on_send_to_shelf is not None:
+                btn_shelf = QPushButton("+Est")
+                btn_shelf.setObjectName("GhostBtn")
+                btn_shelf.setFixedHeight(24)
+                btn_shelf.setToolTip("Enviar al Estante Flotante")
+                btn_shelf.setStyleSheet("border-radius: 12px; padding: 0px 6px;")
+                btn_shelf.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_shelf.clicked.connect(lambda _=False, it=item: self._on_send_to_shelf(it))
+                hl.addWidget(btn_shelf)
 
             btn_copy = QPushButton(" Copiar")
             btn_copy.setObjectName("ChipBtn")
             btn_copy.setFixedHeight(26)
-            btn_copy.setStyleSheet("border-radius: 13px; padding: 0px 10px;")
+            btn_copy.setStyleSheet("border-radius: 13px; padding: 0px 9px;")
             btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_copy.setIcon(get_icon("copy", 12, "#F5F5F7" if is_dark else "#141821"))
             btn_copy.clicked.connect(lambda _=False, it=item: self._copy_item(it))

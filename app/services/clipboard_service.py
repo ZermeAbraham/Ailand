@@ -1,9 +1,10 @@
-"""Servicio de monitor de Portapapeles (texto e imágenes) con debounce y deduplicación."""
+"""Servicio de monitor de Portapapeles (texto e imágenes) con debounce, dedup sin I/O extra, TTL y modo incógnito."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -21,24 +22,38 @@ from app.storage import StorageManager
 
 log = logging.getLogger("ailand.clipboard")
 
+_IGNORE_HASH_TTL_SEC = 2.5
+_MAX_HASH_PIXELS = 1_600_000
+_MAX_HASH_SIDE = 1280
+
 
 def compute_text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
 
 
 def compute_image_hash(image: QImage) -> str:
-    thumb = image.scaled(32, 32)
-    thumb = thumb.convertToFormat(QImage.Format.Format_RGBA8888)
-    raw = bytes(thumb.constBits())
-    return hashlib.sha256(f"{image.width()}x{image.height()}:".encode() + raw).hexdigest()
+    """Hash SHA-256 sobre píxeles reales (o máx 1280px en imágenes enormes) para evitar colisiones 32×32."""
+    target = image
+    if target.width() * target.height() > _MAX_HASH_PIXELS:
+        target = target.scaled(
+            _MAX_HASH_SIDE,
+            _MAX_HASH_SIDE,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+    norm = target.convertToFormat(QImage.Format.Format_RGBA8888)
+    raw = bytes(norm.constBits())
+    header = f"{image.width()}x{image.height()}:{norm.width()}x{norm.height()}:".encode()
+    return hashlib.sha256(header + raw).hexdigest()
 
 
 class ClipboardService(QObject):
-    """Observa el portapapeles de Windows con debounce de 60ms y guarda texto e imágenes."""
+    """Observa el portapapeles de Windows con debounce de 65ms y guarda texto e imágenes."""
 
     history_changed = Signal()
     item_captured = Signal(str)  # "Texto guardado" / "Imagen capturada"
     recent_captured = Signal(dict)
+    suspended_changed = Signal(bool)
 
     def __init__(self, storage: StorageManager, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -46,14 +61,39 @@ class ClipboardService(QObject):
         self.storage = storage
         self._clipboard = QGuiApplication.clipboard()
         self._ignore_hash: str = ""
+        self._ignore_hash_until: float = 0.0
         self._suspended: bool = False
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(65)
         self._debounce.timeout.connect(self._process_clipboard)
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.timeout.connect(lambda: self.set_suspended(False))
         if self._clipboard is not None:
             self._clipboard.dataChanged.connect(self._on_data_changed)
         self.cleanup_orphan_images()
+
+    @property
+    def is_suspended(self) -> bool:
+        return self._suspended
+
+    def _set_ignore_hash(self, digest: str) -> None:
+        self._ignore_hash = digest
+        self._ignore_hash_until = time.monotonic() + _IGNORE_HASH_TTL_SEC
+
+    def _consume_if_ignored(self, digest: str) -> bool:
+        if not self._ignore_hash:
+            return False
+        if time.monotonic() > self._ignore_hash_until:
+            self._ignore_hash = ""
+            self._ignore_hash_until = 0.0
+            return False
+        if digest == self._ignore_hash:
+            self._ignore_hash = ""
+            self._ignore_hash_until = 0.0
+            return True
+        return False
 
     def cleanup_orphan_images(self) -> int:
         """Elimina PNGs huérfanos en clipboard_images que ya no están en SQLite."""
@@ -71,14 +111,25 @@ class ClipboardService(QObject):
             pass
         return removed
 
-    def set_suspended(self, suspended: bool) -> None:
-        self._suspended = bool(suspended)
-        if self._suspended:
+    def set_suspended(self, suspended: bool, auto_resume_minutes: int = 0) -> None:
+        target = bool(suspended)
+        changed = target != self._suspended
+        self._suspended = target
+        if target:
             self._debounce.stop()
+            if auto_resume_minutes > 0:
+                self._resume_timer.start(int(auto_resume_minutes) * 60 * 1000)
+            else:
+                self._resume_timer.stop()
+        else:
+            self._resume_timer.stop()
+        if changed:
+            self.suspended_changed.emit(self._suspended)
 
     def shutdown(self) -> None:
         self._suspended = True
         self._debounce.stop()
+        self._resume_timer.stop()
         if self._clipboard is not None:
             try:
                 self._clipboard.dataChanged.disconnect(self._on_data_changed)
@@ -131,30 +182,36 @@ class ClipboardService(QObject):
                 Qt.TransformationMode.SmoothTransformation,
             )
         img_hash = compute_image_hash(image)
-        if img_hash == self._ignore_hash:
-            self._ignore_hash = ""
+        if self._consume_if_ignored(img_hash):
             return None
 
-        filename = f"clip_{uuid.uuid4().hex[:12]}.png"
-        out_path = CLIPBOARD_IMAGES_DIR / filename
-        if not image.save(str(out_path), "PNG"):
-            return None
+        # Deduplicar antes de escribir PNG en disco
+        existing = self.storage.touch_clipboard_item_by_hash("image", img_hash)
+        if existing is not None:
+            item_id, existing_path = existing
+            out_path_str = existing_path
+        else:
+            filename = f"clip_{uuid.uuid4().hex[:12]}.png"
+            out_path = CLIPBOARD_IMAGES_DIR / filename
+            if not image.save(str(out_path), "PNG"):
+                return None
+            out_path_str = str(out_path)
+            item_id = self.storage.upsert_clipboard_item(
+                item_type="image",
+                content_hash=img_hash,
+                content_text=f"Imagen {image.width()}×{image.height()} px",
+                image_path=out_path_str,
+                width=image.width(),
+                height=image.height(),
+            )
 
-        item_id = self.storage.upsert_clipboard_item(
-            item_type="image",
-            content_hash=img_hash,
-            content_text=f"Imagen {image.width()}×{image.height()} px",
-            image_path=str(out_path),
-            width=image.width(),
-            height=image.height(),
-        )
         self.history_changed.emit()
         self.recent_captured.emit(
             {
                 "id": item_id,
                 "item_type": "image",
                 "content_text": f"Imagen {image.width()}×{image.height()} px",
-                "image_path": str(out_path),
+                "image_path": out_path_str,
                 "width": image.width(),
                 "height": image.height(),
                 "from_os_clipboard": bool(from_os_clipboard),
@@ -171,8 +228,7 @@ class ClipboardService(QObject):
         if len(text) > MAX_CLIPBOARD_TEXT_CHARS:
             text = text[:MAX_CLIPBOARD_TEXT_CHARS]
         txt_hash = compute_text_hash(text)
-        if txt_hash == self._ignore_hash:
-            self._ignore_hash = ""
+        if self._consume_if_ignored(txt_hash):
             return None
 
         item_id = self.storage.upsert_clipboard_item(
@@ -195,6 +251,14 @@ class ClipboardService(QObject):
             self.item_captured.emit("Texto copiado al historial")
         return item_id
 
+    def copy_text_to_clipboard(self, text: str) -> bool:
+        """Copia texto arbitrario al portapapeles marcándolo temporalmente para evitar re-captura."""
+        if self._clipboard is None or not text:
+            return False
+        self._set_ignore_hash(compute_text_hash(text))
+        self._clipboard.setText(text)
+        return True
+
     def copy_item_to_clipboard(self, item: dict) -> bool:
         if self._clipboard is None:
             return False
@@ -205,15 +269,13 @@ class ClipboardService(QObject):
             img = QImage(img_path)
             if img.isNull():
                 return False
-            self._ignore_hash = compute_image_hash(img)
+            self._set_ignore_hash(compute_image_hash(img))
             self._clipboard.setImage(img)
             return True
 
         text = item.get("content_text", "")
         if text:
-            self._ignore_hash = compute_text_hash(text)
-            self._clipboard.setText(text)
-            return True
+            return self.copy_text_to_clipboard(text)
         return False
 
     def list_items(self, filter_type: str = "all", search: str = "") -> list[dict]:

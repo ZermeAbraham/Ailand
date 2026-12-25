@@ -225,6 +225,10 @@ class HubFactory:
                     w.gemini.model_changed.disconnect(tab._on_model_synced)
                 elif tid == "shelf":
                     w.shelf_ocr.shelf_changed.disconnect(tab.refresh)
+                elif tid == "clipboard":
+                    w.clipboard.suspended_changed.disconnect(tab.set_paused_state)
+                    if hasattr(tab, "cleanup"):
+                        tab.cleanup()
             except (RuntimeError, TypeError):
                 pass
         w._hub_container.hide()
@@ -371,6 +375,10 @@ class HubFactory:
                     w.gemini.model_changed.disconnect(tab._on_model_synced)
                 elif tid == "shelf":
                     w.shelf_ocr.shelf_changed.disconnect(tab.refresh)
+                elif tid == "clipboard":
+                    w.clipboard.suspended_changed.disconnect(tab.set_paused_state)
+                    if hasattr(tab, "cleanup"):
+                        tab.cleanup()
             except (RuntimeError, TypeError):
                 pass
             idx = w._tab_indices[tid]
@@ -454,8 +462,11 @@ class HubFactory:
             on_drag_state=w._set_outgoing_drag_state,
             on_edit_image=w.open_screenshot_editor,
             on_preview_image=w.open_image_preview,
+            on_snip_full_all=lambda: w.screenshot.capture_fullscreen(all_monitors=True),
+            on_send_to_shelf=w._send_clipboard_item_to_shelf,
+            on_send_to_gemini=w._send_clipboard_item_to_gemini,
         )
-        tab.refresh()
+        w.clipboard.suspended_changed.connect(tab.set_paused_state)
         w._clipboard_dirty = False
         return tab
 
