@@ -444,6 +444,7 @@ class IslandWindow(QWidget):
         self.gamepad_monitor.set_haptics_enabled(self._gamepad_haptics)
         self.vram_guard = VramGuard(parent=self)
         self.display_audio = DisplayAudioManager(parent=self)
+        QTimer.singleShot(1500, self.display_audio.refresh_baseline)
         self.discord = DiscordService(storage, parent=self)
         self.otp_reader = OtpReader(parent=self)
 
@@ -2147,6 +2148,12 @@ class IslandWindow(QWidget):
                 ):
                     # WM_MOUSEACTIVATE -> MA_NOACTIVATE (3): no robar foco al juego ni a la app OTP
                     return True, 3
+                if (
+                    msg.message == 0x007E
+                    or (msg.message == 0x0219 and int(msg.wParam) == 0x0007)
+                ):
+                    if self._modules.get("monitors", True) and not getattr(self, "_shutting_down", False):
+                        self.display_audio.on_system_display_event()
             except Exception:
                 pass
         return super().nativeEvent(eventType, message)
@@ -2497,7 +2504,7 @@ class IslandWindow(QWidget):
         _safe_call("game_tracker.stop", self.game_tracker.stop)
         _safe_call("gamepad_monitor.stop", self.gamepad_monitor.stop)
         _safe_call("vram_guard.stop", self.vram_guard.stop)
-        _safe_call("display_audio.stop", self.display_audio.stop)
+        _safe_call("display_audio.stop", lambda: self.display_audio.stop(cancel_watcher=True))
         _safe_call("sys_monitor.stop", self.sys_monitor.stop)
         _safe_call("download_monitor.stop", self.download_monitor.stop)
         _safe_call("audio_meter.shutdown", self.audio_meter.shutdown)

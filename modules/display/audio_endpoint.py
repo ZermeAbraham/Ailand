@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 from ctypes import wintypes
 from typing import Optional
 
@@ -191,6 +192,10 @@ def get_default_audio_device() -> Optional[dict[str, str]]:
     return None
 
 
+def _strip_endpoint_index_prefix(name: str) -> str:
+    return re.sub(r"^\d+\s*-\s*", "", (name or "").strip().lower())
+
+
 def set_default_audio_device(
     device_id: Optional[str],
     fallback_name: Optional[str] = None,
@@ -214,6 +219,18 @@ def set_default_audio_device(
                 if needle in str(dev["name"]).strip().lower():
                     target_id = str(dev["id"])
                     break
+        if not target_id:
+            stripped_needle = _strip_endpoint_index_prefix(fallback_name)
+            if stripped_needle:
+                for dev in active:
+                    if _strip_endpoint_index_prefix(str(dev["name"])) == stripped_needle:
+                        target_id = str(dev["id"])
+                        break
+                if not target_id and len(stripped_needle) >= 4:
+                    for dev in active:
+                        if stripped_needle in _strip_endpoint_index_prefix(str(dev["name"])):
+                            target_id = str(dev["id"])
+                            break
     if not target_id:
         return False, f"Dispositivo de audio no disponible ({fallback_name or device_id})"
 

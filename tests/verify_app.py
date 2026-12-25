@@ -2282,6 +2282,7 @@ def test_fase3_unrestricted_and_onboarding(tmp_dir: Path) -> None:
 
     st_save = StorageManager(db_path=tmp_dir / "fase3_save.db")
     island_ob = IslandWindow(st_save)
+    island_ob.display_audio._profiles_path = tmp_dir / "fase3_profiles.json"
     island_ob.show()
     QApplication.processEvents()
     try:

@@ -37,6 +37,14 @@ _DISPLAYCONFIG_ROTATION_IDENTITY = 1
 _DISPLAYCONFIG_SCALING_PREFERRED = 128
 
 _HW_ID_PATTERN = re.compile(r"DISPLAY#([^#]+)#", re.IGNORECASE)
+_PORT_INSTANCE_PATTERN = re.compile(r"DISPLAY#[^#]+#([^#]+)#", re.IGNORECASE)
+_GENERIC_MONITOR_NAMES = {
+    "",
+    "generic pnp monitor",
+    "monitor pnp genérico",
+    "monitor pnp generico",
+    "generic non-pnp monitor",
+}
 
 
 class _RATIONAL(ctypes.Structure):
@@ -167,6 +175,18 @@ def _extract_hw_id(device_path: str) -> str:
     return match.group(1).upper() if match else ""
 
 
+def _extract_port_instance(device_path: str) -> str:
+    match = _PORT_INSTANCE_PATTERN.search(device_path or "")
+    return match.group(1).upper() if match else ""
+
+
+def _extract_mfg_prefix(hw_id: str) -> str:
+    clean = (hw_id or "").strip().upper()
+    if len(clean) >= 3 and clean[:3].isascii() and clean[:3].isalpha():
+        return clean[:3]
+    return ""
+
+
 def _query_config(
     flags: int,
 ) -> tuple[bool, list[_DISPLAYCONFIG_PATH_INFO], list[_DISPLAYCONFIG_MODE_INFO], int]:
@@ -275,6 +295,8 @@ def list_displays() -> list[dict[str, object]]:
             {
                 "target_id": tid,
                 "hw_id": hw_id,
+                "mfg": _extract_mfg_prefix(hw_id),
+                "port_instance": _extract_port_instance(path),
                 "name": name or hw_id or f"Target {tid}",
                 "device_path": path,
                 "active": act_info is not None,
@@ -356,6 +378,65 @@ def match_monitors_to_targets(
                 used_keys.add(t_key)
                 break
 
+    # Pass 3: Same physical GPU port + EDID-swap tolerance (e.g. TV Game Mode SAM7591 <-> SAM7595).
+    for idx, mon in enumerate(saved_monitors):
+        if idx in matched_by_idx:
+            continue
+        saved_path = str(mon.get("device_path") or "")
+        saved_port = str(mon.get("port_instance") or _extract_port_instance(saved_path)).strip().upper()
+        if not saved_port:
+            continue
+        saved_hw = str(mon.get("hw_id") or _extract_hw_id(saved_path))
+        saved_mfg = _extract_mfg_prefix(saved_hw)
+        saved_name = str(mon.get("name") or "").strip().lower()
+        for target in live_targets:
+            t_key = target.get("key")
+            if t_key in used_keys:
+                continue
+            live_path = str(target.get("device_path") or "")
+            live_port = str(target.get("port_instance") or _extract_port_instance(live_path)).strip().upper()
+            if not live_port or live_port != saved_port:
+                continue
+            live_hw = str(target.get("hw_id") or _extract_hw_id(live_path))
+            live_mfg = _extract_mfg_prefix(live_hw)
+            live_name = str(target.get("name") or "").strip().lower()
+            same_mfg = bool(saved_mfg and live_mfg and saved_mfg == live_mfg)
+            same_name = bool(
+                saved_name
+                and live_name
+                and saved_name == live_name
+                and saved_name not in _GENERIC_MONITOR_NAMES
+            )
+            if same_mfg or same_name:
+                matched_by_idx[idx] = target
+                used_keys.add(t_key)
+                break
+
+    # Pass 4: Same non-generic friendly name + same manufacturer prefix.
+    for idx, mon in enumerate(saved_monitors):
+        if idx in matched_by_idx:
+            continue
+        saved_name = str(mon.get("name") or "").strip().lower()
+        if not saved_name or saved_name in _GENERIC_MONITOR_NAMES:
+            continue
+        saved_path = str(mon.get("device_path") or "")
+        saved_hw = str(mon.get("hw_id") or _extract_hw_id(saved_path))
+        saved_mfg = _extract_mfg_prefix(saved_hw)
+        for target in live_targets:
+            t_key = target.get("key")
+            if t_key in used_keys:
+                continue
+            live_name = str(target.get("name") or "").strip().lower()
+            if live_name != saved_name:
+                continue
+            live_path = str(target.get("device_path") or "")
+            live_hw = str(target.get("hw_id") or _extract_hw_id(live_path))
+            live_mfg = _extract_mfg_prefix(live_hw)
+            if not saved_mfg or not live_mfg or saved_mfg == live_mfg:
+                matched_by_idx[idx] = target
+                used_keys.add(t_key)
+                break
+
     return [(saved_monitors[i], matched_by_idx[i]) for i in range(len(saved_monitors)) if i in matched_by_idx]
 
 
@@ -368,7 +449,7 @@ def _is_topology_already_active(saved_monitors: list[dict[str, object]]) -> bool
     for p in act_paths:
         tid = int(p.targetInfo.id)
         aid = p.targetInfo.adapterId
-        _name, dev_path = _try_get_target_name(aid, tid)
+        name, dev_path = _try_get_target_name(aid, tid)
         if not dev_path:
             return False
         live_targets.append(
@@ -376,6 +457,8 @@ def _is_topology_already_active(saved_monitors: list[dict[str, object]]) -> bool
                 "key": (int(aid.LowPart), int(aid.HighPart), tid),
                 "device_path": dev_path,
                 "hw_id": _extract_hw_id(dev_path),
+                "port_instance": _extract_port_instance(dev_path),
+                "name": name,
                 "mode_idx": int(p.sourceInfo.modeInfoIdx),
             }
         )
@@ -405,12 +488,14 @@ def _ensure_primary_monitor(primary_mon: dict[str, object]) -> int:
     for p in act_paths:
         tid = int(p.targetInfo.id)
         aid = p.targetInfo.adapterId
-        _name, dev_path = _try_get_target_name(aid, tid)
+        name, dev_path = _try_get_target_name(aid, tid)
         live_targets.append(
             {
                 "key": (int(aid.LowPart), int(aid.HighPart), tid),
                 "device_path": dev_path,
                 "hw_id": _extract_hw_id(dev_path),
+                "port_instance": _extract_port_instance(dev_path),
+                "name": name,
                 "mode_idx": int(p.sourceInfo.modeInfoIdx),
             }
         )
@@ -533,13 +618,15 @@ def _apply_display_topology(
         t_key = (int(aid.LowPart), int(aid.HighPart), tid)
         entry = targets_by_key.get(t_key)
         if entry is None:
-            _name, dev_path = _try_get_target_name(aid, tid)
+            name, dev_path = _try_get_target_name(aid, tid)
             if not dev_path:
                 continue
             entry = {
                 "key": t_key,
                 "device_path": dev_path,
                 "hw_id": _extract_hw_id(dev_path),
+                "port_instance": _extract_port_instance(dev_path),
+                "name": name,
                 "paths": [],
             }
             targets_by_key[t_key] = entry
@@ -615,11 +702,8 @@ def _apply_display_topology(
         src_paths[i].targetInfo.modeInfoIdx = _INVALID_MODE_IDX
         src_paths[i].targetInfo.statusFlags = 0
         src_paths[i].targetInfo.rotation = int(spec.get("rotation") or _DISPLAYCONFIG_ROTATION_IDENTITY)
-        src_paths[i].targetInfo.scaling = int(spec.get("scaling") or _DISPLAYCONFIG_SCALING_PREFERRED)
-        src_paths[i].targetInfo.refreshRate = _RATIONAL(
-            int(spec.get("refresh_num") or 0),
-            int(spec.get("refresh_den") or 0),
-        )
+        src_paths[i].targetInfo.scaling = _DISPLAYCONFIG_SCALING_PREFERRED
+        src_paths[i].targetInfo.refreshRate = _RATIONAL(0, 0)
         src_paths[i].targetInfo.scanLineOrdering = 0
 
         src_modes[i].infoType = _DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
@@ -640,10 +724,18 @@ def _apply_display_topology(
     if rc2 == 0:
         return True, 0, "supplied_with_modes"
 
+    fallback_paths = (_DISPLAYCONFIG_PATH_INFO * len(chosen_paths))()
+    for i in range(len(chosen_paths)):
+        ctypes.memmove(ctypes.byref(fallback_paths[i]), ctypes.byref(topo_paths[i]), ctypes.sizeof(_DISPLAYCONFIG_PATH_INFO))
+        fallback_paths[i].targetInfo.refreshRate = _RATIONAL(0, 0)
+        fallback_paths[i].targetInfo.scaling = _DISPLAYCONFIG_SCALING_PREFERRED
+        fallback_paths[i].targetInfo.rotation = _DISPLAYCONFIG_ROTATION_IDENTITY
+        fallback_paths[i].targetInfo.scanLineOrdering = 0
+
     rc3 = int(
         _user32.SetDisplayConfig(
             len(chosen_paths),
-            topo_paths,
+            fallback_paths,
             0,
             None,
             _SDC_APPLY | _SDC_USE_SUPPLIED_DISPLAY_CONFIG | _SDC_ALLOW_CHANGES | _SDC_SAVE_TO_DATABASE,
