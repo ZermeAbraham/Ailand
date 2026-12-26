@@ -1172,14 +1172,12 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         island.collapse()
         _wait_morph(island)
 
-        # Al abrir la isla con control conectado se despliega directo el Hub Gamer (pestaña Rendimiento por defecto)
-        # y al cambiar con R1/RB: Rendimiento -> Juegos -> Pantallas.
+        # Al abrir la isla con control conectado se despliega directo el Hub Gamer (pestaña Juegos por defecto)
+        # y al cambiar con R1/RB: Juegos -> Pantallas.
         island.expand()
         _wait_morph(island)
         assert island._state == "game_bar"
         assert island._game_bar_widget is not None and island._game_bar_widget.isVisible()
-        assert island._game_bar_widget.current_tab() == "perf"
-        island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "games"
         island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "display"
