@@ -17,6 +17,7 @@ from tests._qt_helpers import (
     clear_qt_warnings,
     ensure_qapp,
     isolated_live_monitors,
+    isolated_network_services,
     pump_events,
     qt_warnings,
     wait_morph,
@@ -31,6 +32,7 @@ class UiTransitionsIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         clear_qt_warnings()
         self.enterContext(isolated_live_monitors())
+        self.enterContext(isolated_network_services())
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
         self.storage = StorageManager(self.tmp / "ui_trans.db")

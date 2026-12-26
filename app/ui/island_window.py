@@ -468,9 +468,15 @@ class IslandWindow(QWidget):
         self._schedule_next_minute_tick()
         self._update_pulse_rate()
 
+        self._weather_init_timer = QTimer(self)
+        self._weather_init_timer.setSingleShot(True)
+        self._weather_init_timer.timeout.connect(self.weather.refresh)
         if self._modules["weather"]:
-            QTimer.singleShot(350, self, self.weather.refresh)
-        QTimer.singleShot(1800, self, self._trim_if_compact)
+            self._weather_init_timer.start(350)
+        self._initial_trim_timer = QTimer(self)
+        self._initial_trim_timer.setSingleShot(True)
+        self._initial_trim_timer.timeout.connect(self._trim_if_compact)
+        self._initial_trim_timer.start(1800)
 
     # ── Helpers de Tema y Aura Selectiva ─────────────────────────────────────
     def _oled_gaming_theme(self) -> ThemeSpec:
@@ -2489,6 +2495,8 @@ class IslandWindow(QWidget):
         self._collapse_snapshot = None
         self._expand_snapshot = None
         for timer in (
+            self._weather_init_timer,
+            self._initial_trim_timer,
             self._hover_timer,
             self._minute_timer,
             self._leave_watch_timer,

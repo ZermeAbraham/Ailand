@@ -75,5 +75,17 @@ def isolated_live_monitors():
     with (
         mock.patch("app.services.app_launch_service.AppLaunchService.start"),
         mock.patch("app.services.system_monitor.SystemMonitorService.configure"),
+        mock.patch("app.services.system_monitor.SystemMonitorService.set_foreground_consumer_active"),
+        mock.patch("app.services.system_monitor.SystemMonitorService._install_foreground_hook"),
+    ):
+        yield
+
+
+@contextmanager
+def isolated_network_services():
+    """Aísla las pruebas de integración de llamadas HTTP externas (clima y letras)."""
+    with (
+        mock.patch("app.services.lyrics_service.http_get_json", return_value=(404, {})),
+        mock.patch("app.services.weather_service.http_get_json", return_value=(200, {})),
     ):
         yield

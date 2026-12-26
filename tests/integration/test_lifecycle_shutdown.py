@@ -18,7 +18,14 @@ from PySide6.QtCore import QTimer
 import main as app_main
 from app.storage import StorageManager
 from app.ui.island_window import IslandWindow
-from tests._qt_helpers import clear_qt_warnings, ensure_qapp, pump_events, qt_warnings, wait_morph
+from tests._qt_helpers import (
+    clear_qt_warnings,
+    ensure_qapp,
+    isolated_network_services,
+    pump_events,
+    qt_warnings,
+    wait_morph,
+)
 
 
 class LifecycleShutdownIntegrationTests(unittest.TestCase):
@@ -28,6 +35,7 @@ class LifecycleShutdownIntegrationTests(unittest.TestCase):
 
     def setUp(self) -> None:
         clear_qt_warnings()
+        self.enterContext(isolated_network_services())
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
 
@@ -36,18 +44,14 @@ class LifecycleShutdownIntegrationTests(unittest.TestCase):
 
     def test_island_shutdown_idempotent_zero_timers_and_threads(self) -> None:
         st = StorageManager(self.tmp / "life.db")
-        with (
-            mock.patch("app.services.lyrics_service.http_get_json", return_value=(404, {})),
-            mock.patch("app.services.weather_service.http_get_json", return_value=(200, {})),
-        ):
-            island = IslandWindow(st)
-            island.show()
-            pump_events(0.08)
+        island = IslandWindow(st)
+        island.show()
+        pump_events(0.08)
 
-            island.shutdown()
-            self.assertTrue(island._shutdown_done)
-            island.shutdown()  # idempotent
-            pump_events(0.08)
+        island.shutdown()
+        self.assertTrue(island._shutdown_done)
+        island.shutdown()  # idempotent
+        pump_events(0.08)
 
         active_timers = [t for t in island.findChildren(QTimer) if t.isActive()]
         self.assertEqual(active_timers, [], f"Timers activos tras shutdown: {active_timers}")

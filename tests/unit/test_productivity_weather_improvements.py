@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -359,6 +360,47 @@ class ProductivityWeatherImprovementsTests(unittest.TestCase):
 
         active_timers = [t for t in tab.findChildren(QTimer) if t.isActive()]
         self.assertEqual(active_timers, [])
+
+    def test_weather_service_shutdown_stops_ip_detection_and_joins_worker(self) -> None:
+        # Caso 1: shutdown() antes de _detect_city_by_ip() no realiza llamadas HTTP
+        ws1 = WeatherService(self.storage)
+        ws1.shutdown()
+        with mock.patch("app.services.weather_service.http_get_json") as m_http:
+            ws1._detect_city_by_ip()
+            self.assertEqual(m_http.call_count, 0)
+
+        # Caso 2: shutdown() durante ipwho.is corta antes de llamar a ipapi.co
+        ws2 = WeatherService(self.storage)
+        called_urls: list[str] = []
+
+        def _fake_ipwho(url, **_kwargs):
+            called_urls.append(url)
+            ws2.shutdown()
+            return (200, {"success": False})
+
+        with mock.patch("app.services.weather_service.http_get_json", side_effect=_fake_ipwho):
+            ws2._detect_city_by_ip()
+        self.assertEqual(len(called_urls), 1)
+        self.assertIn("ipwho.is", called_urls[0])
+
+        # Caso 3: refresh() con hilo activo y shutdown() inmediato deja cero hilos ailand-weather-refresh
+        ws3 = WeatherService(self.storage)
+
+        def _slow_http(*_args, **_kwargs):
+            time.sleep(0.08)
+            return (200, {})
+
+        with mock.patch("app.services.weather_service.http_get_json", side_effect=_slow_http):
+            ws3.refresh()
+            time.sleep(0.01)
+            ws3.shutdown()
+
+        alive_weather = [
+            t.name
+            for t in threading.enumerate()
+            if t.is_alive() and t.name == "ailand-weather-refresh"
+        ]
+        self.assertEqual(alive_weather, [])
 
 
 if __name__ == "__main__":

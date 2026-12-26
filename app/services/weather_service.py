@@ -82,6 +82,7 @@ class WeatherService(QObject):
         self.storage = storage
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._threads: list[threading.Thread] = []
         self._refresh_gen = 0
         self._search_gen = 0
         self._current_weather: dict[str, Any] = {}
@@ -195,11 +196,38 @@ class WeatherService(QObject):
     def current_weather(self) -> dict[str, Any]:
         return self._current_weather
 
+    def _start_worker(self, target, args: tuple, name: str) -> None:
+        current_holder: dict[str, threading.Thread] = {}
+
+        def _runner() -> None:
+            try:
+                target(*args)
+            finally:
+                me = current_holder.get("thread") or threading.current_thread()
+                with self._lock:
+                    self._threads = [th for th in self._threads if th is not me and th.is_alive()]
+
+        t = threading.Thread(target=_runner, name=name, daemon=True)
+        current_holder["thread"] = t
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            self._threads = [th for th in self._threads if th.is_alive()]
+            self._threads.append(t)
+        t.start()
+
     def shutdown(self) -> None:
         self._stop_event.set()
         with self._lock:
             self._refresh_gen += 1
             self._search_gen += 1
+            active = list(self._threads)
+        cur = threading.current_thread()
+        for t in active:
+            if t is not cur and t.is_alive():
+                t.join(timeout=0.35)
+        with self._lock:
+            self._threads = [t for t in self._threads if t.is_alive()]
 
     def _safe_emit(self, sig, *args) -> None:
         if self._stop_event.is_set():
@@ -215,12 +243,7 @@ class WeatherService(QObject):
         with self._lock:
             self._refresh_gen += 1
             req_gen = self._refresh_gen
-        threading.Thread(
-            target=self._refresh_worker,
-            args=(req_gen,),
-            name="ailand-weather-refresh",
-            daemon=True,
-        ).start()
+        self._start_worker(self._refresh_worker, (req_gen,), "ailand-weather-refresh")
 
     def set_city(self, name: str, region: str, latitude: float, longitude: float) -> None:
         city = {
@@ -244,14 +267,11 @@ class WeatherService(QObject):
         with self._lock:
             self._search_gen += 1
             req_gen = self._search_gen
-        threading.Thread(
-            target=self._search_worker,
-            args=(req_gen, clean),
-            name="ailand-weather-search",
-            daemon=True,
-        ).start()
+        self._start_worker(self._search_worker, (req_gen, clean), "ailand-weather-search")
 
     def _detect_city_by_ip(self) -> dict[str, Any]:
+        if self._stop_event.is_set():
+            return default_city_from_locale()
         headers = {"User-Agent": USER_AGENT}
         try:
             status, d = http_get_json("https://ipwho.is/", headers=headers, timeout=5.0)
@@ -266,6 +286,8 @@ class WeatherService(QObject):
         except Exception as exc:
             log.debug("ipwho.is no disponible: %s", exc)
 
+        if self._stop_event.is_set():
+            return default_city_from_locale()
         try:
             status, d = http_get_json("https://ipapi.co/json/", headers=headers, timeout=5.0)
             if status == 200 and isinstance(d, dict):
@@ -305,6 +327,8 @@ class WeatherService(QObject):
             except Exception:
                 return
 
+        if self._stop_event.is_set() or self.storage.is_closed:
+            return
         try:
             _status, raw = http_get_json(
                 "https://api.open-meteo.com/v1/forecast",

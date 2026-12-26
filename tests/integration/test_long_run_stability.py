@@ -18,7 +18,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.storage import StorageManager
 from app.ui.island_window import IslandWindow
-from tests._qt_helpers import ensure_qapp
+from tests._qt_helpers import ensure_qapp, isolated_network_services
 
 
 class LongRunStabilityIntegrationTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class LongRunStabilityIntegrationTests(unittest.TestCase):
     def test_soak_60_cycles_bounded_timers_handles_and_clean_shutdown(self) -> None:
         app = QApplication.instance()
         self.assertIsNotNone(app)
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, isolated_network_services():
             st = StorageManager(Path(td) / "soak.db")
             win = IslandWindow(st)
             win.show()
