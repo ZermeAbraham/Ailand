@@ -160,5 +160,8 @@ class GamesPage(QWidget):
 
         if self._on_open_playnite is not None:
             nav_list.append((self.btn_playnite, self._on_open_playnite))
+        self._games_lay.invalidate()
+        self._games_lay.activate()
+        self._games_container.adjustSize()
         self._nav_entries = nav_list
         return True
