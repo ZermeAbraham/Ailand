@@ -272,7 +272,7 @@ class HomeTab(QWidget):
         info_col.addWidget(self.song_artist)
 
         info_col.addSpacing(2)
-        self.lyric_preview = ElidedLabel("♪ Letras sincronizadas listas")
+        self.lyric_preview = ElidedLabel("• Letras sincronizadas listas")
         self.lyric_preview.setObjectName("HomeLyricLine")
         self.lyric_preview.setStyleSheet("padding: 2px 0px; font-size: 12px; font-weight: 500; background: transparent; border: none;")
         self.lyric_preview.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -871,7 +871,7 @@ class HomeTab(QWidget):
         self.song_title.setText(snap.title)
         self.song_artist.setText(snap.artist or snap.app_name or "Reproductor")
         if active_lyric:
-            self.lyric_preview.setText(f"♪ {active_lyric}")
+            self.lyric_preview.setText(f"• {active_lyric}")
         else:
             self.lyric_preview.setText(f"Fuente: {snap.app_name or snap.source}")
 

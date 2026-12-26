@@ -5,8 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import functools
 import re
+import sys
 
 from PySide6.QtGui import QColor
+
+UI_FONT_FAMILY = (
+    "Segoe UI Variable"
+    if (sys.platform == "win32" and getattr(sys.getwindowsversion(), "build", 0) >= 22000)
+    else "Segoe UI"
+)
 
 # Acentos semánticos unificados en toda la aplicación (cromo siempre neutro)
 SEMANTIC_PROGRESS = "#6BA4C8"  # Azul pizarra suave para progreso y tareas hechas
@@ -389,7 +396,7 @@ def build_stylesheet(theme: ThemeSpec, font_scale: float = 1.0) -> str:
 
     return f"""
     QWidget {{
-        font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+        font-family: "{UI_FONT_FAMILY}";
         font-size: {_fs(13, scale)}px;
         color: {theme.text_primary};
         background: transparent;

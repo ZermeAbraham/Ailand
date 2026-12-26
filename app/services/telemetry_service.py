@@ -148,7 +148,7 @@ class ProcessTelemetry:
 
     @staticmethod
     def trim_memory(aggressive: bool = False) -> None:
-        """Libera referencias Python y caché Qt; solo compacta Working Set OS si aggressive=True."""
+        """Libera referencias Python y cachés/heap; compacta Working Set OS solo si aggressive=True."""
         try:
             gc.collect()
             try:
@@ -157,14 +157,20 @@ class ProcessTelemetry:
                 QPixmapCache.clear()
             except Exception:
                 pass
-            if not aggressive:
-                return
-            try:
-                from app.icons import draw_icon_pixmap
+            if "app.icons" in sys.modules:
+                try:
+                    from app.icons import draw_icon_pixmap
 
-                draw_icon_pixmap.cache_clear()
-            except Exception:
-                pass
+                    draw_icon_pixmap.cache_clear()
+                except Exception:
+                    pass
+            if "app.ui.controllers.island_layout" in sys.modules:
+                try:
+                    from app.ui.controllers.island_layout import clear_font_metrics_cache
+
+                    clear_font_metrics_cache()
+                except Exception:
+                    pass
             try:
                 ctypes.CDLL("ucrtbase")._heapmin()
             except Exception:
@@ -180,6 +186,8 @@ class ProcessTelemetry:
                     k32.HeapCompact(heap, 0)
             except Exception:
                 pass
+            if not aggressive:
+                return
             k32.GetCurrentProcess.argtypes = []
             k32.GetCurrentProcess.restype = wintypes.HANDLE
             handle = k32.GetCurrentProcess()

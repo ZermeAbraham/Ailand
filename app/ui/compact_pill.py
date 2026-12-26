@@ -662,7 +662,7 @@ def paint_compact_pill_content(
         dl_mb = float(getattr(download_info, "downloaded_mb", 0.0) or 0.0)
         spd = float(getattr(download_info, "speed_mbps", 0.0) or 0.0)
         if dl_done:
-            right_txt = "100% ✓"
+            right_txt = "100% OK"
         elif prog is not None:
             pct_i = int(round(max(0.0, min(1.0, float(prog))) * 100))
             right_txt = f"{pct_i}% · {spd:.1f}/s" if spd > 0.05 else f"{pct_i}%"

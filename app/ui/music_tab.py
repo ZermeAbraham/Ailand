@@ -238,7 +238,7 @@ class SyncedLyricsWidget(QWidget):
                 p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._status_msg)
                 return
 
-            display_list = [l.text for l in self._lines] if self._lines else self._plain_lines
+            display_list = ["• • •" if l.text == "♪" else l.text for l in self._lines] if self._lines else self._plain_lines
             h = max(1.0, float(self.height()))
             lh = self._line_height
             y_start = -self._scroll_y
@@ -742,7 +742,7 @@ class MusicTab(QWidget):
     def _refresh_source_badge(self) -> None:
         has_multi = len(self._available_sessions) > 1 and self._on_select_session is not None
         if has_multi:
-            self.source_badge.setText(f"{self._source_app_text} ▾")
+            self.source_badge.setText(f"{self._source_app_text} ▼")
             self.source_badge.setToolTip("Clic para cambiar fuente de audio")
         else:
             self.source_badge.setText(self._source_app_text)
@@ -768,7 +768,7 @@ class MusicTab(QWidget):
             aumid = str(sess.get("aumid") or "")
             label = str(sess.get("app_name") or aumid or "Reproductor")
             if sess.get("is_playing"):
-                label = f"{label} ▶"
+                label = f"{label} ►"
             act = QAction(label, menu)
             act.setCheckable(True)
             act.setChecked(bool(sess.get("is_current")))

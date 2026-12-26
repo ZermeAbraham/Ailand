@@ -11,7 +11,7 @@ import time
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from PySide6.QtCore import (
     Property,
@@ -106,12 +106,14 @@ from app.ui.controllers.otp_controller import OtpController
 from app.ui.controllers.updater_controller import UpdaterController
 from app.ui.hotkey_filter import GlobalHotkeyFilter as GlobalHotkeyFilter
 from app.ui.motion import lerp_rect_clamped
-from app.ui.quick_ask_widget import QuickAskWidget
 from modules.display_audio import DisplayAudioManager
 from modules.game_library import GameLibraryScanner
 from modules.game_tracker import GameTracker
 from modules.gamepad_monitor import GamepadMonitor
 from modules.otp_reader import OtpReader
+
+if TYPE_CHECKING:
+    from app.ui.quick_ask_widget import QuickAskWidget
 
 log = logging.getLogger("ailand.island")
 
@@ -473,9 +475,14 @@ class IslandWindow(QWidget):
         self._weather_init_timer.timeout.connect(self.weather.refresh)
         if self._modules["weather"]:
             self._weather_init_timer.start(350)
+        self._deep_idle_trim_timer = QTimer(self)
+        self._deep_idle_trim_timer.setSingleShot(True)
+        self._deep_idle_trim_timer.setInterval(20_000)
+        self._deep_idle_trim_timer.timeout.connect(self._deep_idle_trim)
+
         self._initial_trim_timer = QTimer(self)
         self._initial_trim_timer.setSingleShot(True)
-        self._initial_trim_timer.timeout.connect(self._trim_if_compact)
+        self._initial_trim_timer.timeout.connect(self._deep_idle_trim)
         self._initial_trim_timer.start(1800)
 
     # ── Helpers de Tema y Aura Selectiva ─────────────────────────────────────
@@ -582,6 +589,7 @@ class IslandWindow(QWidget):
 
     def open_settings_window(self, open_integrations: bool = False):
         """Abre la Configuración como ventana independiente estilo app aparte (0 MB al cerrarla)."""
+        self._deep_idle_trim_timer.stop()
         from app.ui.settings_window import SettingsWindow
 
         if self._settings_window is None:
@@ -797,6 +805,7 @@ class IslandWindow(QWidget):
         """Abre la píldora compacta Spotlight de consulta rápida (Ctrl+Alt+Espacio)."""
         if self._paused_for_game:
             return
+        self._deep_idle_trim_timer.stop()
         self._hotkey_guard = True
         self._reset_transient_overlay_state(clear_toast_text=True, reset_outside_ticks=True)
 
@@ -898,7 +907,7 @@ class IslandWindow(QWidget):
                 m.pid, m.process_name, m.ram_mb, m.cpu_percent, m.private_mb
             )
 
-    def _trim_if_compact(self) -> None:
+    def _trim_if_compact(self, aggressive: bool = False) -> None:
         if self._shutdown_done:
             return
         if self._state in ("compact", "orb", "fullscreen_micro") and self._morph_anim.state() != QVariantAnimation.State.Running:
@@ -906,7 +915,29 @@ class IslandWindow(QWidget):
             self._destroy_game_bar_widget()
             self._release_idle_secondary_tabs()
             QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-            self.telemetry.trim_memory()
+            self.telemetry.trim_memory(aggressive=aggressive)
+            if not aggressive and self._settings_window is None:
+                self._deep_idle_trim_timer.start(20_000)
+
+    def _deep_idle_trim(self) -> None:
+        if self._shutdown_done:
+            return
+        if (
+            self._state not in ("compact", "orb", "fullscreen_micro")
+            or self._morph_anim.state() == QVariantAnimation.State.Running
+            or self._settings_window is not None
+        ):
+            return
+        gemini_tab = self._tabs.get("gemini")
+        gemini_busy = gemini_tab is not None and getattr(gemini_tab, "_loading_bubble", None) is not None
+        self._destroy_quick_ask_widget()
+        self._destroy_game_bar_widget()
+        self._destroy_minimal_hub()
+        if not gemini_busy:
+            self._destroy_full_hub()
+        self._glass.clear()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.telemetry.trim_memory(aggressive=True)
 
     def _schedule_next_minute_tick(self) -> None:
         if self._paused_for_game:
@@ -2497,6 +2528,7 @@ class IslandWindow(QWidget):
         for timer in (
             self._weather_init_timer,
             self._initial_trim_timer,
+            self._deep_idle_trim_timer,
             self._hover_timer,
             self._minute_timer,
             self._leave_watch_timer,

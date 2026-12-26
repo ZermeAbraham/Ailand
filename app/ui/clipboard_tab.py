@@ -210,7 +210,7 @@ class ClipboardTab(QWidget):
         btn_full.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_full.clicked.connect(on_snip_full)
 
-        self.btn_delay = QPushButton("Timer ▾")
+        self.btn_delay = QPushButton("Timer ▼")
         self.btn_delay.setObjectName("ChipBtn")
         self.btn_delay.setFixedHeight(30)
         self.btn_delay.setStyleSheet("border-radius: 15px; padding: 0px 12px;")
@@ -371,7 +371,7 @@ class ClipboardTab(QWidget):
 
     def _on_delay_clicked(self) -> None:
         if self.screenshot.cancel_pending_capture():
-            self.btn_delay.setText("Timer ▾")
+            self.btn_delay.setText("Timer ▼")
             self._on_toast("Captura cancelada", "Se canceló el temporizador de captura", duration_ms=2000)
             return
 
@@ -403,7 +403,7 @@ class ClipboardTab(QWidget):
 
     def _sync_delay_button_label(self) -> None:
         if not self.screenshot._delay_timer.isActive() and not self.screenshot._hide_timer.isActive():
-            self.btn_delay.setText("Timer ▾")
+            self.btn_delay.setText("Timer ▼")
 
     def _open_folder(self) -> None:
         folder = self.screenshot.screenshots_folder()

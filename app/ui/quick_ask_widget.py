@@ -159,6 +159,7 @@ class QuickAskWidget(QWidget):
 
         # ── Conversor instantáneo local (divisor derivado de ThemeSpec) ──────
         self.conv_card = QFrame()
+        self.conv_card.setObjectName("QuickAskSection")
         self.conv_card.setMinimumHeight(46)
         self.conv_card.setVisible(False)
         cl = QHBoxLayout(self.conv_card)
@@ -180,6 +181,7 @@ class QuickAskWidget(QWidget):
 
         # ── Búsqueda local ligera de archivos/carpetas ──────────────────────
         self.files_card = QFrame()
+        self.files_card.setObjectName("QuickAskSection")
         self.files_card.setVisible(False)
         fl = QVBoxLayout(self.files_card)
         fl.setContentsMargins(6, 6, 6, 4)
@@ -202,6 +204,7 @@ class QuickAskWidget(QWidget):
 
         # ── Respuesta rápida Gemini (divisor derivado de ThemeSpec) ──────────
         self.reply_card = QFrame()
+        self.reply_card.setObjectName("QuickAskSection")
         self.reply_card.setMinimumHeight(140)
         self.reply_card.setVisible(False)
         rl = QVBoxLayout(self.reply_card)
@@ -330,9 +333,10 @@ class QuickAskWidget(QWidget):
             def_cur = self.converter.get_default_currency().lower()
             sample_conv = f"1usd to {def_cur}=" if def_cur != "usd" else "10eur to usd="
             self.prompt_in.setPlaceholderText(f"Conversor y calculadora rápida ({sample_conv}, 250*1.16=)...")
-            if self.reply_card.isVisible() and not self._is_loading:
+            if not self.reply_card.isHidden() and not self._is_loading:
+                prev_h = self.desired_pill_height()
                 self.reply_card.setVisible(False)
-                self.height_changed.emit()
+                self._emit_height_if_changed(prev_h)
 
     def apply_theme(self, theme: ThemeSpec, font_scale: float = 1.0) -> None:
         self._theme = theme
@@ -340,7 +344,7 @@ class QuickAskWidget(QWidget):
         btn_on_accent = accent_foreground_color(theme)
         fg_ico = theme.text_primary
         fg_sec = theme.text_secondary
-        divider_css = f"QFrame {{ background: transparent; border: none; border-top: 1px solid {theme.border_color}; }}"
+        divider_css = f"QFrame#QuickAskSection {{ background: transparent; border: none; border-top: 1px solid {theme.border_color}; }}"
         self.conv_card.setStyleSheet(divider_css)
         self.files_card.setStyleSheet(divider_css)
         self.reply_card.setStyleSheet(divider_css)
@@ -359,16 +363,23 @@ class QuickAskWidget(QWidget):
             or not self.reply_card.isHidden()
         )
 
+    def _emit_height_if_changed(self, prev_height: int, force: bool = False) -> None:
+        if force or self.desired_pill_height() != prev_height:
+            self.height_changed.emit()
+
     def desired_pill_height(self) -> int:
         s = max(1.0, float(self._font_scale))
-        if not self.conv_card.isHidden() and not self.reply_card.isHidden():
+        show_conv = not self.conv_card.isHidden()
+        show_files = not self.files_card.isHidden()
+        show_reply = not self.reply_card.isHidden()
+        if show_conv and show_reply:
             return int(round(308 * s))
-        if not self.reply_card.isHidden():
+        if show_reply:
             return int(round(252 * s))
-        if not self.files_card.isHidden():
+        if show_files:
             base = 92 + min(5, max(1, len(self._file_matches))) * 32
             return int(round(min(270, base) * s))
-        if not self.conv_card.isHidden():
+        if show_conv:
             return int(round(126 * s))
         return int(round(62 * s))
 
@@ -407,8 +418,8 @@ class QuickAskWidget(QWidget):
     def _on_text_changed(self, text: str) -> None:
         if not self._navigating_history:
             self._history_idx = -1
+        prev_h = self.desired_pill_height()
         res = self.converter.evaluate(text, require_equals=False)
-        was_expanded = self.has_expanded_content()
         if res is not None:
             self._last_conv = res
             self.conv_val_lbl.setText(res.result_text)
@@ -424,8 +435,7 @@ class QuickAskWidget(QWidget):
             else:
                 self._file_search_timer.stop()
                 self._clear_file_results()
-        if was_expanded != self.has_expanded_content() or (res is not None and not self.reply_card.isVisible()):
-            self.height_changed.emit()
+        self._emit_height_if_changed(prev_h)
 
     def _trigger_file_search(self) -> None:
         if self._local_search is None or self._last_conv is not None or self._is_loading:
@@ -448,21 +458,23 @@ class QuickAskWidget(QWidget):
     def on_local_search_results(self, query: str, matches: list) -> None:
         if query != self.prompt_in.text().strip() or self._last_conv is not None or self._is_loading:
             return
-        prev_vis = self.files_card.isVisible()
-        prev_len = len(self._file_matches)
+        prev_h = self.desired_pill_height()
+        prev_reply_vis = not self.reply_card.isHidden()
         self._clear_file_results()
         clean_matches = [m for m in matches if isinstance(m, LocalFileMatch)][:5]
         if not clean_matches:
-            if prev_vis:
-                self.height_changed.emit()
+            self._emit_height_if_changed(prev_h)
             return
 
+        if prev_reply_vis:
+            self.reply_card.setVisible(False)
         self._file_matches = clean_matches
         self.files_count_lbl.setText(f"{len(clean_matches)}")
         icon_col = self._theme.text_secondary if self._theme else "rgba(255,255,255,165)"
+        row_h = max(30, int(round(30 * max(1.0, self._font_scale))))
         for m in clean_matches:
             row = _ClickableFileRow(lambda p=m.path, n=m.name: self._open_file_match(p, n))
-            row.setFixedHeight(30)
+            row.setFixedHeight(row_h)
             hl = QHBoxLayout(row)
             hl.setContentsMargins(6, 2, 4, 2)
             hl.setSpacing(8)
@@ -489,8 +501,7 @@ class QuickAskWidget(QWidget):
             self.files_layout.addWidget(row)
 
         self.files_card.setVisible(True)
-        if not prev_vis or prev_len != len(clean_matches):
-            self.height_changed.emit()
+        self._emit_height_if_changed(prev_h, force=prev_reply_vis)
 
     def _open_file_match(self, path: str, name: str) -> None:
         if open_local_path(path):
@@ -519,6 +530,8 @@ class QuickAskWidget(QWidget):
         txt = self.prompt_in.text().strip()
         if not txt:
             return
+        prev_h = self.desired_pill_height()
+        prev_files_vis = not self.files_card.isHidden()
         self._file_search_timer.stop()
         self._clear_file_results()
         self._record_prompt_history(txt)
@@ -532,10 +545,8 @@ class QuickAskWidget(QWidget):
         if not self._gemini_enabled:
             self.reply_meta_lbl.setText("Módulo Gemini desactivado")
             self.reply_lbl.set_markdown("El módulo Gemini está desactivado. Puedes activarlo en **Configuración → Módulos**.")
-            was_reply = self.reply_card.isVisible()
             self.reply_card.setVisible(True)
-            if not was_reply:
-                self.height_changed.emit()
+            self._emit_height_if_changed(prev_h, force=prev_files_vis)
             return
         if not self.gemini.get_api_key():
             self.reply_meta_lbl.setText("API Key pendiente")
@@ -551,10 +562,8 @@ class QuickAskWidget(QWidget):
                     pass
                 self.btn_expand_chat.clicked.connect(self._on_open_settings)
                 self.btn_expand_chat.setVisible(True)
-            was_reply = self.reply_card.isVisible()
             self.reply_card.setVisible(True)
-            if not was_reply:
-                self.height_changed.emit()
+            self._emit_height_if_changed(prev_h, force=prev_files_vis)
             return
         if self._on_open_settings is not None:
             self.btn_expand_chat.setText("Continuar en chat completo")
@@ -580,12 +589,10 @@ class QuickAskWidget(QWidget):
         self._last_reply = ""
         self._is_loading = True
         self._cancelled_current = False
-        was_reply = self.reply_card.isVisible()
         self.reply_meta_lbl.setText(f"Consultando {GeminiService.short_model_label(self.gemini.get_model())}...")
         self.reply_lbl.set_markdown("Pensando...")
         self.reply_card.setVisible(True)
-        if not was_reply:
-            self.height_changed.emit()
+        self._emit_height_if_changed(prev_h, force=prev_files_vis)
         req_id = self.gemini.ask_quick(txt, system_context="\n\n".join(sys_parts))
         self._active_request_id = int(req_id or 0)
         self.btn_stop.setVisible(self._active_request_id > 0)
@@ -593,13 +600,15 @@ class QuickAskWidget(QWidget):
     def on_quick_stream_chunk(self, partial_text: str, model: str) -> None:
         if self._cancelled_current:
             return
+        prev_h = self.desired_pill_height()
+        had_files = not self.files_card.isHidden()
+        self._file_search_timer.stop()
+        self._clear_file_results()
         self._last_reply = partial_text
         self.reply_meta_lbl.setText(GeminiService.short_model_label(model))
         self.reply_lbl.set_markdown(partial_text)
-        was_reply = self.reply_card.isVisible()
         self.reply_card.setVisible(True)
-        if not was_reply:
-            self.height_changed.emit()
+        self._emit_height_if_changed(prev_h, force=had_files)
         sb = self.reply_scroll.verticalScrollBar()
         if sb is not None:
             sb.setValue(sb.maximum())
@@ -607,16 +616,18 @@ class QuickAskWidget(QWidget):
     def on_quick_response(self, reply: str, model: str) -> None:
         if self._cancelled_current:
             return
+        prev_h = self.desired_pill_height()
+        had_files = not self.files_card.isHidden()
+        self._file_search_timer.stop()
+        self._clear_file_results()
         self._is_loading = False
         self._active_request_id = 0
         self.btn_stop.setVisible(False)
         self._last_reply = reply
         self.reply_meta_lbl.setText(GeminiService.short_model_label(model))
         self.reply_lbl.set_markdown(reply)
-        was_reply = self.reply_card.isVisible()
         self.reply_card.setVisible(True)
-        if not was_reply:
-            self.height_changed.emit()
+        self._emit_height_if_changed(prev_h, force=had_files)
         sb = self.reply_scroll.verticalScrollBar()
         if sb is not None:
             sb.setValue(sb.maximum())
@@ -624,16 +635,18 @@ class QuickAskWidget(QWidget):
     def on_quick_error(self, message: str) -> None:
         if self._cancelled_current:
             return
+        prev_h = self.desired_pill_height()
+        had_files = not self.files_card.isHidden()
+        self._file_search_timer.stop()
+        self._clear_file_results()
         self._is_loading = False
         self._active_request_id = 0
         self.btn_stop.setVisible(False)
         self._last_reply = ""
         self.reply_meta_lbl.setText("Aviso")
         self.reply_lbl.set_error_text(message)
-        was_reply = self.reply_card.isVisible()
         self.reply_card.setVisible(True)
-        if not was_reply:
-            self.height_changed.emit()
+        self._emit_height_if_changed(prev_h, force=had_files)
 
     def _copy_conversion(self) -> None:
         if self._last_conv is None:

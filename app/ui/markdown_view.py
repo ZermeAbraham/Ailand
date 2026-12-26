@@ -90,7 +90,7 @@ def render_markdown_text_html(text: str, theme: Optional[ThemeSpec] = None) -> s
         idx = len(placeholders)
         placeholders.append(
             f'<code style="background-color:{code_bg}; color:{code_fg}; '
-            f'font-family: Consolas, monospace;">&nbsp;{inner}&nbsp;</code>'
+            f'font-family: Consolas;">&nbsp;{inner}&nbsp;</code>'
         )
         return f"\x00CODE{idx}\x00"
 
@@ -276,7 +276,7 @@ class MarkdownMessageWidget(QWidget):
         body.setWordWrap(True)
         body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         body.setStyleSheet(
-            f"color: {fg}; font-family: Consolas, 'Cascadia Mono', 'Courier New', monospace; "
+            f"color: {fg}; font-family: Consolas; "
             f"font-size: 12px; background: transparent; border: none;"
         )
         vl.addWidget(body)

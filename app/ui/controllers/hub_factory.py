@@ -16,15 +16,11 @@ from PySide6.QtWidgets import (
 )
 
 from app.services.media_service import MediaService
-from app.ui.home_tab import HomeTab
 from app.ui.motion import SlidingNavCapsule
-from app.ui.music_tab import MusicTab
-from app.ui.pomodoro_tab import PomodoroTab
-from app.ui.quick_ask_widget import QuickAskWidget
-from app.ui.todos_tab import TodosTab
 
 if TYPE_CHECKING:
     from app.ui.island_window import IslandWindow
+    from app.ui.quick_ask_widget import QuickAskWidget
 
 
 class HubFactory:
@@ -137,6 +133,11 @@ class HubFactory:
         hub_lay.addLayout(nav_row)
 
         w.stack = QStackedWidget(w._hub_container)
+        from app.ui.home_tab import HomeTab
+        from app.ui.music_tab import MusicTab
+        from app.ui.pomodoro_tab import PomodoroTab
+        from app.ui.todos_tab import TodosTab
+
         w.home_tab = HomeTab(
             converter=w.converter,
             on_switch_tab=w.switch_tab,
@@ -342,6 +343,8 @@ class HubFactory:
         w = self._win
         if w._quick_ask_widget is not None:
             return w._quick_ask_widget
+        from app.ui.quick_ask_widget import QuickAskWidget
+
         w._quick_ask_widget = QuickAskWidget(
             gemini=w.gemini,
             converter=w.converter,

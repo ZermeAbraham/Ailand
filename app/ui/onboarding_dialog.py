@@ -32,6 +32,7 @@ from app.services.converter_service import SUPPORTED_CURRENCIES, detect_system_c
 from app.services.system_monitor import is_startup_enabled, set_startup_enabled
 from app.services.weather_service import default_city_from_locale
 from app.storage import StorageManager
+from app.themes import UI_FONT_FAMILY
 from modules.display_audio import list_displays
 from modules.otp_reader import (
     GMAIL_APP_PASSWORD_URL,
@@ -94,7 +95,7 @@ class OnboardingDialog(QDialog):
                 border: 1px solid rgba(255, 255, 255, 0.12);
                 border-radius: 20px;
                 color: #F5F5F7;
-                font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif;
+                font-family: "__UI_FONT__";
             }
             QLabel {
                 color: #E5E7EE;
@@ -164,7 +165,7 @@ class OnboardingDialog(QDialog):
             QPushButton#BtnClose:hover {
                 color: #FFFFFF;
             }
-            """
+            """.replace("__UI_FONT__", UI_FONT_FAMILY)
         )
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(22, 18, 22, 18)
@@ -199,7 +200,7 @@ class OnboardingDialog(QDialog):
         title_col.addWidget(self.step_sub_lbl)
         hdr.addLayout(title_col, 1)
 
-        btn_x = QPushButton("✕", card)
+        btn_x = QPushButton("×", card)
         btn_x.setObjectName("BtnClose")
         btn_x.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_x.clicked.connect(self.skip_onboarding)

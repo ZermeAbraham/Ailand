@@ -221,7 +221,7 @@ class MusicLyricsImprovementsTests(unittest.TestCase):
                 {"aumid": "Chrome", "app_name": "Chrome", "is_playing": False, "is_current": False},
             ]
         )
-        self.assertIn("▾", mt.source_badge.text())
+        self.assertIn("▼", mt.source_badge.text())
         mt.cleanup()
         mt.close()
 

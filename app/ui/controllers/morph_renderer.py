@@ -402,6 +402,7 @@ class MorphRenderer(QObject):
     # ── Transiciones principales ──────────────────────────────────────────────
     def expand(self, tab_id: Optional[str] = None) -> None:
         w = self._win
+        w._deep_idle_trim_timer.stop()
         if w._paused_for_game:
             # Auto-recuperación si la isla quedó visible tras cerrarse el juego sin limpiar estado
             if w.isVisible() and not w.sys_monitor.is_active_game_process_alive(w.gaming.active_game_pid):

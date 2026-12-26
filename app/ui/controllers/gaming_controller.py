@@ -364,7 +364,7 @@ class GamingController(QObject):
         if not w.discord.last_voice_state.in_call:
             w.discord.close_idle_connection()
         w.hide()
-        w.telemetry.trim_memory()
+        w.telemetry.trim_memory(aggressive=True)
 
     def on_heavy_game_changed(self, active: bool, exe_name: str) -> None:
         w = self._win
@@ -455,7 +455,7 @@ class GamingController(QObject):
                     w.home_tab._clock_timer.stop()
                 w.audio_meter.release()
                 w.hide()
-                w.telemetry.trim_memory()
+                w.telemetry.trim_memory(aggressive=True)
         else:
             last_pid = int(self.active_game_pid or 0)
             game_still_alive = last_pid > 0 and w.sys_monitor.is_active_game_process_alive(last_pid)
@@ -659,7 +659,7 @@ class GamingController(QObject):
 
         def _do_trim() -> None:
             if not w._shutdown_done:
-                w.telemetry.trim_memory()
+                w.telemetry.trim_memory(aggressive=True)
 
         if want and not self.gamer_isolated:
             self.gamer_isolated = True
@@ -688,7 +688,7 @@ class GamingController(QObject):
             if defer_trim:
                 QTimer.singleShot(320, self, _do_trim)
             else:
-                w.telemetry.trim_memory()
+                w.telemetry.trim_memory(aggressive=True)
         elif not want and self.gamer_isolated:
             self.gamer_isolated = False
             w._glass.set_album_aura(w._aura_to_p, w._aura_to_s, w._aura_wash, tertiary=w._aura_to_t)
@@ -707,7 +707,7 @@ class GamingController(QObject):
             if defer_trim:
                 QTimer.singleShot(320, self, _do_trim)
             else:
-                w.telemetry.trim_memory()
+                w.telemetry.trim_memory(aggressive=True)
 
     # ── Game Bar ──────────────────────────────────────────────────────────────
     def toggle_game_bar(self) -> None:
@@ -718,6 +718,7 @@ class GamingController(QObject):
 
     def open_game_bar(self, force_over_game: bool = False) -> None:
         w = self._win
+        w._deep_idle_trim_timer.stop()
         if self.paused_for_game:
             if not force_over_game:
                 return

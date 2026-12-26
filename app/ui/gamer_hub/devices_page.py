@@ -210,7 +210,7 @@ class DevicesPage(QWidget):
                 transport = str(c.get("transport") or c.get("connection") or "").upper()
                 pct = c.get("percent")
                 chg = bool(c.get("charging"))
-                badge = f"{int(pct)}%{' ⚡' if chg else ''}" if pct is not None else ("USB ⚡" if transport == "USB" else ("XInput" if transport == "XINPUT" else "OK"))
+                badge = f"{int(pct)}%{' +' if chg else ''}" if pct is not None else ("USB +" if transport == "USB" else ("XInput" if transport == "XINPUT" else "OK"))
                 row = self._make_device_row(
                     self._ctrl_list_container, "gamepad", name, transport or "Activo", badge, int(pct) if pct is not None else None
                 )
@@ -264,7 +264,7 @@ class DevicesPage(QWidget):
             count = len(ctrls) if isinstance(ctrls, list) and ctrls else 1
             self.ctrl_name_lbl.setText(f"{f'({count}) ' if count > 1 else ''}{name[:22]}")
             if pct is not None:
-                self.ctrl_pct_lbl.setText(f"{int(pct)}%{' ⚡' if chg else ''}")
+                self.ctrl_pct_lbl.setText(f"{int(pct)}%{' +' if chg else ''}")
                 self.ctrl_bat_ico.setPixmap(draw_battery_pixmap(int(pct), "#F5F5F7"))
             else:
                 self.ctrl_pct_lbl.setText("USB" if chg else "OK")

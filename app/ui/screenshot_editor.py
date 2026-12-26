@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 
 from app.config import get_screenshots_dir, resource_path
 from app.icons import get_icon
-from app.themes import ThemeSpec, get_theme, parse_css_color
+from app.themes import UI_FONT_FAMILY, ThemeSpec, get_theme, parse_css_color
 
 log = logging.getLogger("ailand.screenshot_editor")
 
@@ -404,7 +404,7 @@ def _build_editor_qss(theme: ThemeSpec, bar_obj: str, primary_obj: str) -> str:
         QWidget {{
             background-color: {pal['win_bg']};
             color: {pal['text_col']};
-            font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+            font-family: "{UI_FONT_FAMILY}";
             font-size: 12px;
         }}
         QFrame#{bar_obj} {{
