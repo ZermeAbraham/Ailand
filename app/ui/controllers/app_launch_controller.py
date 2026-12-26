@@ -192,9 +192,7 @@ class AppLaunchController(QObject):
         if ex == "normal" and not force and (w._paused_for_game or w._gaming_mode_active or w._gamer_isolated):
             return False
 
-        # Prioridad máxima: OTP y alerta crítica VRAM siempre ganan
-        if w._state == "vram_alert" and not (force and ex in ("crt_hide", "crt_only_hide", "discord_handoff")):
-            return False
+        # Prioridad máxima: OTP siempre gana
         if w._state == "toast" and w._toast_category == "otp":
             if not force:
                 return False
@@ -516,7 +514,7 @@ class AppLaunchController(QObject):
     def preview(self, preset: str = "discord") -> None:
         """Dispara una demostración en vivo de la animación de apertura en la píldora."""
         w = self._win
-        if w._state in ("expanded", "quick_ask", "game_bar", "vram_alert"):
+        if w._state in ("expanded", "quick_ask", "game_bar"):
             w.collapse()
         key = (preset or "discord").strip().lower()
         if key == "pulse":

@@ -17,7 +17,6 @@ from app.config import (
     HOTKEY_ID_HDR_TOGGLE,
     HOTKEY_ID_ORB_MODE,
     HOTKEY_ID_OTP_PASTE,
-    HOTKEY_ID_PERF_OVERLAY,
     HOTKEY_ID_SCREENSHOT,
     HOTKEY_ID_UI_MODE,
 )
@@ -41,7 +40,6 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         on_toggle_ui_mode=None,
         on_toggle_orb=None,
         on_switch_display_profile=None,
-        on_toggle_perf_overlay=None,
         on_toggle_hdr=None,
         on_power_resume=None,
         on_paste_otp=None,
@@ -53,7 +51,6 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
         self._on_toggle_ui_mode = on_toggle_ui_mode
         self._on_toggle_orb = on_toggle_orb
         self._on_switch_display_profile = on_switch_display_profile
-        self._on_toggle_perf_overlay = on_toggle_perf_overlay
         self._on_toggle_hdr = on_toggle_hdr
         self._on_power_resume = on_power_resume
         self._on_paste_otp = on_paste_otp
@@ -77,9 +74,6 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
                     return True, 0
                 if msg.wParam == HOTKEY_ID_ORB_MODE and self._on_toggle_orb is not None:
                     QTimer.singleShot(0, self._on_toggle_orb)
-                    return True, 0
-                if msg.wParam == HOTKEY_ID_PERF_OVERLAY and self._on_toggle_perf_overlay is not None:
-                    QTimer.singleShot(0, self._on_toggle_perf_overlay)
                     return True, 0
                 if msg.wParam == HOTKEY_ID_HDR_TOGGLE and self._on_toggle_hdr is not None:
                     QTimer.singleShot(0, lambda: self._on_toggle_hdr(None))

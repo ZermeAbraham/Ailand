@@ -28,8 +28,6 @@ from app.config import (
     QUICK_ASK_W,
     TOAST_PILL_H,
     TOAST_PILL_W,
-    VRAM_ALERT_H,
-    VRAM_ALERT_W,
     WINDOW_SHADOW_MARGIN,
 )
 
@@ -82,7 +80,6 @@ def compute_stage_size(ui_mode: str, font_scale: float) -> tuple[int, int]:
             MINIMAL_HWND_W,
             QUICK_ASK_W + WINDOW_SHADOW_MARGIN * 2,
             GAME_BAR_W + WINDOW_SHADOW_MARGIN * 2,
-            VRAM_ALERT_W + WINDOW_SHADOW_MARGIN * 2,
         )
         sh = max(MINIMAL_HWND_H, qa_stage_h, gb_stage_h)
         return sw, sh
@@ -90,7 +87,6 @@ def compute_stage_size(ui_mode: str, font_scale: float) -> tuple[int, int]:
         EXPANDED_HWND_W,
         COMPACT_PILL_MAX_W + WINDOW_SHADOW_MARGIN * 2,
         GAME_BAR_W + WINDOW_SHADOW_MARGIN * 2,
-        VRAM_ALERT_W + WINDOW_SHADOW_MARGIN * 2,
     )
     sh = max(EXPANDED_HWND_H, qa_stage_h, gb_stage_h)
     return sw, sh
@@ -128,8 +124,6 @@ def compute_window_geometry_for_state(
         pw, ph = QUICK_ASK_W, int(quick_ask_height) + top_pad
     elif state == "game_bar":
         pw, ph = GAME_BAR_W, GAME_BAR_H + top_pad
-    elif state == "vram_alert":
-        pw, ph = VRAM_ALERT_W, VRAM_ALERT_H + top_pad
     elif state == "toast":
         if toast_actions_count >= 3:
             pw, ph = 524, TOAST_PILL_H

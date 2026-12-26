@@ -66,6 +66,7 @@ from app.services.converter_service import SmartConverterService
 from app.services.discord_service import DiscordService
 from app.services.download_monitor import DownloadMonitorService
 from app.services.gemini_service import GeminiService
+from app.services.local_search_service import LocalFileSearchService
 from app.services.lyrics_service import LyricsService
 from app.services.media_service import MediaService, MediaSnapshot
 from app.services.notification_service import NotificationItem, NotificationService
@@ -111,7 +112,6 @@ from modules.game_library import GameLibraryScanner
 from modules.game_tracker import GameTracker
 from modules.gamepad_monitor import GamepadMonitor
 from modules.otp_reader import OtpReader
-from modules.vram_guard import VramGuard
 
 log = logging.getLogger("ailand.island")
 
@@ -149,15 +149,11 @@ class IslandWindow(QWidget):
     _connected_controller_count = DelegateAttr("gaming", "connected_controller_count")
     _game_bar_over_paused_game = DelegateAttr("gaming", "game_bar_over_paused_game")
     _oled_pixel_shift = DelegateAttr("gaming", "oled_pixel_shift")
-    _perf_overlay = DelegateAttr("gaming", "perf_overlay")
-    _perf_overlay_enabled = DelegateAttr("gaming", "perf_overlay_enabled")
     _gamer_isolated = DelegateAttr("gaming", "gamer_isolated")
     _last_batteries = DelegateAttr("gaming", "last_batteries")
     _pending_phase_toast = DelegateAttr("gaming", "pending_phase_toast")
     _game_bar_widget = DelegateAttr("gaming", "game_bar_widget")
-    _vram_alert_widget = DelegateAttr("gaming", "vram_alert_widget")
     _pixel_shift_timer = DelegateAttr("gaming", "pixel_shift_timer")
-    _vram_alert_timer = DelegateAttr("gaming", "vram_alert_timer")
     _toast_phase_timer = DelegateAttr("gaming", "toast_phase_timer")
 
     # Atributos, timers e hilos delegados 1:1 a ContextualActionsController (compatibilidad Facade)
@@ -308,7 +304,7 @@ class IslandWindow(QWidget):
         self._last_wheel_mono = 0.0
 
         # Estado visual compartido
-        self._state = "compact"  # "compact" | "toast" | "expanded" | "quick_ask" | "orb" | "fullscreen_micro" | "game_bar" | "vram_alert"
+        self._state = "compact"  # "compact" | "toast" | "expanded" | "quick_ask" | "orb" | "fullscreen_micro" | "game_bar"
         self._glass = LiquidGlassRenderer()
         self._outside_ticks = 0
 
@@ -380,6 +376,7 @@ class IslandWindow(QWidget):
         self.pomodoro = PomodoroService(storage, self)
         self.gemini = GeminiService(storage, self)
         self.converter = SmartConverterService(storage, self)
+        self.local_search = LocalFileSearchService(parent=self)
         self.shelf_ocr = ShelfOcrService(self)
         self.notifications = NotificationService(storage, self)
         self._last_listener_status = (
@@ -398,7 +395,7 @@ class IslandWindow(QWidget):
                     self._gamer_isolated
                     or self._gaming_mode_active
                     or self._paused_for_game
-                    or self._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast")
+                    or self._state in ("expanded", "quick_ask", "game_bar", "toast")
                 ),
             },
             foreground_monitor=self.sys_monitor,
@@ -413,7 +410,6 @@ class IslandWindow(QWidget):
         self.game_tracker = GameTracker(parent=self)
         self.gamepad_monitor = GamepadMonitor(parent=self)
         self.gamepad_monitor.set_haptics_enabled(self._gamepad_haptics)
-        self.vram_guard = VramGuard(parent=self)
         self.display_audio = DisplayAudioManager(parent=self)
         if self._modules.get("monitors", True):
             QTimer.singleShot(1500, self.display_audio.refresh_baseline)
@@ -547,12 +543,6 @@ class IslandWindow(QWidget):
     def _destroy_game_bar_widget(self) -> None:
         self.gaming.destroy_game_bar_widget()
 
-    def _ensure_vram_alert_widget(self):
-        return self.gaming.ensure_vram_alert_widget()
-
-    def _destroy_vram_alert_widget(self) -> None:
-        self.gaming.destroy_vram_alert_widget()
-
     def _destroy_quick_ask_widget(self, force: bool = False) -> None:
         self.hub_factory.destroy_quick_ask_widget(force=force)
 
@@ -632,6 +622,7 @@ class IslandWindow(QWidget):
         self.media.artwork_changed.connect(self._on_media_art)
         self.media.position_tick.connect(self._on_media_position)
         self.media.track_changed.connect(self._on_track_changed)
+        self.media.sessions_changed.connect(self.media_aura.on_media_sessions_changed)
 
         self.lyrics.lyrics_ready.connect(self._on_lyrics_ready)
         self.weather.weather_updated.connect(self._on_weather_updated)
@@ -657,6 +648,7 @@ class IslandWindow(QWidget):
 
         self.pomodoro.tick.connect(self._on_pomodoro_tick)
         self.pomodoro.session_completed.connect(self._on_pomodoro_completed)
+        self.pomodoro.linked_task_completed.connect(self._on_pomodoro_task_completed)
 
         self.shelf_ocr.shelf_changed.connect(self._on_shelf_changed)
         self.shelf_ocr.zip_created.connect(self._on_shelf_zip_created)
@@ -692,8 +684,6 @@ class IslandWindow(QWidget):
         self.gamepad_monitor.batteries_updated.connect(self._on_batteries_updated)
         self.gamepad_monitor.controller_event.connect(self._on_controller_event)
         self.gamepad_monitor.bluetooth_device_changed.connect(self._on_bluetooth_device_changed)
-        self.vram_guard.resource_alert.connect(self._on_resource_alert)
-        self.vram_guard.metrics_updated.connect(self._on_vram_metrics_updated)
         self.display_audio.profile_switched.connect(self._on_display_profile_switched)
         self.display_audio.profiles_changed.connect(self._on_display_profiles_changed)
 
@@ -710,7 +700,6 @@ class IslandWindow(QWidget):
         if self._modules.get("gaming_hub", True):
             self.game_tracker.start()
             self.gamepad_monitor.start()
-            self.vram_guard.set_idle_watch(True)
 
         self._refresh_todos_widgets()
         self._on_clipboard_changed()
@@ -775,7 +764,6 @@ class IslandWindow(QWidget):
         self.app_launch.cancel(restore_compact=False)
         self._toast_timer.stop()
         self._toast_banner_timer.stop()
-        self._vram_alert_timer.stop()
         self._stop_active_fade()
         self._compact_resizing = False
         self._collapse_snapshot = None
@@ -910,7 +898,6 @@ class IslandWindow(QWidget):
         if self._state in ("compact", "orb", "fullscreen_micro") and self._morph_anim.state() != QVariantAnimation.State.Running:
             self._destroy_quick_ask_widget()
             self._destroy_game_bar_widget()
-            self._destroy_vram_alert_widget()
             self._release_idle_secondary_tabs()
             QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             self.telemetry.trim_memory()
@@ -1011,6 +998,18 @@ class IslandWindow(QWidget):
 
     def _adjust_lyrics_offset(self, delta_ms: int) -> None:
         self.media_aura.adjust_lyrics_offset(delta_ms)
+
+    def _reset_lyrics_offset(self) -> None:
+        self.media_aura.reset_lyrics_offset()
+
+    def _refetch_current_lyrics(self) -> None:
+        self.media_aura.refetch_current_lyrics()
+
+    def _on_copy_lyrics(self, text: str) -> None:
+        self.media_aura.on_copy_lyrics(text)
+
+    def _select_media_session(self, aumid: str) -> None:
+        self.media.select_session(aumid)
 
     def _import_lrc_for_current(self, path: str) -> None:
         self.media_aura.import_lrc_for_current(path)
@@ -1163,10 +1162,7 @@ class IslandWindow(QWidget):
         tab = self._ensure_tab("gemini")
         if item.get("item_type") == "image":
             img_path = str(item.get("image_path") or "")
-            if img_path and Path(img_path).exists():
-                tab._attached_image_path = img_path
-                tab.attach_lbl.setText(f"Adjunto: {Path(img_path).name}")
-                tab.attach_lbl.setVisible(True)
+            if img_path and tab.set_attached_image(img_path):
                 tab.prompt_in.setFocus()
         else:
             txt = str(item.get("content_text") or "").strip()
@@ -1257,6 +1253,27 @@ class IslandWindow(QWidget):
         title = "¡Enfoque completado!" if completed_mode == "focus" else "¡Descanso terminado!"
         self.show_toast(title, f"Sesiones completadas hoy: {sessions_today}")
 
+    def _on_pomodoro_task_completed(self, _todo_id: int, title: str) -> None:
+        if self._hub_container is not None and self.todos_tab is not None:
+            self.todos_tab.refresh()
+        self._refresh_todos_widgets()
+        self.show_toast("Tarea completada", title, duration_ms=3000)
+
+    def focus_todo_in_pomodoro(self, todo_id: int, title: str) -> None:
+        if not self._modules.get("pomodoro", True):
+            self.show_toast("Pomodoro desactivado", "Actívalo en Configuración → Módulos")
+            return
+        if not self.pomodoro.is_running:
+            self.pomodoro.set_mode("focus")
+        self.pomodoro.set_linked_task(title, todo_id)
+        self.switch_tab("pomodoro")
+        if self.pomodoro_tab is not None:
+            self.pomodoro_tab.refresh_tasks()
+            self.pomodoro_tab.select_task(todo_id, title)
+        if not self.pomodoro.is_running:
+            self.pomodoro.start()
+        self.show_toast("Enfoque en Pomodoro", title, duration_ms=2600)
+
     # ── Temas, Fuente, Nieve, Audio-Waves, Modos Completo/Minimal/Bolita ─────
     def set_theme(self, theme_id: str) -> None:
         canon = normalize_theme_id(theme_id)
@@ -1282,7 +1299,7 @@ class IslandWindow(QWidget):
         self.storage.set_setting("font_scale_key", scale_key)
         self._apply_theme_everywhere()
         self._position_window_for_state(self._state, snap_rect=True)
-        if self._state in ("expanded", "quick_ask", "game_bar", "vram_alert"):
+        if self._state in ("expanded", "quick_ask", "game_bar"):
             self._position_child_widget(self._active_hub_widget(), self._current_rect)
         self._refresh_compact_geometry()
         self.update()
@@ -1500,13 +1517,11 @@ class IslandWindow(QWidget):
             if enabled:
                 self.game_tracker.start()
                 self.gamepad_monitor.start()
-                self.vram_guard.set_idle_watch(True)
             else:
                 self.game_tracker.stop()
                 self.gamepad_monitor.stop()
-                self.vram_guard.stop()
                 self._gamer_hub_mode = False
-                if self._state in ("game_bar", "vram_alert"):
+                if self._state == "game_bar":
                     self.collapse()
         elif module_id == "monitors":
             if enabled:
@@ -1520,11 +1535,15 @@ class IslandWindow(QWidget):
                 try:
                     if module_id == "weather":
                         self.weather.search_results_ready.disconnect(tab.show_search_results)
+                        if hasattr(tab, "cleanup"):
+                            tab.cleanup()
                     elif module_id == "gemini":
                         self.gemini.response_ready.disconnect(tab.on_response)
                         self.gemini.stream_chunk.disconnect(tab.on_stream_chunk)
                         self.gemini.error_occurred.disconnect(tab.on_error)
                         self.gemini.model_changed.disconnect(tab._on_model_synced)
+                        if hasattr(tab, "cleanup"):
+                            tab.cleanup()
                     elif module_id == "shelf":
                         self.shelf_ocr.shelf_changed.disconnect(tab.refresh)
                 except (RuntimeError, TypeError):
@@ -1629,7 +1648,7 @@ class IslandWindow(QWidget):
         self._is_notch_mode = bool(notch)
         self.storage.set_setting("notch_mode", self._is_notch_mode)
         self._position_window_for_state(self._state, snap_rect=True)
-        if self._state in ("expanded", "quick_ask", "game_bar", "vram_alert"):
+        if self._state in ("expanded", "quick_ask", "game_bar"):
             self._position_child_widget(self._active_hub_widget(), self._current_rect)
         self.update()
 
@@ -1764,15 +1783,11 @@ class IslandWindow(QWidget):
 
         if self._quick_ask_widget is not None:
             self._quick_ask_widget.apply_theme(eff, self._font_scale)
-        if self._game_bar_widget is not None or self._vram_alert_widget is not None:
+        if self._game_bar_widget is not None:
             oled_t = self._oled_gaming_theme()
             oled_qss = build_stylesheet(oled_t, self._font_scale)
-            if self._game_bar_widget is not None:
-                self._game_bar_widget.setStyleSheet(oled_qss)
-                self._game_bar_widget.apply_theme(oled_t)
-            if self._vram_alert_widget is not None:
-                self._vram_alert_widget.setStyleSheet(oled_qss)
-                self._vram_alert_widget.apply_theme(oled_t)
+            self._game_bar_widget.setStyleSheet(oled_qss)
+            self._game_bar_widget.apply_theme(oled_t)
         if self._settings_window is not None:
             self._settings_window.apply_theme(eff, self._theme_id, self._font_scale)
         self.theme_changed.emit(eff)
@@ -2025,7 +2040,7 @@ class IslandWindow(QWidget):
     def _on_compact_pulse(self) -> None:
         self.media_aura.on_compact_pulse()
 
-    # ── Gaming OLED, Game Bar y VRAM Guard (delegados a GamingController) ───
+    # ── Gaming OLED y Game Bar (delegados a GamingController) ──────────────
     def _animate_window_opacity(self, target_opacity: float) -> None:
         self.gaming.animate_window_opacity(target_opacity)
 
@@ -2040,9 +2055,6 @@ class IslandWindow(QWidget):
 
     def _sync_gamer_isolation(self, force_trim: bool = False, defer_trim: bool = False) -> None:
         self.gaming.sync_gamer_isolation(force_trim=force_trim, defer_trim=defer_trim)
-
-    def toggle_perf_overlay(self) -> None:
-        self.gaming.toggle_perf_overlay()
 
     def _on_otp_detected(self, code: str, app_label: str, _target_hwnd: int = 0) -> None:
         self.otp.on_otp_detected(code, app_label, _target_hwnd)
@@ -2110,20 +2122,8 @@ class IslandWindow(QWidget):
     def _on_display_profile_switched(self, ok: bool, info: str) -> None:
         self.gaming.on_display_profile_switched(ok, info)
 
-    def _on_vram_metrics_updated(self, metrics: dict) -> None:
-        self.gaming.on_vram_metrics_updated(metrics)
-
     def _on_open_playnite(self) -> None:
         self.gaming.on_open_playnite()
-
-    def _on_resource_alert(self, payload: dict) -> None:
-        self.gaming.on_resource_alert(payload)
-
-    def _close_alert_bottleneck_process(self) -> None:
-        self.gaming.close_alert_bottleneck_process()
-
-    def _dismiss_vram_alert(self) -> None:
-        self.gaming.dismiss_vram_alert()
 
     def _trigger_click_pulse(self) -> None:
         self._click_pulse_anim.stop()
@@ -2165,7 +2165,7 @@ class IslandWindow(QWidget):
         super().wheelEvent(event)
 
     def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key.Key_Escape and self._state in ("expanded", "quick_ask", "game_bar", "vram_alert"):
+        if event.key() == Qt.Key.Key_Escape and self._state in ("expanded", "quick_ask", "game_bar"):
             self.collapse()
             return
         if (
@@ -2529,12 +2529,12 @@ class IslandWindow(QWidget):
         _safe_call("weather.shutdown", self.weather.shutdown)
         _safe_call("lyrics.shutdown", self.lyrics.shutdown)
         _safe_call("converter.shutdown", self.converter.shutdown)
+        _safe_call("local_search.shutdown", self.local_search.shutdown)
         _safe_call("gemini.shutdown", self.gemini.shutdown)
         _safe_call("updater_ctrl.shutdown", self.updater_ctrl.shutdown)
         _safe_call("updater.shutdown", self.updater.shutdown)
         _safe_call("game_tracker.stop", self.game_tracker.stop)
         _safe_call("gamepad_monitor.stop", self.gamepad_monitor.stop)
-        _safe_call("vram_guard.stop", self.vram_guard.stop)
         _safe_call("display_audio.stop", lambda: self.display_audio.stop(cancel_watcher=True))
         _safe_call("sys_monitor.stop", self.sys_monitor.stop)
         _safe_call("download_monitor.stop", self.download_monitor.stop)

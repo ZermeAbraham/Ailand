@@ -526,6 +526,62 @@ class StorageManager:
             cur = self._conn.execute("DELETE FROM todos WHERE completed = 1")
             return cur.rowcount
 
+    def get_todo(self, todo_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                "SELECT * FROM todos WHERE id = ?", (todo_id,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def update_todo(self, todo_id: int, title: str, priority: str = "media") -> bool:
+        clean = (title or "").strip()
+        if not clean:
+            return False
+        prio = priority if priority in ("alta", "media", "baja") else "media"
+        with self._transaction():
+            cur = self._conn.execute(
+                "UPDATE todos SET title = ?, priority = ? WHERE id = ?",
+                (clean, prio, todo_id),
+            )
+            return cur.rowcount > 0
+
+    def set_todo_completed(self, todo_id: int, completed: bool) -> bool:
+        new_val = 1 if completed else 0
+        comp_at = _now_iso() if new_val else None
+        with self._transaction():
+            cur = self._conn.execute(
+                "UPDATE todos SET completed = ?, completed_at = ? WHERE id = ?",
+                (new_val, comp_at, todo_id),
+            )
+            return cur.rowcount > 0
+
+    def restore_todos(self, items: list[dict[str, Any]]) -> int:
+        if not items:
+            return 0
+        restored = 0
+        with self._transaction():
+            for item in items:
+                clean = str(item.get("title") or "").strip()
+                if not clean:
+                    continue
+                prio_raw = str(item.get("priority") or "media")
+                prio = prio_raw if prio_raw in ("alta", "media", "baja") else "media"
+                completed = 1 if item.get("completed") else 0
+                created_at = str(item.get("created_at") or _now_iso())
+                completed_at = item.get("completed_at")
+                if completed and not completed_at:
+                    completed_at = _now_iso()
+                elif not completed:
+                    completed_at = None
+                self._conn.execute(
+                    "INSERT INTO todos(title, priority, completed, created_at, completed_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (clean, prio, completed, created_at, completed_at),
+                )
+                restored += 1
+        return restored
+
     def todo_counts(self) -> tuple[int, int]:
         with self._lock:
             self._ensure_open()

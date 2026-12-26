@@ -204,11 +204,10 @@ class ContextualActionsController(QObject):
             "gamepad",
             "gamer",
             "display",
-            "vram",
             "discord",
         ):
             return
-        if (w._paused_for_game and cat != "discord") or w._state in ("game_bar", "vram_alert"):
+        if (w._paused_for_game and cat != "discord") or w._state == "game_bar":
             return
         if w._paused_for_game and not has_acts and not w.isVisible():
             return

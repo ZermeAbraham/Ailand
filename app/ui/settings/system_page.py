@@ -47,7 +47,6 @@ class SystemPage(SettingsPageBase):
             ("Consulta rápida Gemini / Conversor", "Ctrl + Alt + Espacio"),
             ("Alternar interfaz Completa / Minimalista", "Ctrl + Alt + V"),
             ("Modo Bolita (vinilo compacto)", "Ctrl + Alt + S"),
-            ("Overlay de rendimiento (anti-Adrenalin)", "Ctrl + Alt + O"),
             ("Capturar región de pantalla", "Alt + Shift + S"),
             ("Perfiles de pantalla guardados (1..5)", "Ctrl + Alt + Shift + 1..5"),
             ("Alternar HDR en monitores activos", "Ctrl + Alt + Shift + H"),

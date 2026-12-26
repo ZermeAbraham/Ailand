@@ -20,8 +20,6 @@ from app.ui.gamer_hub import (
     DisplayPage,
     GamesPage,
     MediaPage,
-    PerfPage,
-    ResourceAlertWidget as ResourceAlertWidget,
     _apply_cached_icon,
     _apply_cached_style,
     _round_cover as _round_cover,
@@ -33,7 +31,7 @@ from app.ui.motion import SlidingNavCapsule
 class GamerHubWidget(QWidget):
     """Dashboard Modo Gamer (740x348) OLED Obsidian Minimal con navegación L1/R1 (LB/RB) y D-Pad."""
 
-    TABS_ORDER: tuple[str, ...] = ("perf", "games", "display", "devices", "media", "discord")
+    TABS_ORDER: tuple[str, ...] = ("games", "display", "devices", "media", "discord")
 
     def __init__(
         self,
@@ -47,7 +45,6 @@ class GamerHubWidget(QWidget):
         on_focus_media_app: Optional[Callable[[], None]] = None,
         on_open_desktop_hub: Optional[Callable[[], None]] = None,
         on_launch_game: Optional[Callable[[object], None]] = None,
-        on_toggle_perf_overlay: Optional[Callable[[], None]] = None,
         on_toggle_hdr: Optional[Callable[[Optional[int]], None]] = None,
         on_quick_capture_profile: Optional[Callable[[], None]] = None,
         on_open_display_settings: Optional[Callable[[], None]] = None,
@@ -64,7 +61,7 @@ class GamerHubWidget(QWidget):
         self._on_focus_media_app = on_focus_media_app
         self._on_discord_refresh = on_discord_refresh
         self._theme: Optional[ThemeSpec] = None
-        self._current_tab = "perf"
+        self._current_tab = "games"
         self._focus_idx = 0
         self._game_name = ""
         self._last_wheel_mono = 0.0
@@ -97,7 +94,6 @@ class GamerHubWidget(QWidget):
         tc_lay.setContentsMargins(0, 0, 0, 0)
         tc_lay.setSpacing(2)
         for tid, label in (
-            ("perf", "Rendimiento"),
             ("games", "Juegos"),
             ("display", "Pantallas"),
             ("devices", "Dispositivos"),
@@ -113,7 +109,7 @@ class GamerHubWidget(QWidget):
             btn.clicked.connect(lambda _=False, t=tid: self.switch_tab(t))
             self._tab_buttons[tid] = btn
             tc_lay.addWidget(btn)
-        self.tab_capsule.set_active_button(self._tab_buttons["perf"], animate=False)
+        self.tab_capsule.set_active_button(self._tab_buttons["games"], animate=False)
         hdr.addWidget(self.tab_capsule)
 
         self.rb_cap = QLabel("RB", self)
@@ -162,8 +158,11 @@ class GamerHubWidget(QWidget):
 
         vol_cb = on_volume_action or (lambda _a: None)
         self.stack = QStackedWidget(self)
-        self.perf_page = PerfPage(on_open_playnite=on_open_playnite, on_toggle_perf_overlay=on_toggle_perf_overlay, parent=self.stack)
-        self.games_page = GamesPage(on_launch_game=on_launch_game, parent=self.stack)
+        self.games_page = GamesPage(
+            on_launch_game=on_launch_game,
+            on_open_playnite=on_open_playnite,
+            parent=self.stack,
+        )
         self.display_page = DisplayPage(
             on_select_profile=on_select_profile, on_volume_action=vol_cb, on_toggle_hdr=on_toggle_hdr,
             on_quick_capture_profile=on_quick_capture_profile, on_open_display_settings=on_open_display_settings,
@@ -183,7 +182,7 @@ class GamerHubWidget(QWidget):
             on_open_discord_settings=on_open_discord_settings, parent=self.stack,
         )
         self._pages = {
-            "perf": self.perf_page, "games": self.games_page, "display": self.display_page,
+            "games": self.games_page, "display": self.display_page,
             "devices": self.devices_page, "media": self.media_page, "discord": self.discord_page,
         }
         self._tab_indices = {tid: self.stack.addWidget(page) for tid, page in self._pages.items()}
@@ -200,7 +199,7 @@ class GamerHubWidget(QWidget):
         foot.addWidget(self.gamer_badge)
         root.addLayout(foot)
 
-        self.switch_tab("perf")
+        self.switch_tab("games")
 
     def __getattr__(self, name: str):
         if name.startswith("__") and name.endswith("__"):
@@ -260,10 +259,6 @@ class GamerHubWidget(QWidget):
         idx = self.TABS_ORDER.index(self._current_tab) if self._current_tab in self.TABS_ORDER else 0
         self.switch_tab(self.TABS_ORDER[(idx + delta) % len(self.TABS_ORDER)])
 
-    def set_perf_overlay_active(self, active: bool) -> None:
-        self.perf_page.set_perf_overlay_active(active)
-        self._refresh_focus_styles()
-
     def set_game_context(self, active: bool, game_name: str = "") -> None:
         self._game_name = (game_name or "").strip() if active else ""
         self.clock_lbl.setText(datetime.now().strftime("%H:%M"))
@@ -283,12 +278,6 @@ class GamerHubWidget(QWidget):
 
     def set_status_text(self, text: str) -> None:
         self.display_page.set_status_text(text)
-
-    def update_metrics(self, m: dict) -> None:
-        if not isinstance(m, dict):
-            return
-        self.clock_lbl.setText(datetime.now().strftime("%H:%M"))
-        self.perf_page.update_metrics(m)
 
     def update_media(self, snap: MediaSnapshot, artwork: Optional[QImage], theme: ThemeSpec) -> None:
         self._theme = theme
@@ -381,9 +370,6 @@ class GamerHubWidget(QWidget):
             if abs(axis) >= 0.25:
                 bar = self.games_page.games_scroll.horizontalScrollBar()
                 bar.setValue(bar.value() + int(round(axis * 36)))
-        elif self._current_tab == "perf" and abs(dy) >= 0.25:
-            bar = self.perf_page.perf_scroll.verticalScrollBar()
-            bar.setValue(bar.value() + int(round(dy * 32)))
         elif self._current_tab == "devices" and abs(dy) >= 0.25:
             step = int(round(dy * 28))
             for sc in (self.devices_page._ctrl_scroll, self.devices_page._bt_scroll):
@@ -419,11 +405,11 @@ class GamerHubWidget(QWidget):
         play_ico_name = "pause" if self.media_page._is_playing else "play"
         pill_btns = (
             self.devices_page.btn_dev_desktop, self.devices_page.btn_dev_close,
-            self.perf_page.btn_perf_overlay, self.perf_page.btn_playnite,
+            self.games_page.btn_playnite,
             self.media_page.btn_m_vol_down, self.media_page.btn_m_mute,
             self.media_page.btn_m_vol_up, self.media_page.btn_m_open_app,
         )
-        pad_btns = (self.perf_page.btn_perf_overlay, self.perf_page.btn_playnite, self.devices_page.btn_dev_close)
+        pad_btns = (self.games_page.btn_playnite, self.devices_page.btn_dev_close)
 
         for idx, (btn, _) in enumerate(self._nav_entries):
             focused = idx == self._focus_idx
@@ -466,10 +452,9 @@ class GamerHubWidget(QWidget):
                 _apply_cached_icon(btn, (ico_key, 15, fg), ico_key, 15, fg)
                 continue
 
-            is_overlay_on = btn is self.perf_page.btn_perf_overlay and btn.isChecked()
             rad = 14 if btn in pill_btns else 10
             pad = "0px 14px" if btn in pad_btns else "0px 10px"
-            highlighted = bool(focused or is_active_prof or is_hdr_on or is_overlay_on)
+            highlighted = bool(focused or is_active_prof or is_hdr_on)
             _apply_cached_style(
                 btn,
                 ("action", highlighted, rad, pad),

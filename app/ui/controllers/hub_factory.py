@@ -172,9 +172,20 @@ class HubFactory:
             on_toggle_lyrics=w.set_show_lyrics,
             show_lyrics=w._show_lyrics,
             on_focus_media_app=w.focus_media_app,
+            on_refetch_lyrics=w._refetch_current_lyrics,
+            on_reset_offset=w._reset_lyrics_offset,
+            on_copy_lyrics=w._on_copy_lyrics,
+            on_select_session=w._select_media_session,
             parent=w.stack,
         )
-        w.todos_tab = TodosTab(w.storage, on_changed=w._refresh_todos_widgets, parent=w.stack)
+        w.music_tab.set_available_sessions(w.media.available_sessions)
+        w.todos_tab = TodosTab(
+            w.storage,
+            on_changed=w._refresh_todos_widgets,
+            on_focus_pomodoro=w.focus_todo_in_pomodoro,
+            defer_initial_refresh=True,
+            parent=w.stack,
+        )
         w.pomodoro_tab = PomodoroTab(w.pomodoro, w.storage, parent=w.stack)
 
         w._tabs.clear()
@@ -218,11 +229,15 @@ class HubFactory:
             try:
                 if tid == "weather":
                     w.weather.search_results_ready.disconnect(tab.show_search_results)
+                    if hasattr(tab, "cleanup"):
+                        tab.cleanup()
                 elif tid == "gemini":
                     w.gemini.response_ready.disconnect(tab.on_response)
                     w.gemini.stream_chunk.disconnect(tab.on_stream_chunk)
                     w.gemini.error_occurred.disconnect(tab.on_error)
                     w.gemini.model_changed.disconnect(tab._on_model_synced)
+                    if hasattr(tab, "cleanup"):
+                        tab.cleanup()
                 elif tid == "shelf":
                     w.shelf_ocr.shelf_changed.disconnect(tab.refresh)
                 elif tid == "clipboard":
@@ -239,8 +254,12 @@ class HubFactory:
                 pass
         if w.home_tab is not None and hasattr(w.home_tab, "cleanup"):
             w.home_tab.cleanup()
+        if w.music_tab is not None and hasattr(w.music_tab, "cleanup"):
+            w.music_tab.cleanup()
         if w.pomodoro_tab is not None and hasattr(w.pomodoro_tab, "cleanup"):
             w.pomodoro_tab.cleanup()
+        if w.todos_tab is not None and hasattr(w.todos_tab, "cleanup"):
+            w.todos_tab.cleanup()
         w._hub_container.setParent(None)
         w._hub_container.deleteLater()
         w._hub_container = None
@@ -332,6 +351,7 @@ class HubFactory:
             on_toast=w.show_toast,
             gemini_enabled=w._modules["gemini"],
             on_open_settings=w._open_integrations_in_settings,
+            local_search=w.local_search,
             parent=w._pill_clip_host,
         )
         w._quick_ask_widget.hide()
@@ -368,11 +388,15 @@ class HubFactory:
             try:
                 if tid == "weather":
                     w.weather.search_results_ready.disconnect(tab.show_search_results)
+                    if hasattr(tab, "cleanup"):
+                        tab.cleanup()
                 elif tid == "gemini":
                     w.gemini.response_ready.disconnect(tab.on_response)
                     w.gemini.stream_chunk.disconnect(tab.on_stream_chunk)
                     w.gemini.error_occurred.disconnect(tab.on_error)
                     w.gemini.model_changed.disconnect(tab._on_model_synced)
+                    if hasattr(tab, "cleanup"):
+                        tab.cleanup()
                 elif tid == "shelf":
                     w.shelf_ocr.shelf_changed.disconnect(tab.refresh)
                 elif tid == "clipboard":
@@ -401,6 +425,7 @@ class HubFactory:
         w.home_tab.update_position(snap.position_ms, snap.duration_ms)
         w.music_tab.update_position(snap.position_ms, snap.duration_ms)
         w.music_tab.set_lyrics_visible(w._show_lyrics)
+        w.music_tab.set_available_sessions(w.media.available_sessions)
         if w._active_lyrics:
             w.music_tab.update_lyrics_view(
                 w._active_lyrics,
@@ -434,8 +459,6 @@ class HubFactory:
             return w._quick_ask_widget
         if w._state == "game_bar":
             return w._game_bar_widget
-        if w._state == "vram_alert":
-            return w._vram_alert_widget
         return w._minimal_hub if w._ui_mode == "minimal" else w._hub_container
 
     def make_weather_tab(self) -> QWidget:

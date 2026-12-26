@@ -18,6 +18,8 @@ from app.storage import StorageManager
 
 log = logging.getLogger("ailand.weather")
 
+_MAX_RECENT_CITIES = 5
+
 _COUNTRY_DEFAULT_CITIES: dict[str, dict[str, Any]] = {
     "US": {"name": "New York", "region": "NY, United States", "latitude": 40.7128, "longitude": -74.0060},
     "GB": {"name": "London", "region": "England, United Kingdom", "latitude": 51.5074, "longitude": -0.1278},
@@ -73,6 +75,7 @@ class WeatherService(QObject):
     weather_updated = Signal(dict)
     search_results_ready = Signal(list)
     error_occurred = Signal(str)
+    unit_changed = Signal(str)  # "C" | "F"
 
     def __init__(self, storage: StorageManager, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -84,7 +87,109 @@ class WeatherService(QObject):
         self._current_weather: dict[str, Any] = {}
         cached = self.storage.get_weather_cache("current")
         if cached:
+            cached = dict(cached)
+            cached["unit"] = self.get_unit()
             self._current_weather = cached
+
+    @staticmethod
+    def convert_temp_c(temp_c: int | float, unit: str = "C") -> int:
+        u = "F" if str(unit or "C").upper() == "F" else "C"
+        val = float(temp_c)
+        if u == "F":
+            return int(round(val * 9.0 / 5.0 + 32.0))
+        return int(round(val))
+
+    @classmethod
+    def format_temp(
+        cls,
+        temp_c: int | float | None,
+        unit: str = "C",
+        with_unit: bool = True,
+    ) -> str:
+        u = "F" if str(unit or "C").upper() == "F" else "C"
+        suffix = f"°{u}" if with_unit else "°"
+        if temp_c is None:
+            return f"--{suffix}"
+        try:
+            num = cls.convert_temp_c(temp_c, u)
+        except (TypeError, ValueError):
+            return f"--{suffix}"
+        return f"{num}{suffix}"
+
+    def get_unit(self) -> str:
+        if self.storage.is_closed:
+            return "C"
+        raw = str(self.storage.get_setting("weather_unit", "C") or "C").strip().upper()
+        return "F" if raw == "F" else "C"
+
+    def set_unit(self, unit: str) -> str:
+        norm = "F" if str(unit or "C").strip().upper() == "F" else "C"
+        if not self.storage.is_closed:
+            self.storage.set_setting("weather_unit", norm)
+        with self._lock:
+            payload_copy = dict(self._current_weather) if self._current_weather else None
+            if payload_copy is not None:
+                payload_copy["unit"] = norm
+                self._current_weather = dict(payload_copy)
+        self._safe_emit(self.unit_changed, norm)
+        if payload_copy is not None:
+            self._safe_emit(self.weather_updated, payload_copy)
+        return norm
+
+    def get_recent_cities(self) -> list[dict[str, Any]]:
+        if self.storage.is_closed:
+            return []
+        raw = self.storage.get_setting("weather_recent_cities", [])
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name or "latitude" not in entry or "longitude" not in entry:
+                continue
+            try:
+                out.append(
+                    {
+                        "name": name,
+                        "region": str(entry.get("region") or "").strip(),
+                        "latitude": float(entry["latitude"]),
+                        "longitude": float(entry["longitude"]),
+                    }
+                )
+            except (TypeError, ValueError):
+                continue
+            if len(out) >= _MAX_RECENT_CITIES:
+                break
+        return out
+
+    def _record_recent_city(self, city: dict[str, Any]) -> None:
+        if self.storage.is_closed:
+            return
+        name = str(city.get("name") or "").strip()
+        if not name or "latitude" not in city or "longitude" not in city:
+            return
+        try:
+            lat = float(city["latitude"])
+            lon = float(city["longitude"])
+        except (TypeError, ValueError):
+            return
+        entry = {
+            "name": name,
+            "region": str(city.get("region") or "").strip(),
+            "latitude": lat,
+            "longitude": lon,
+        }
+        key = (name.lower(), round(lat, 2), round(lon, 2))
+        existing = self.get_recent_cities()
+        dedup = [
+            c
+            for c in existing
+            if (c["name"].lower(), round(c["latitude"], 2), round(c["longitude"], 2)) != key
+        ]
+        updated = [entry, *dedup][:_MAX_RECENT_CITIES]
+        self.storage.set_setting("weather_recent_cities", updated)
 
     @property
     def current_weather(self) -> dict[str, Any]:
@@ -126,6 +231,7 @@ class WeatherService(QObject):
         }
         if not self.storage.is_closed:
             self.storage.set_setting("weather_city", city)
+            self._record_recent_city(city)
         self.refresh()
 
     def search_cities(self, query: str) -> None:
@@ -194,6 +300,8 @@ class WeatherService(QObject):
                     return
             try:
                 self.storage.set_setting("weather_city", city)
+                if not self.get_recent_cities():
+                    self._record_recent_city(city)
             except Exception:
                 return
 
@@ -204,7 +312,7 @@ class WeatherService(QObject):
                     "latitude": city["latitude"],
                     "longitude": city["longitude"],
                     "current": "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m",
-                    "hourly": "temperature_2m,weather_code",
+                    "hourly": "temperature_2m,weather_code,is_day",
                     "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
                     "timezone": "auto",
                     "forecast_days": 6,
@@ -214,24 +322,35 @@ class WeatherService(QObject):
             )
             cur = raw.get("current", {})
             wmo = int(cur.get("weather_code", 0))
+            cur_is_day = bool(cur.get("is_day", 1))
 
-            # Próximas 8 horas desde la hora actual
+            # Próximas 8 horas alineadas con current.time de la ciudad devuelta por Open-Meteo
             hourly_list = []
-            h_times = raw.get("hourly", {}).get("time", [])
-            h_temps = raw.get("hourly", {}).get("temperature_2m", [])
-            h_codes = raw.get("hourly", {}).get("weather_code", [])
-            now_hour_prefix = datetime.now().strftime("%Y-%m-%dT%H")
+            hourly_raw = raw.get("hourly", {})
+            h_times = hourly_raw.get("time", [])
+            h_temps = hourly_raw.get("temperature_2m", [])
+            h_codes = hourly_raw.get("weather_code", [])
+            h_is_day = hourly_raw.get("is_day", [])
+
+            cur_time = str(cur.get("time") or "").strip()
+            if len(cur_time) >= 13 and "T" in cur_time:
+                now_hour_prefix = cur_time[:13]
+            else:
+                now_hour_prefix = datetime.now().strftime("%Y-%m-%dT%H")
+
             start_idx = 0
             for idx, t_str in enumerate(h_times):
                 if t_str[:13] >= now_hour_prefix:
                     start_idx = idx
                     break
             for idx in range(start_idx, min(start_idx + 8, len(h_times))):
+                hour_day = bool(h_is_day[idx]) if idx < len(h_is_day) else cur_is_day
                 hourly_list.append(
                     {
                         "hour": h_times[idx][11:16],
                         "temp": round(float(h_temps[idx])),
                         "code": int(h_codes[idx]),
+                        "is_day": hour_day,
                     }
                 )
 
@@ -266,11 +385,12 @@ class WeatherService(QObject):
                 "humidity": int(cur.get("relative_humidity_2m", 0)),
                 "wind_kmh": round(float(cur.get("wind_speed_10m", 0))),
                 "precipitation": float(cur.get("precipitation", 0.0)),
-                "is_day": bool(cur.get("is_day", 1)),
+                "is_day": cur_is_day,
                 "code": wmo,
                 "condition": wmo_to_spanish(wmo),
                 "hourly": hourly_list,
                 "daily": daily_list,
+                "unit": self.get_unit(),
                 "updated_str": datetime.now().strftime("%H:%M"),
                 "offline": False,
             }
@@ -292,6 +412,7 @@ class WeatherService(QObject):
                 cached_copy = dict(self._current_weather) if self._current_weather else None
             if cached_copy:
                 cached_copy["offline"] = True
+                cached_copy["unit"] = self.get_unit()
                 self._safe_emit(self.weather_updated, cached_copy)
             else:
                 self._safe_emit(self.error_occurred, "Sin conexión para consultar el clima")

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QFont,
+    QGuiApplication,
     QImage,
     QPainter,
     QPainterPath,
@@ -19,6 +22,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSlider,
     QVBoxLayout,
@@ -28,7 +32,7 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon
 from app.services.lyrics_service import LyricLine
 from app.services.media_service import MediaSnapshot
-from app.themes import ThemeSpec, accent_foreground_color, parse_css_color
+from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet, parse_css_color
 from app.ui.design_widgets import AuraCoverWidget, ElidedLabel
 
 
@@ -58,6 +62,9 @@ class SyncedLyricsWidget(QWidget):
     """Lienzo fluido QPainter para letras centradas con degradado vertical y halo sutil tras el verso activo."""
 
     seek_requested = Signal(int)
+    manual_scroll_changed = Signal(bool)
+
+    _MANUAL_SCROLL_PAUSE_MS = 4000
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -71,6 +78,7 @@ class SyncedLyricsWidget(QWidget):
         self._line_height = 42.0
         self._theme: Optional[ThemeSpec] = None
         self._aura_primary = QColor("#E0526D")
+        self._manual_scroll_until = 0.0
         self.setMinimumHeight(240)
         self.setMouseTracking(True)
 
@@ -78,6 +86,43 @@ class SyncedLyricsWidget(QWidget):
         self._scroll_anim.setDuration(240)
         self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._scroll_anim.valueChanged.connect(self._on_scroll_val)
+
+        self._manual_resume_timer = QTimer(self)
+        self._manual_resume_timer.setSingleShot(True)
+        self._manual_resume_timer.setInterval(self._MANUAL_SCROLL_PAUSE_MS)
+        self._manual_resume_timer.timeout.connect(self.resume_auto_scroll)
+
+    def is_manual_scroll_active(self) -> bool:
+        return time.monotonic() < self._manual_scroll_until
+
+    def resume_auto_scroll(self) -> None:
+        was_manual = self._manual_scroll_until > 0.0 or self._manual_resume_timer.isActive()
+        self._manual_resume_timer.stop()
+        self._manual_scroll_until = 0.0
+        if was_manual:
+            self.manual_scroll_changed.emit(False)
+        if self._lines and self._active_idx >= 0:
+            target = self._center_scroll_for_index(self._active_idx)
+            self._scroll_anim.stop()
+            self._scroll_anim.setStartValue(self._scroll_y)
+            self._scroll_anim.setEndValue(target)
+            self._scroll_anim.start()
+        else:
+            self.update()
+
+    def get_copyable_text(self, current_only: bool = False) -> str:
+        if current_only and self._lines and 0 <= self._active_idx < len(self._lines):
+            txt = self._lines[self._active_idx].text.strip()
+            return "" if txt == "♪" else txt
+        if self._lines:
+            return "\n".join(line.text for line in self._lines if line.text and line.text != "♪")
+        if self._plain_lines:
+            return "\n".join(self._plain_lines)
+        return ""
+
+    def cleanup(self) -> None:
+        self._manual_resume_timer.stop()
+        self._scroll_anim.stop()
 
     def _on_scroll_val(self, val: float) -> None:
         self._scroll_y = float(val)
@@ -102,6 +147,11 @@ class SyncedLyricsWidget(QWidget):
         self._status_msg = status_msg or "Sin letras sincronizadas para esta pista."
         self._active_idx = -1
         self._scroll_anim.stop()
+        was_manual = self._manual_scroll_until > 0.0 or self._manual_resume_timer.isActive()
+        self._manual_resume_timer.stop()
+        self._manual_scroll_until = 0.0
+        if was_manual:
+            self.manual_scroll_changed.emit(False)
 
         h = max(1.0, float(self.height()))
         lh = self._line_height
@@ -118,6 +168,9 @@ class SyncedLyricsWidget(QWidget):
         if idx == self._active_idx:
             return
         self._active_idx = idx
+        if self.is_manual_scroll_active():
+            self.update()
+            return
         if self._lines and idx >= 0:
             target = self._center_scroll_for_index(idx)
             self._scroll_anim.stop()
@@ -147,14 +200,21 @@ class SyncedLyricsWidget(QWidget):
         min_s = lh * 0.5 - h * 0.5
         max_s = max(min_s, (items_count - 1) * lh + lh * 0.5 - h * 0.5)
         delta = -event.angleDelta().y() * 0.45
+        was_manual = self.is_manual_scroll_active()
+        self._manual_scroll_until = time.monotonic() + (self._MANUAL_SCROLL_PAUSE_MS / 1000.0)
+        self._manual_resume_timer.start(self._MANUAL_SCROLL_PAUSE_MS)
+        if not was_manual:
+            self.manual_scroll_changed.emit(True)
         self._scroll_anim.stop()
         self._scroll_y = max(min_s, min(max_s, self._scroll_y + delta))
         self.update()
+        event.accept()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._lines:
             idx = int((event.position().y() + self._scroll_y) // self._line_height)
             if 0 <= idx < len(self._lines):
+                self.resume_auto_scroll()
                 self.seek_requested.emit(self._lines[idx].time_ms)
                 return
         super().mousePressEvent(event)
@@ -222,6 +282,18 @@ class SyncedLyricsWidget(QWidget):
                     col = QColor(text_primary)
                     col.setAlpha(int(col.alpha() * fade))
                     p.setPen(col)
+                    if p.fontMetrics().horizontalAdvance(line_txt) > max(20, int(row_rect.width() - 20)):
+                        f_wrap = QFont("Segoe UI Variable", 16)
+                        f_wrap.setPixelSize(16)
+                        f_wrap.setBold(True)
+                        p.setFont(f_wrap)
+                        p.drawText(
+                            row_rect.adjusted(6.0, -4.0, -6.0, 4.0),
+                            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                            line_txt,
+                        )
+                    else:
+                        p.drawText(row_rect, Qt.AlignmentFlag.AlignCenter, line_txt)
                 else:
                     f = QFont("Segoe UI Variable", 14 if (is_near or not self._lines) else 13)
                     f.setPixelSize(14 if (is_near or not self._lines) else 13)
@@ -229,11 +301,10 @@ class SyncedLyricsWidget(QWidget):
                     col = QColor(text_sec if (is_near or not self._lines) else text_muted)
                     col.setAlpha(int(col.alpha() * fade))
                     p.setPen(col)
-
-                elided = p.fontMetrics().elidedText(
-                    line_txt, Qt.TextElideMode.ElideRight, max(20, int(row_rect.width() - 20))
-                )
-                p.drawText(row_rect, Qt.AlignmentFlag.AlignCenter, elided)
+                    elided = p.fontMetrics().elidedText(
+                        line_txt, Qt.TextElideMode.ElideRight, max(20, int(row_rect.width() - 20))
+                    )
+                    p.drawText(row_rect, Qt.AlignmentFlag.AlignCenter, elided)
         finally:
             p.end()
 
@@ -274,16 +345,28 @@ class MusicTab(QWidget):
         on_toggle_lyrics: Callable[[bool], None],
         show_lyrics: bool = True,
         on_focus_media_app: Optional[Callable[[], None]] = None,
+        on_refetch_lyrics: Optional[Callable[[], None]] = None,
+        on_reset_offset: Optional[Callable[[], None]] = None,
+        on_copy_lyrics: Optional[Callable[[str], None]] = None,
+        on_select_session: Optional[Callable[[str], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.setAutoFillBackground(False)
         self.setObjectName("MusicTabRoot")
         self._on_seek = on_seek
+        self._on_offset_delta = on_offset_delta
         self._on_import_lrc = on_import_lrc
         self._on_dialog_state = on_dialog_state
         self._on_toggle_lyrics = on_toggle_lyrics
         self._on_focus_media_app = on_focus_media_app
+        self._on_refetch_lyrics = on_refetch_lyrics
+        self._on_reset_offset = on_reset_offset
+        self._on_copy_lyrics = on_copy_lyrics
+        self._on_select_session = on_select_session
+        self._available_sessions: list[dict] = []
+        self._source_app_text = "En espera"
+        self._offset_ms = 0
         self._duration_ms = 0
         self._seeking = False
         self._show_lyrics = bool(show_lyrics)
@@ -311,7 +394,7 @@ class MusicTab(QWidget):
         self.source_badge = QLabel("En espera")
         self.source_badge.setObjectName("Badge")
         self.source_badge.setStyleSheet("padding: 3px 10px; border-radius: 11px;")
-        if self._on_focus_media_app is not None:
+        if self._on_focus_media_app is not None or self._on_select_session is not None:
             self.source_badge.setCursor(Qt.CursorShape.PointingHandCursor)
             self.source_badge.setToolTip("Clic para enfocar app de música")
             self.source_badge.installEventFilter(self)
@@ -475,44 +558,92 @@ class MusicTab(QWidget):
         rl.setSpacing(6)
 
         l_hdr = QHBoxLayout()
+        l_hdr.setSpacing(5)
         l_title = QLabel("Letras")
         l_title.setObjectName("TitleMd")
         l_title.setStyleSheet("background: transparent; border: none;")
         self.lyrics_status_lbl = QLabel("Listo")
         self.lyrics_status_lbl.setObjectName("Muted")
         self.lyrics_status_lbl.setStyleSheet("background: transparent; border: none;")
+        self.btn_resume_scroll = QPushButton("Volver")
+        self.btn_resume_scroll.setObjectName("ChipBtn")
+        self.btn_resume_scroll.setFixedHeight(22)
+        self.btn_resume_scroll.setStyleSheet("padding: 1px 8px; border-radius: 11px; font-size: 11px;")
+        self.btn_resume_scroll.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_resume_scroll.setToolTip("Volver al verso activo")
+        self.btn_resume_scroll.setVisible(False)
+        self.btn_copy_lyrics = QPushButton()
+        self.btn_copy_lyrics.setObjectName("GhostBtn")
+        self.btn_copy_lyrics.setFixedSize(24, 24)
+        self.btn_copy_lyrics.setStyleSheet("border-radius: 12px; padding: 0px;")
+        self.btn_copy_lyrics.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy_lyrics.setToolTip("Copiar letra (Shift+clic: verso actual)")
+        self.btn_copy_lyrics.clicked.connect(self._copy_lyrics_clicked)
+        self.btn_refetch_lyrics = QPushButton()
+        self.btn_refetch_lyrics.setObjectName("GhostBtn")
+        self.btn_refetch_lyrics.setFixedSize(24, 24)
+        self.btn_refetch_lyrics.setStyleSheet("border-radius: 12px; padding: 0px;")
+        self.btn_refetch_lyrics.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refetch_lyrics.setToolTip("Rebuscar letra en LRCLIB")
+        self.btn_refetch_lyrics.clicked.connect(self._refetch_lyrics_clicked)
         l_hdr.addWidget(l_title)
+        l_hdr.addWidget(self.btn_resume_scroll)
         l_hdr.addStretch()
         l_hdr.addWidget(self.lyrics_status_lbl)
+        l_hdr.addWidget(self.btn_copy_lyrics)
+        l_hdr.addWidget(self.btn_refetch_lyrics)
         rl.addLayout(l_hdr)
 
         self.lyrics_widget = SyncedLyricsWidget()
         self.lyrics_widget.seek_requested.connect(on_seek)
+        self.lyrics_widget.manual_scroll_changed.connect(self.btn_resume_scroll.setVisible)
+        self.btn_resume_scroll.clicked.connect(self.lyrics_widget.resume_auto_scroll)
         rl.addWidget(self.lyrics_widget, 1)
 
         offset_row = QHBoxLayout()
-        offset_row.setSpacing(6)
+        offset_row.setSpacing(4)
         self.offset_lbl = QLabel("Sincronización: 0.0s")
         self.offset_lbl.setObjectName("Muted")
-        self.offset_lbl.setStyleSheet("background: transparent; border: none;")
+        self.offset_lbl.setStyleSheet("background: transparent; border: none; font-size: 11px;")
+        chip_qss = "padding: 2px 7px; border-radius: 11px; font-size: 11px;"
         btn_minus = QPushButton("-0.5s")
         btn_minus.setObjectName("ChipBtn")
-        btn_minus.setFixedHeight(24)
-        btn_minus.setStyleSheet("padding: 2px 10px; border-radius: 12px;")
+        btn_minus.setFixedHeight(23)
+        btn_minus.setStyleSheet(chip_qss)
         btn_minus.clicked.connect(lambda: on_offset_delta(-500))
+        btn_minus_fine = QPushButton("-0.1s")
+        btn_minus_fine.setObjectName("ChipBtn")
+        btn_minus_fine.setFixedHeight(23)
+        btn_minus_fine.setStyleSheet(chip_qss)
+        btn_minus_fine.clicked.connect(lambda: on_offset_delta(-100))
+        self.btn_offset_reset = QPushButton("0.0s")
+        self.btn_offset_reset.setObjectName("ChipBtn")
+        self.btn_offset_reset.setFixedHeight(23)
+        self.btn_offset_reset.setStyleSheet(chip_qss)
+        self.btn_offset_reset.setToolTip("Restablecer sincronización")
+        self.btn_offset_reset.setVisible(False)
+        self.btn_offset_reset.clicked.connect(self._reset_offset_clicked)
+        btn_plus_fine = QPushButton("+0.1s")
+        btn_plus_fine.setObjectName("ChipBtn")
+        btn_plus_fine.setFixedHeight(23)
+        btn_plus_fine.setStyleSheet(chip_qss)
+        btn_plus_fine.clicked.connect(lambda: on_offset_delta(100))
         btn_plus = QPushButton("+0.5s")
         btn_plus.setObjectName("ChipBtn")
-        btn_plus.setFixedHeight(24)
-        btn_plus.setStyleSheet("padding: 2px 10px; border-radius: 12px;")
+        btn_plus.setFixedHeight(23)
+        btn_plus.setStyleSheet(chip_qss)
         btn_plus.clicked.connect(lambda: on_offset_delta(500))
         btn_lrc = QPushButton("Cargar .lrc")
         btn_lrc.setObjectName("ChipBtn")
-        btn_lrc.setFixedHeight(24)
-        btn_lrc.setStyleSheet("padding: 2px 10px; border-radius: 12px;")
+        btn_lrc.setFixedHeight(23)
+        btn_lrc.setStyleSheet(chip_qss)
         btn_lrc.clicked.connect(self._pick_lrc_file)
         offset_row.addWidget(self.offset_lbl)
         offset_row.addStretch()
         offset_row.addWidget(btn_minus)
+        offset_row.addWidget(btn_minus_fine)
+        offset_row.addWidget(self.btn_offset_reset)
+        offset_row.addWidget(btn_plus_fine)
         offset_row.addWidget(btn_plus)
         offset_row.addWidget(btn_lrc)
         rl.addLayout(offset_row)
@@ -587,15 +718,89 @@ class MusicTab(QWidget):
             target = int((self.seek_slider.value() / 1000.0) * self._duration_ms)
             self._on_seek(target)
 
+    def _copy_lyrics_clicked(self) -> None:
+        current_only = bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        text = self.lyrics_widget.get_copyable_text(current_only=current_only)
+        if not text:
+            return
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        if self._on_copy_lyrics is not None:
+            self._on_copy_lyrics(text)
+
+    def _refetch_lyrics_clicked(self) -> None:
+        if self._on_refetch_lyrics is not None:
+            self._on_refetch_lyrics()
+
+    def _reset_offset_clicked(self) -> None:
+        if self._on_reset_offset is not None:
+            self._on_reset_offset()
+        elif self._offset_ms != 0:
+            self._on_offset_delta(-self._offset_ms)
+
+    def _refresh_source_badge(self) -> None:
+        has_multi = len(self._available_sessions) > 1 and self._on_select_session is not None
+        if has_multi:
+            self.source_badge.setText(f"{self._source_app_text} ▾")
+            self.source_badge.setToolTip("Clic para cambiar fuente de audio")
+        else:
+            self.source_badge.setText(self._source_app_text)
+            self.source_badge.setToolTip("Clic para enfocar app de música")
+
+    def set_available_sessions(self, sessions: list[dict]) -> None:
+        self._available_sessions = [dict(s) for s in sessions] if sessions else []
+        self._refresh_source_badge()
+
+    def _open_session_menu(self) -> None:
+        if self._on_select_session is None:
+            return
+        menu = QMenu(self)
+        if self._theme is not None:
+            menu.setStyleSheet(build_stylesheet(self._theme))
+        act_auto = QAction("Automática (Windows)", menu)
+        act_auto.setCheckable(True)
+        act_auto.setChecked(False)
+        act_auto.triggered.connect(lambda: self._on_select_session(""))
+        menu.addAction(act_auto)
+        menu.addSeparator()
+        for sess in self._available_sessions:
+            aumid = str(sess.get("aumid") or "")
+            label = str(sess.get("app_name") or aumid or "Reproductor")
+            if sess.get("is_playing"):
+                label = f"{label} ▶"
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(bool(sess.get("is_current")))
+            act.triggered.connect(lambda _=False, a=aumid: self._on_select_session(a))
+            menu.addAction(act)
+        if self._on_focus_media_app is not None:
+            menu.addSeparator()
+            act_open = QAction("Abrir reproductor actual", menu)
+            act_open.triggered.connect(self._on_focus_media_app)
+            menu.addAction(act_open)
+        self._on_dialog_state(True)
+        try:
+            pos = self.source_badge.mapToGlobal(self.source_badge.rect().bottomLeft())
+            menu.exec(pos)
+        finally:
+            self._on_dialog_state(False)
+
     def eventFilter(self, obj, event) -> bool:
         if (
-            self._on_focus_media_app is not None
-            and event.type() == QEvent.Type.MouseButtonPress
+            event.type() == QEvent.Type.MouseButtonPress
             and event.button() == Qt.MouseButton.LeftButton
-            and obj in (getattr(self, "cover_lbl", None), getattr(self, "source_badge", None))
         ):
-            self._on_focus_media_app()
-            return True
+            if obj is getattr(self, "source_badge", None):
+                if len(self._available_sessions) > 1 and self._on_select_session is not None:
+                    self._open_session_menu()
+                    return True
+                if self._on_focus_media_app is not None:
+                    self._on_focus_media_app()
+                    return True
+            elif obj is getattr(self, "cover_lbl", None) and self._on_focus_media_app is not None:
+                self._on_focus_media_app()
+                return True
         return super().eventFilter(obj, event)
 
     def apply_theme(self, theme: ThemeSpec) -> None:
@@ -611,6 +816,8 @@ class MusicTab(QWidget):
         self.btn_vol_mute.setIcon(get_icon("vol_mute", 14, fg_sec))
         self.btn_vol_up.setIcon(get_icon("vol_up", 14, fg_sec))
         self.btn_open_app.setIcon(get_icon("expand_out", 12, fg_main))
+        self.btn_copy_lyrics.setIcon(get_icon("copy", 13, fg_sec))
+        self.btn_refetch_lyrics.setIcon(get_icon("refresh", 13, fg_sec))
         lyr_col = btn_on_accent if self._show_lyrics else fg_main
         self.btn_lyrics_toggle.setIcon(get_icon("lyrics", 13, lyr_col))
 
@@ -630,8 +837,8 @@ class MusicTab(QWidget):
         self._raw_title = snap.title
         self.title_lbl.setText(snap.title)
         self.artist_lbl.setText(snap.artist or "Abre Spotify, YouTube o tu navegador")
-        src_text = "En espera" if snap.source == "none" else (snap.app_name or "Sistema")
-        self.source_badge.setText(src_text)
+        self._source_app_text = "En espera" if snap.source == "none" else (snap.app_name or "Sistema")
+        self._refresh_source_badge()
 
         btn_on_accent = accent_foreground_color(theme)
         self.btn_play.setIcon(get_icon("pause" if snap.is_playing else "play", 19, btn_on_accent))
@@ -659,9 +866,19 @@ class MusicTab(QWidget):
             val = int((pos_ms / dur_ms) * 1000)
             self.seek_slider.setValue(max(0, min(1000, val)))
 
+    def update_offset_display(self, offset_ms: int) -> None:
+        self._offset_ms = int(offset_ms)
+        self.offset_lbl.setText(f"Sincronización: {self._offset_ms / 1000.0:+.1f}s")
+        self.btn_offset_reset.setVisible(self._offset_ms != 0)
+
     def update_lyrics_view(
         self, lines: list[LyricLine], plain_lyrics: str, offset_ms: int, source_label: str
     ) -> None:
         self.lyrics_status_lbl.setText(source_label)
-        self.offset_lbl.setText(f"Sincronización: {offset_ms / 1000.0:+.1f}s")
+        self.update_offset_display(offset_ms)
         self.lyrics_widget.set_lyrics(lines, plain_lyrics, source_label)
+
+    def cleanup(self) -> None:
+        """Detiene animaciones y timers internos antes de destruir MusicTab."""
+        if hasattr(self, "lyrics_widget") and self.lyrics_widget is not None:
+            self.lyrics_widget.cleanup()

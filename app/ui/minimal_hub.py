@@ -30,6 +30,7 @@ from app.icons import draw_file_type_pixmap, draw_icon_pixmap, get_icon, wmo_to_
 from app.services.media_service import MediaSnapshot
 from app.services.pomodoro_service import PomodoroService
 from app.services.shelf_ocr_service import ShelfItem, ShelfOcrService
+from app.services.weather_service import WeatherService
 from app.storage import StorageManager
 from app.themes import (
     SEMANTIC_PROGRESS,
@@ -1520,7 +1521,8 @@ class MinimalHubWidget(QWidget):
             self.h_w_temp.setText("--°")
             self.i_w_temp.setText("--°")
             return
-        t_txt = f"{weather.get('temp', '--')}°"
+        unit = str(weather.get("unit") or "C").upper()
+        t_txt = WeatherService.format_temp(weather.get("temp"), unit, with_unit=False)
         self.h_w_temp.setText(t_txt)
         self.i_w_temp.setText(t_txt)
         ico = wmo_to_icon_name(int(weather.get("code", 0)), bool(weather.get("is_day", True)))

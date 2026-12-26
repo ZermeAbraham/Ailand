@@ -22,6 +22,7 @@ from PySide6.QtGui import (
 
 from app.icons import draw_icon_pixmap, wmo_to_icon_name
 from app.services.media_service import MediaSnapshot
+from app.services.weather_service import WeatherService
 from app.themes import ThemeSpec, parse_css_color
 from app.ui.controllers.island_layout import get_cached_font_metrics
 
@@ -800,7 +801,9 @@ def paint_compact_pill_content(
             right_w += 11.0
 
         if has_weather:
-            temp_str = f"{weather['temp']}°"
+            temp_str = WeatherService.format_temp(
+                weather.get("temp"), str(weather.get("unit") or "C"), with_unit=False
+            )
             tw = float(fm.horizontalAdvance(temp_str) + 2)
             icon_name = wmo_to_icon_name(int(weather.get("code", 0)), bool(weather.get("is_day", True)))
             icon_px = draw_icon_pixmap(icon_name, size=14, color=theme.text_primary)
@@ -881,7 +884,9 @@ def paint_compact_pill_content(
         right_w += 20.0
 
     if weather and "temp" in weather:
-        temp_str = f"{weather['temp']}°"
+        temp_str = WeatherService.format_temp(
+            weather.get("temp"), str(weather.get("unit") or "C"), with_unit=False
+        )
         f_w = QFont("Segoe UI", 12)
         f_w.setPixelSize(_fs(12, font_scale))
         f_w.setBold(True)

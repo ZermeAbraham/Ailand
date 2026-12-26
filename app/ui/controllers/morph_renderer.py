@@ -299,7 +299,6 @@ class MorphRenderer(QObject):
             w._minimal_hub,
             w._quick_ask_widget,
             w._game_bar_widget,
-            w._vram_alert_widget,
         ):
             if child is not None:
                 child.setVisible(False)
@@ -324,7 +323,7 @@ class MorphRenderer(QObject):
             is_notch_mode=w._is_notch_mode,
             font_scale=w._font_scale,
             compact_width=self.compact_pill_width() if state not in (
-                "expanded", "quick_ask", "game_bar", "vram_alert", "toast", "orb", "fullscreen_micro"
+                "expanded", "quick_ask", "game_bar", "toast", "orb", "fullscreen_micro"
             ) else 0,
             is_lyric_compact=self.is_lyric_compact_active(),
             has_active_download=bool(w._active_download is not None and w._active_download.active),
@@ -416,7 +415,6 @@ class MorphRenderer(QObject):
         if w._gamer_hub_mode and tab_id is None and w._state != "expanded":
             w.open_game_bar()
             return
-        w.vram_guard.set_live_hud(w._perf_overlay_enabled)
         if w._ui_mode == "full":
             created_full = w._hub_container is None
             w._ensure_full_hub()
@@ -437,8 +435,6 @@ class MorphRenderer(QObject):
             w._quick_ask_widget.setVisible(False)
         if w._game_bar_widget is not None:
             w._game_bar_widget.setVisible(False)
-        if w._vram_alert_widget is not None:
-            w._vram_alert_widget.setVisible(False)
 
         hwnd_rect, target_pill = self.window_geometry_for_state("expanded")
         start_rect = QRectF(self.current_rect)
@@ -480,8 +476,6 @@ class MorphRenderer(QObject):
         w._hover_timer.stop()
         w._leave_watch_timer.stop()
         w._telemetry_timer.stop()
-        w._vram_alert_timer.stop()
-        w.vram_guard.set_live_hud(w._perf_overlay_enabled)
         w.gamepad_monitor.set_navigation_mode(False)
 
         visible_w = next(
@@ -490,7 +484,6 @@ class MorphRenderer(QObject):
                 for child in (
                     w._quick_ask_widget,
                     w._game_bar_widget,
-                    w._vram_alert_widget,
                     w._minimal_hub,
                     w._hub_container,
                 )
@@ -550,7 +543,6 @@ class MorphRenderer(QObject):
                 for child in (
                     w._quick_ask_widget,
                     w._game_bar_widget,
-                    w._vram_alert_widget,
                     w._minimal_hub,
                     w._hub_container,
                 )
@@ -610,7 +602,6 @@ class MorphRenderer(QObject):
                 for child in (
                     w._quick_ask_widget,
                     w._game_bar_widget,
-                    w._vram_alert_widget,
                     w._minimal_hub,
                     w._hub_container,
                 )
@@ -642,7 +633,7 @@ class MorphRenderer(QObject):
         if (
             w._paused_for_game
             or w._gaming_mode_active
-            or w._state in ("game_bar", "vram_alert")
+            or w._state == "game_bar"
             or w._fullscreen_behavior == "off"
         ):
             return
@@ -716,9 +707,9 @@ class MorphRenderer(QObject):
         w = self._win
         if self.overlap_fade_started:
             return
-        if w._state not in ("expanded", "quick_ask", "game_bar", "vram_alert"):
+        if w._state not in ("expanded", "quick_ask", "game_bar"):
             return
-        if self.morph_kind not in ("expand", "quick_ask", "game_bar", "vram_alert", "mode_switch"):
+        if self.morph_kind not in ("expand", "quick_ask", "game_bar", "mode_switch"):
             return
         dur = max(1, self.morph_anim.duration())
         raw_t = (
@@ -801,12 +792,6 @@ class MorphRenderer(QObject):
             gb.setVisible(True)
             w._pill_clip_host.show()
             gb.setFocus()
-        elif w._state == "vram_alert":
-            va = w._ensure_vram_alert_widget()
-            self.position_child_widget(va, self.current_rect)
-            va.setGraphicsEffect(None)
-            va.setVisible(True)
-            w._pill_clip_host.show()
         elif w._state == "orb":
             w._pill_clip_host.hide()
             if finished_kind == "to_orb":
@@ -1296,12 +1281,12 @@ class MorphRenderer(QObject):
             radius = r_pill + (r_hub - r_pill) * t_prog
         elif is_animating and self.morph_kind == "collapse":
             radius = r_hub + (r_pill - r_hub) * t_prog
-        elif is_animating and self.morph_kind in ("quick_ask", "game_bar", "vram_alert"):
+        elif is_animating and self.morph_kind in ("quick_ask", "game_bar"):
             target_r = 24.0 if self.morph_kind == "quick_ask" else 20.0
             radius = r_pill + (target_r - r_pill) * t_prog
         elif is_animating and self.morph_kind == "mode_switch":
             radius = r_hub
-        elif w._state in ("game_bar", "vram_alert"):
+        elif w._state == "game_bar":
             radius = 20.0
         elif is_compact_like:
             radius = r_pill
@@ -1310,8 +1295,8 @@ class MorphRenderer(QObject):
 
         is_gaming_surface = bool(
             w._gaming_mode_active
-            or w._state in ("game_bar", "vram_alert")
-            or (is_animating and self.morph_kind in ("game_bar", "vram_alert"))
+            or w._state == "game_bar"
+            or (is_animating and self.morph_kind == "game_bar")
         )
         if is_gaming_surface:
             shell_theme = w._oled_gaming_theme()
@@ -1385,7 +1370,7 @@ class MorphRenderer(QObject):
                 )
             return
 
-        if is_animating and self.morph_kind in ("expand", "game_bar", "vram_alert", "quick_ask"):
+        if is_animating and self.morph_kind in ("expand", "game_bar", "quick_ask"):
             if t_prog < 0.32:
                 self.paint_compact_contents(
                     p,

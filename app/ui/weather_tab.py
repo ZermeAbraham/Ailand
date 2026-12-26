@@ -1,10 +1,10 @@
-"""Pestaña del Clima minimalista (OLED / Glass Adaptado) con búsqueda Open-Meteo, pronóstico por horas y 5 días."""
+"""Pestaña del Clima minimalista con búsqueda debounced, °C/°F, ciudades recientes e iconos día/noche."""
 
 from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -33,28 +33,42 @@ class WeatherTab(QWidget):
         self.weather = weather_service
         self._theme: Optional[ThemeSpec] = None
 
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(350)
+        self._search_timer.timeout.connect(self._do_search)
+
         root = QVBoxLayout(self)
         root.setContentsMargins(2, 2, 2, 2)
-        root.setSpacing(10)
+        root.setSpacing(8)
 
         search_bar = QFrame()
         search_bar.setObjectName("UnifiedInput")
         search_bar.setFixedHeight(40)
         search_row = QHBoxLayout(search_bar)
         search_row.setContentsMargins(12, 4, 6, 4)
-        search_row.setSpacing(8)
+        search_row.setSpacing(6)
 
         self.city_input = QLineEdit()
         self.city_input.setObjectName("InlineField")
         self.city_input.setPlaceholderText("Cambiar ciudad (ej. Guadalajara, Monterrey, Madrid)...")
-        self.city_input.returnPressed.connect(self._do_search)
+        self.city_input.textChanged.connect(self._on_city_text_changed)
+        self.city_input.returnPressed.connect(self._trigger_search_now)
 
         btn_search = QPushButton("Buscar")
         btn_search.setObjectName("AccentBtn")
         btn_search.setFixedHeight(28)
         btn_search.setStyleSheet("border-radius: 14px; padding: 0px 14px;")
         btn_search.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_search.clicked.connect(self._do_search)
+        btn_search.clicked.connect(self._trigger_search_now)
+
+        self.btn_unit = QPushButton(f"°{self.weather.get_unit()}")
+        self.btn_unit.setObjectName("ChipBtn")
+        self.btn_unit.setFixedHeight(28)
+        self.btn_unit.setStyleSheet("border-radius: 14px; padding: 0px 10px;")
+        self.btn_unit.setToolTip("Alternar °C / °F")
+        self.btn_unit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_unit.clicked.connect(self._toggle_unit)
 
         btn_refresh = QPushButton("Actualizar")
         btn_refresh.setObjectName("ChipBtn")
@@ -65,8 +79,24 @@ class WeatherTab(QWidget):
 
         search_row.addWidget(self.city_input, 1)
         search_row.addWidget(btn_search)
+        search_row.addWidget(self.btn_unit)
         search_row.addWidget(btn_refresh)
         root.addWidget(search_bar)
+
+        # Accesos rápidos a ciudades recientes
+        self.recent_row_widget = QWidget()
+        self.recent_row_widget.setStyleSheet("background: transparent;")
+        self.recent_layout = QHBoxLayout(self.recent_row_widget)
+        self.recent_layout.setContentsMargins(4, 0, 4, 0)
+        self.recent_layout.setSpacing(6)
+        self.recent_row_widget.setVisible(False)
+        root.addWidget(self.recent_row_widget)
+
+        self.search_status_lbl = QLabel("")
+        self.search_status_lbl.setObjectName("Muted")
+        self.search_status_lbl.setContentsMargins(6, 0, 6, 0)
+        self.search_status_lbl.setVisible(False)
+        root.addWidget(self.search_status_lbl)
 
         self.results_list = QListWidget()
         self.results_list.setMaximumHeight(92)
@@ -77,7 +107,7 @@ class WeatherTab(QWidget):
         hero_card = QFrame()
         hero_card.setStyleSheet("background: transparent; border: none;")
         hl = QHBoxLayout(hero_card)
-        hl.setContentsMargins(10, 10, 10, 10)
+        hl.setContentsMargins(10, 8, 10, 8)
         hl.setSpacing(16)
 
         self.icon_lbl = QLabel()
@@ -87,7 +117,7 @@ class WeatherTab(QWidget):
 
         temp_col = QVBoxLayout()
         temp_col.setSpacing(0)
-        self.temp_lbl = QLabel("--°C")
+        self.temp_lbl = QLabel(f"--°{self.weather.get_unit()}")
         self.temp_lbl.setStyleSheet("font-size: 34px; font-weight: 400; background: transparent;")
         self.cond_lbl = ElidedLabel("Cargando clima...")
         self.cond_lbl.setObjectName("Subtitle")
@@ -155,6 +185,7 @@ class WeatherTab(QWidget):
 
         root.addLayout(bottom_row, 1)
 
+        self._refresh_recent_cities()
         if self.weather.current_weather:
             self.update_weather(self.weather.current_weather)
 
@@ -162,17 +193,101 @@ class WeatherTab(QWidget):
         self._theme = theme
         if self.weather.current_weather:
             self.update_weather(self.weather.current_weather)
+        else:
+            self._refresh_recent_cities()
+
+    def _on_city_text_changed(self, text: str) -> None:
+        clean = text.strip()
+        if len(clean) < 2:
+            self._search_timer.stop()
+            self.results_list.clear()
+            self.results_list.setVisible(False)
+            self.search_status_lbl.setVisible(False)
+            return
+        self.search_status_lbl.setText("Buscando...")
+        self.search_status_lbl.setVisible(True)
+        self._search_timer.start()
+
+    def _trigger_search_now(self) -> None:
+        self._search_timer.stop()
+        self._do_search()
 
     def _do_search(self) -> None:
         q = self.city_input.text().strip()
-        if q:
+        if len(q) >= 2:
             self.weather.search_cities(q)
+        else:
+            self.results_list.clear()
+            self.results_list.setVisible(False)
+            self.search_status_lbl.setVisible(False)
+
+    def _toggle_unit(self) -> None:
+        next_unit = "F" if self.weather.get_unit() == "C" else "C"
+        self.weather.set_unit(next_unit)
+        self.btn_unit.setText(f"°{next_unit}")
+        if self.weather.current_weather:
+            self.update_weather(self.weather.current_weather)
+
+    def _refresh_recent_cities(self) -> None:
+        while self.recent_layout.count():
+            it = self.recent_layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        recents = self.weather.get_recent_cities()
+        if not recents:
+            self.recent_row_widget.setVisible(False)
+            return
+
+        cur_name = str((self.weather.current_weather or {}).get("city") or "").strip().lower()
+        lbl = QLabel("Recientes:")
+        lbl.setObjectName("Muted")
+        self.recent_layout.addWidget(lbl)
+
+        for city in recents:
+            name = str(city["name"])
+            chip = QPushButton(name)
+            chip.setObjectName("ChipBtn")
+            chip.setFixedHeight(22)
+            chip.setStyleSheet("border-radius: 11px; padding: 0px 9px; font-size: 11px;")
+            chip.setProperty("active", name.lower() == cur_name)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.clicked.connect(
+                lambda _=False, c=city: self._select_recent_city(c)
+            )
+            self.recent_layout.addWidget(chip)
+
+        self.recent_layout.addStretch()
+        self.recent_row_widget.setVisible(True)
+
+    def _select_recent_city(self, city: dict) -> None:
+        self._search_timer.stop()
+        self.results_list.setVisible(False)
+        self.search_status_lbl.setVisible(False)
+        self.city_input.clear()
+        self.weather.set_city(
+            str(city["name"]),
+            str(city.get("region") or ""),
+            float(city["latitude"]),
+            float(city["longitude"]),
+        )
+        self._refresh_recent_cities()
 
     def show_search_results(self, items: list[dict]) -> None:
         self.results_list.clear()
         if not items:
             self.results_list.setVisible(False)
+            q = self.city_input.text().strip()
+            if len(q) >= 2:
+                self.search_status_lbl.setText(f'Sin resultados para "{q}"')
+                self.search_status_lbl.setVisible(True)
+            else:
+                self.search_status_lbl.setVisible(False)
             return
+        self.search_status_lbl.setVisible(False)
         for c in items:
             it = QListWidgetItem(f"{c['name']} — {c['region']}")
             it.setData(Qt.ItemDataRole.UserRole, c)
@@ -180,11 +295,14 @@ class WeatherTab(QWidget):
         self.results_list.setVisible(True)
 
     def _pick_city(self, item: QListWidgetItem) -> None:
+        self._search_timer.stop()
         c = item.data(Qt.ItemDataRole.UserRole)
         self.results_list.setVisible(False)
+        self.search_status_lbl.setVisible(False)
         self.city_input.clear()
         if isinstance(c, dict):
             self.weather.set_city(c["name"], c["region"], c["latitude"], c["longitude"])
+            self._refresh_recent_cities()
 
     def show_error(self, message: str) -> None:
         self.city_lbl.setText("Sin conexión")
@@ -194,17 +312,24 @@ class WeatherTab(QWidget):
     def update_weather(self, data: dict) -> None:
         if not data:
             return
-        self.temp_lbl.setText(f"{data.get('temp', '--')}°C")
+        unit = str(data.get("unit") or self.weather.get_unit()).upper()
+        if unit not in ("C", "F"):
+            unit = "C"
+        self.btn_unit.setText(f"°{unit}")
+
+        self.temp_lbl.setText(WeatherService.format_temp(data.get("temp"), unit, with_unit=True))
         self.cond_lbl.setText(str(data.get("condition", "")))
         self.city_lbl.setText(str(data.get("city", "Mi Ciudad")))
         self.region_lbl.setText(str(data.get("region", "")))
         offline_tag = " (caché)" if data.get("offline") else ""
         self.updated_lbl.setText(f"Actualizado {data.get('updated_str', '')}{offline_tag}")
-        self.feels_lbl.setText(f"Sensación: {data.get('feels_like', '--')}°C")
+        self.feels_lbl.setText(
+            f"Sensación: {WeatherService.format_temp(data.get('feels_like'), unit, with_unit=True)}"
+        )
         self.humidity_lbl.setText(f"Humedad: {data.get('humidity', '--')}%")
         self.wind_lbl.setText(f"Viento: {data.get('wind_kmh', '--')} km/h")
 
-        icon_col = "#F5F5F7" if (not self._theme or self._theme.is_dark) else self._theme.text_primary
+        icon_col = self._theme.text_primary if self._theme else "#F5F5F7"
         icon_name = wmo_to_icon_name(int(data.get("code", 0)), bool(data.get("is_day", True)))
         self.icon_lbl.setPixmap(get_icon(icon_name, 48, icon_col).pixmap(48, 48))
 
@@ -226,8 +351,9 @@ class WeatherTab(QWidget):
             hlbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             ilbl = QLabel()
             ilbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            ilbl.setPixmap(get_icon(wmo_to_icon_name(h["code"], True), 20, icon_col).pixmap(20, 20))
-            tlbl = QLabel(f"{h['temp']}°")
+            h_is_day = bool(h.get("is_day", True))
+            ilbl.setPixmap(get_icon(wmo_to_icon_name(h["code"], h_is_day), 20, icon_col).pixmap(20, 20))
+            tlbl = QLabel(WeatherService.format_temp(h.get("temp"), unit, with_unit=False))
             tlbl.setObjectName("TitleMd")
             tlbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             vl.addStretch()
@@ -259,7 +385,9 @@ class WeatherTab(QWidget):
             pl = QLabel(f"{d.get('rain_prob', 0)}%")
             pl.setObjectName("Muted")
             pl.setFixedWidth(34)
-            tl = QLabel(f"{d['min']}° / {d['max']}°")
+            min_s = WeatherService.format_temp(d.get("min"), unit, with_unit=False)
+            max_s = WeatherService.format_temp(d.get("max"), unit, with_unit=False)
+            tl = QLabel(f"{min_s} / {max_s}")
             tl.setAlignment(Qt.AlignmentFlag.AlignRight)
             rl.addWidget(dl)
             rl.addWidget(il)
@@ -267,3 +395,8 @@ class WeatherTab(QWidget):
             rl.addStretch()
             rl.addWidget(tl)
             self.daily_layout.addWidget(row)
+
+        self._refresh_recent_cities()
+
+    def cleanup(self) -> None:
+        self._search_timer.stop()

@@ -200,7 +200,7 @@ class OtpController(QObject):
     def own_hwnds(self) -> set[int]:
         w = self._win
         own: set[int] = set()
-        for win in (w, w._settings_window, w._perf_overlay):
+        for win in (w, w._settings_window):
             if win is not None:
                 try:
                     own.add(int(win.winId()))

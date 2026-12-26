@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from app.icons import get_icon, wmo_to_icon_name
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.media_service import MediaSnapshot
+from app.services.weather_service import WeatherService
 from app.themes import ThemeSpec, accent_foreground_color
 from app.ui.design_widgets import AuraCoverWidget, ElidedLabel
 from app.ui.motion import fade_widget
@@ -889,14 +890,17 @@ class HomeTab(QWidget):
     def update_weather(self, weather: dict, theme: ThemeSpec) -> None:
         if not weather:
             return
+        unit = str(weather.get("unit") or "C").upper()
+        if unit not in ("C", "F"):
+            unit = "C"
         if weather.get("error"):
-            self.weather_temp_lbl.setText("--°C")
+            self.weather_temp_lbl.setText(f"--°{unit}")
             self.weather_city_lbl.setText("Sin conexión")
             self.weather_desc_lbl.setText(str(weather["error"]))
             self.weather_extra_lbl.setText("")
             self.weather_icon_lbl.setPixmap(get_icon("weather_cloud", 24, theme.text_muted).pixmap(24, 24))
             return
-        self.weather_temp_lbl.setText(f"{weather.get('temp', '--')}°C")
+        self.weather_temp_lbl.setText(WeatherService.format_temp(weather.get("temp"), unit, with_unit=True))
         self.weather_city_lbl.setText(str(weather.get("city", "Mi Ciudad")))
         self.weather_desc_lbl.setText(str(weather.get("condition", "")))
         feels = weather.get("feels_like")
@@ -904,7 +908,7 @@ class HomeTab(QWidget):
         wind = weather.get("wind_kmh")
         parts = []
         if feels is not None:
-            parts.append(f"Sensación {feels}°")
+            parts.append(f"Sensación {WeatherService.format_temp(feels, unit, with_unit=False)}")
         if hum is not None:
             parts.append(f"Humedad {hum}%")
         if wind is not None:

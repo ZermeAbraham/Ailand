@@ -10,20 +10,16 @@ from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRectF, QT
 from PySide6.QtGui import QGuiApplication
 
 from app.config import (
-    ANIM_EXPAND_MS,
     OLED_GAMING_OPACITY,
     OLED_PIXEL_SHIFT_MS,
-    VRAM_ALERT_DURATION_MS,
 )
 from app.services.media_service import MediaService
 from app.services.system_monitor import prettify_game_name
 from app.services.win32_windows import (
     close_launchers_for_game,
-    close_process_cleanly,
     launch_or_focus_playnite,
 )
 from app.themes import build_stylesheet
-from app.ui.perf_overlay import PerfOverlayWindow
 from modules.display_audio import detect_screen_is_oled
 from modules.game_library import launch_game
 
@@ -71,14 +67,10 @@ class GamingController(QObject):
         self.oled_pixel_shift_idx = 0
         self.oled_pixel_shift: tuple[int, int] = (0, 0)
         self.pending_launcher_game = ""
-        self.perf_overlay: Optional[PerfOverlayWindow] = None
-        self.perf_overlay_enabled: bool = False
         self.gamer_isolated: bool = False
         self.last_batteries: dict = {}
-        self.active_vram_alert: Optional[dict] = None
         self.pending_phase_toast: Optional[tuple[str, str, int, str, str]] = None
         self.game_bar_widget = None
-        self.vram_alert_widget = None
 
         # Timers propios (hijos de self -> visibles en window.findChildren(QTimer))
         self.launcher_close_timer = QTimer(self)
@@ -94,11 +86,6 @@ class GamingController(QObject):
         self.pixel_shift_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self.pixel_shift_timer.setInterval(OLED_PIXEL_SHIFT_MS)
         self.pixel_shift_timer.timeout.connect(self.on_oled_pixel_shift_tick)
-
-        self.vram_alert_timer = QTimer(self)
-        self.vram_alert_timer.setSingleShot(True)
-        self.vram_alert_timer.setInterval(VRAM_ALERT_DURATION_MS)
-        self.vram_alert_timer.timeout.connect(self.dismiss_vram_alert)
 
     # ── Widgets bajo demanda ──────────────────────────────────────────────────
     def ensure_game_bar_widget(self):
@@ -131,7 +118,6 @@ class GamingController(QObject):
             on_focus_media_app=w.focus_media_app,
             on_open_desktop_hub=w.switch_to_desktop_mode,
             on_launch_game=w._on_launch_game,
-            on_toggle_perf_overlay=w.toggle_perf_overlay,
             on_toggle_hdr=w.toggle_monitor_hdr,
             on_quick_capture_profile=w._quick_capture_display_profile,
             on_open_display_settings=w.open_display_settings,
@@ -148,7 +134,6 @@ class GamingController(QObject):
         self.game_bar_widget.setStyleSheet(build_stylesheet(oled_t, w._font_scale))
         self.game_bar_widget.apply_theme(oled_t)
         self.game_bar_widget.set_game_context(self.gaming_mode_active, self.active_game_name)
-        self.game_bar_widget.set_perf_overlay_active(self.perf_overlay_enabled)
         self.game_bar_widget.set_games(w.game_library.get_top_games(limit=8))
         self.game_bar_widget.set_display_profiles(
             w.display_audio.list_profile_entries(),
@@ -199,32 +184,6 @@ class GamingController(QObject):
         gb.setParent(None)
         gb.deleteLater()
         self.game_bar_widget = None
-
-    def ensure_vram_alert_widget(self):
-        if self.vram_alert_widget is not None:
-            return self.vram_alert_widget
-        from app.ui.game_bar_widget import ResourceAlertWidget
-
-        w = self._win
-        self.vram_alert_widget = ResourceAlertWidget(
-            on_kill_process=w._close_alert_bottleneck_process,
-            on_dismiss=w._dismiss_vram_alert,
-            parent=w._pill_clip_host,
-        )
-        self.vram_alert_widget.hide()
-        oled_t = w._oled_gaming_theme()
-        self.vram_alert_widget.setStyleSheet(build_stylesheet(oled_t, w._font_scale))
-        self.vram_alert_widget.apply_theme(oled_t)
-        return self.vram_alert_widget
-
-    def destroy_vram_alert_widget(self) -> None:
-        va = self.vram_alert_widget
-        if va is None:
-            return
-        va.hide()
-        va.setParent(None)
-        va.deleteLater()
-        self.vram_alert_widget = None
 
     # ── Preferencias ──────────────────────────────────────────────────────────
     def set_gamepad_haptics(self, enabled: bool) -> None:
@@ -325,7 +284,6 @@ class GamingController(QObject):
         w._discord_game_pending_name = ""
         w._discord_hud_over_paused_game = False
 
-        w.vram_guard.set_active(False)
         w.context_service.set_suspended(False)
         w.app_launch.set_suspended(False)
         w.media.set_game_suspended(False)
@@ -359,7 +317,6 @@ class GamingController(QObject):
             self.gamer_hub_mode = self.connected_controller_count > 0
             self.active_game_name = ""
             self.active_game_pid = 0
-            w.vram_guard.set_active(False)
             w.context_service.set_suspended(False)
             w.app_launch.set_suspended(False)
             self.sync_gamer_isolation()
@@ -397,7 +354,7 @@ class GamingController(QObject):
         w._leave_watch_timer.stop()
         w._telemetry_timer.stop()
         w._hide_all_child_widgets()
-        if w._state in ("expanded", "quick_ask", "game_bar", "vram_alert", "toast", "app_launch"):
+        if w._state in ("expanded", "quick_ask", "game_bar", "toast", "app_launch"):
             w._state = "compact"
         w.media.set_game_suspended(True)
         self.sync_gamer_isolation(force_trim=True)
@@ -447,7 +404,6 @@ class GamingController(QObject):
                 self.gamer_hub_mode = True
                 self.active_game_name = pretty_name
                 self.active_game_pid = int(getattr(w.sys_monitor, "active_game_pid", 0) or 0)
-                w.vram_guard.set_active(True)
                 w.context_service.set_suspended(True)
                 w.app_launch.set_suspended(True)
 
@@ -521,7 +477,6 @@ class GamingController(QObject):
                 self.active_game_name = ""
                 if not game_still_alive:
                     self.active_game_pid = 0
-                w.vram_guard.set_active(False)
                 w.context_service.set_suspended(False)
                 w.app_launch.set_suspended(False)
                 self.sync_gamer_isolation()
@@ -564,7 +519,6 @@ class GamingController(QObject):
                 if game_still_alive:
                     # Alt+Tab con el juego vivo: mantener modo Gamer al abrir la isla, pero opacidad 1.0
                     self.gamer_hub_mode = not self.manual_desktop_override
-                    w.vram_guard.set_active(False)
                     w.context_service.set_suspended(False)
                     w.app_launch.set_suspended(False)
                     w._glass.clear()
@@ -578,7 +532,6 @@ class GamingController(QObject):
                     self.manual_desktop_override = False
                     self.active_game_name = ""
                     self.active_game_pid = 0
-                    w.vram_guard.set_active(False)
                     w.context_service.set_suspended(False)
                     w.app_launch.set_suspended(False)
                     w._glass.clear()
@@ -625,8 +578,8 @@ class GamingController(QObject):
             # Nunca atenuar animaciones de apertura ni toasts activos (ej. aviso de Discord sobre CS2)
             target = 1.0
         elif self.gaming_mode_active:
-            target = 0.94 if w._state in ("game_bar", "vram_alert") else OLED_GAMING_OPACITY
-        elif w._state in ("game_bar", "vram_alert") or w._theme_id == "oled_dynamic":
+            target = 0.94 if w._state == "game_bar" else OLED_GAMING_OPACITY
+        elif w._state == "game_bar" or w._theme_id == "oled_dynamic":
             # En Modo Gaming / OLED Dinámico mantenemos opacidad 1.0 para negro puro #000000 sin coste extra
             target = 1.0
         elif self.oled_care_active and w._oled_idle_sleep and w._state in ("compact", "orb"):
@@ -667,7 +620,6 @@ class GamingController(QObject):
             w._aura_anim.stop()
             w._glass.set_hover_glow(0.0)
             w._glass.clear()
-            w.vram_guard.set_active(True)
             if w._state in ("expanded", "quick_ask", "fullscreen_micro"):
                 w.collapse()
             self.sync_gaming_opacity()
@@ -679,7 +631,6 @@ class GamingController(QObject):
         else:
             if not self.paused_for_game:
                 self.launcher_close_timer.stop()
-            w.vram_guard.set_active(False)
             if not self.oled_care_active:
                 self.pixel_shift_timer.stop()
                 self.oled_pixel_shift_idx = 0
@@ -758,33 +709,7 @@ class GamingController(QObject):
             else:
                 w.telemetry.trim_memory()
 
-    # ── Perf Overlay y Game Bar ───────────────────────────────────────────────
-    def toggle_perf_overlay(self) -> None:
-        """Alterna la píldora ultracompacta de temperaturas/rendimiento (Ctrl+Alt+O)."""
-        w = self._win
-        self.perf_overlay_enabled = not self.perf_overlay_enabled
-        if self.perf_overlay_enabled:
-            if self.perf_overlay is None:
-                self.perf_overlay = PerfOverlayWindow()
-            metrics = w.vram_guard.read_metrics()
-            self.perf_overlay.update_metrics(metrics)
-            self.perf_overlay.show()
-            self.perf_overlay.reposition()
-            w.vram_guard.set_live_hud(True)
-        else:
-            ov = self.perf_overlay
-            self.perf_overlay = None
-            if ov is not None:
-                try:
-                    ov.hide()
-                    ov.close()
-                    ov.deleteLater()
-                except Exception:
-                    pass
-            w.vram_guard.set_live_hud(w._state == "game_bar")
-        if self.game_bar_widget is not None:
-            self.game_bar_widget.set_perf_overlay_active(self.perf_overlay_enabled)
-
+    # ── Game Bar ──────────────────────────────────────────────────────────────
     def toggle_game_bar(self) -> None:
         if self._win._state == "game_bar":
             self.collapse_game_bar()
@@ -804,7 +729,7 @@ class GamingController(QObject):
             reset_outside_ticks=False,
         )
 
-        for child in (w._hub_container, w._minimal_hub, w._quick_ask_widget, self.vram_alert_widget):
+        for child in (w._hub_container, w._minimal_hub, w._quick_ask_widget):
             if child is not None:
                 child.setVisible(False)
                 child.setGraphicsEffect(None)
@@ -826,11 +751,9 @@ class GamingController(QObject):
             self._sync_discord_to_game_bar()
             if self.last_batteries:
                 gb.update_batteries(self.last_batteries)
-        gb.switch_tab("perf")
-        gb.update_metrics(w.vram_guard.read_metrics())
+        gb.switch_tab("games")
         if not self.last_batteries:
             w.gamepad_monitor.request_audio_battery_async()
-        w.vram_guard.set_live_hud(True)
 
         hwnd_rect, target_pill = w._window_geometry_for_state("game_bar")
         start_rect = QRectF(w._current_rect) if w._current_rect.width() > 0 else QRectF(target_pill)
@@ -883,13 +806,6 @@ class GamingController(QObject):
             elif act == "back":
                 w.gamepad_monitor.trigger_haptic("close")
             self.game_bar_widget.navigate(action)
-        elif w._state == "vram_alert":
-            if act == "confirm":
-                w.gamepad_monitor.trigger_haptic("confirm")
-                self.close_alert_bottleneck_process()
-            elif act == "back":
-                w.gamepad_monitor.trigger_haptic("close")
-                self.dismiss_vram_alert()
 
     def switch_to_desktop_mode(self) -> None:
         """Sale del Modo Gamer hacia el hub de escritorio incluso con controles conectados."""
@@ -1150,7 +1066,7 @@ class GamingController(QObject):
         if self.game_bar_widget is not None:
             self.game_bar_widget.set_hdr_monitors(w.display_audio.list_monitors_hdr())
             self.game_bar_widget.set_status_text(msg)
-        if w._state not in ("game_bar", "vram_alert") and not self.gaming_mode_active:
+        if w._state != "game_bar" and not self.gaming_mode_active:
             w.show_toast(
                 "HDR Activado" if (ok and new_state) else ("HDR Desactivado" if ok else "HDR"),
                 msg,
@@ -1167,7 +1083,7 @@ class GamingController(QObject):
             if ok:
                 self.game_bar_widget.set_active_display_profile(w.display_audio.detect_active_profile())
                 self.game_bar_widget.set_hdr_monitors(w.display_audio.list_monitors_hdr())
-        if w._state not in ("game_bar", "vram_alert") and not self.gaming_mode_active:
+        if w._state != "game_bar" and not self.gaming_mode_active:
             cat = "display" if ok else "alert"
             badge = "OK" if ok else "ERR"
             sub = w.display_audio.profile_label(info) if ok else info
@@ -1179,13 +1095,7 @@ class GamingController(QObject):
                 badge_text=badge,
             )
 
-    # ── VRAM Guard y Playnite ─────────────────────────────────────────────────
-    def on_vram_metrics_updated(self, metrics: dict) -> None:
-        if self._win._state == "game_bar" and self.game_bar_widget is not None:
-            self.game_bar_widget.update_metrics(metrics)
-        if self.perf_overlay is not None and self.perf_overlay_enabled:
-            self.perf_overlay.update_metrics(metrics)
-
+    # ── Playnite ──────────────────────────────────────────────────────────────
     def on_open_playnite(self) -> None:
         ok, msg = launch_or_focus_playnite()
         if self.game_bar_widget is not None:
@@ -1193,94 +1103,18 @@ class GamingController(QObject):
         if ok:
             QTimer.singleShot(280, self, self.collapse_game_bar)
 
-    def on_resource_alert(self, payload: dict) -> None:
-        w = self._win
-        if self.paused_for_game or w._state == "game_bar":
-            return
-        self.active_vram_alert = dict(payload or {})
-        w._hover_timer.stop()
-        w._leave_watch_timer.stop()
-        w._toast_timer.stop()
-        w._stop_active_fade()
-        w._compact_resizing = False
-        w._collapse_snapshot = None
-        w._collapse_snapshot_rect = QRectF()
-
-        for child in (w._hub_container, w._minimal_hub, w._quick_ask_widget, self.game_bar_widget):
-            if child is not None:
-                child.setVisible(False)
-                child.setGraphicsEffect(None)
-
-        va = self.ensure_vram_alert_widget()
-        oled_t = w._oled_gaming_theme()
-        va.setStyleSheet(build_stylesheet(oled_t, w._font_scale))
-        va.apply_theme(oled_t)
-        va.set_alert(self.active_vram_alert)
-
-        hwnd_rect, target_pill = w._window_geometry_for_state("vram_alert")
-        start_rect = QRectF(w._current_rect) if w._current_rect.width() > 0 else QRectF(target_pill)
-        w._morph_anim.stop()
-        w._state = "vram_alert"
-        w._morph_kind = "vram_alert"
-        w._raw_morph_progress = 0.0
-        w._overlap_fade_started = False
-        va.setVisible(False)
-        w._pill_clip_host.hide()
-        w._capture_expand_snapshot(va, target_pill)
-
-        w._atomic_set_geometry(hwnd_rect, start_rect, start_rect, target_pill)
-        w.gamepad_monitor.set_navigation_mode(True)
-        self.sync_gaming_opacity()
-        self.sync_gamer_isolation(force_trim=True)
-        w._start_morph(ANIM_EXPAND_MS, QEasingCurve.Type.OutCubic)
-        w.gamepad_monitor.trigger_haptic("alert")
-        self.vram_alert_timer.start(VRAM_ALERT_DURATION_MS)
-
-    def close_alert_bottleneck_process(self) -> None:
-        payload = self.active_vram_alert or {}
-        top = payload.get("top_process") if isinstance(payload, dict) else None
-        if not isinstance(top, dict) or not top.get("pid"):
-            self.dismiss_vram_alert()
-            return
-        pid = int(top["pid"])
-        name = str(top.get("name") or "")
-        ok, msg = close_process_cleanly(pid, expected_exe_name=name)
-        if self.vram_alert_widget is not None:
-            self.vram_alert_widget.set_status(msg)
-        self.vram_alert_timer.start(900 if ok else 2000)
-
-    def dismiss_vram_alert(self) -> None:
-        self.vram_alert_timer.stop()
-        self.active_vram_alert = None
-        if self._win._state == "vram_alert":
-            self._win.collapse()
-
     # ── Ciclo de vida ─────────────────────────────────────────────────────────
     def shutdown(self) -> None:
         for timer in (
             self.launcher_close_timer,
             self.toast_phase_timer,
             self.pixel_shift_timer,
-            self.vram_alert_timer,
         ):
             try:
                 timer.stop()
             except Exception as exc:
                 log.warning("Error deteniendo timer gaming: %s", exc)
-        for fn_name, fn in (
-            ("destroy_game_bar", self.destroy_game_bar_widget),
-            ("destroy_vram_alert", self.destroy_vram_alert_widget),
-        ):
-            try:
-                fn()
-            except Exception as exc:
-                log.warning("Error en '%s': %s", fn_name, exc)
-        if self.perf_overlay is not None:
-            ov = self.perf_overlay
-            self.perf_overlay = None
-            try:
-                ov.hide()
-                ov.close()
-                ov.deleteLater()
-            except Exception as exc:
-                log.warning("Error cerrando perf_overlay: %s", exc)
+        try:
+            self.destroy_game_bar_widget()
+        except Exception as exc:
+            log.warning("Error en 'destroy_game_bar': %s", exc)

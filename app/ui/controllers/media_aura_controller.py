@@ -218,8 +218,39 @@ class MediaAuraController(QObject):
         self.lyrics_offset_ms += delta_ms
         w.lyrics.set_offset_ms(self.lyrics_cache_key, self.lyrics_offset_ms)
         if w._hub_container is not None:
-            w.music_tab.offset_lbl.setText(f"Sincronización: {self.lyrics_offset_ms / 1000.0:+.1f}s")
+            w.music_tab.update_offset_display(self.lyrics_offset_ms)
         self.sync_active_lyric_line(w.media.snapshot.position_ms)
+
+    def reset_lyrics_offset(self) -> None:
+        w = self._win
+        self.lyrics_offset_ms = 0
+        w.lyrics.set_offset_ms(self.lyrics_cache_key, 0)
+        if w._hub_container is not None:
+            w.music_tab.update_offset_display(0)
+        self.sync_active_lyric_line(w.media.snapshot.position_ms)
+
+    def refetch_current_lyrics(self) -> None:
+        w = self._win
+        snap = w.media.snapshot
+        if snap.source == "none" or not snap.title:
+            return
+        if w._hub_container is not None:
+            w.music_tab.lyrics_status_lbl.setText("Rebuscando letra...")
+        w.lyrics.fetch_lyrics(
+            snap.title,
+            snap.artist,
+            snap.duration_ms // 1000,
+            snap.local_path,
+            force_refresh=True,
+        )
+
+    def on_copy_lyrics(self, text: str) -> None:
+        if text:
+            self._win.show_toast("Letra copiada", f"{len(text.splitlines())} línea(s)")
+
+    def on_media_sessions_changed(self, sessions: list) -> None:
+        if self._win._hub_container is not None:
+            self._win.music_tab.set_available_sessions(sessions)
 
     def import_lrc_for_current(self, path: str) -> None:
         key = self.lyrics_cache_key or "manual::track"

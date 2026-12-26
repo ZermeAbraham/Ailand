@@ -127,7 +127,9 @@ class MediaService(QObject):
     artwork_changed = Signal(object)  # QImage o None
     position_tick = Signal(int, int)  # position_ms, duration_ms
     track_changed = Signal(str, str, int, str)  # title, artist, duration_sec, local_path
+    sessions_changed = Signal(list)  # list[dict]: {aumid, app_name, is_playing, is_current}
     _smtc_updated = Signal()
+    _smtc_sessions_updated = Signal()
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -140,6 +142,8 @@ class MediaService(QObject):
         self._smtc_lock = threading.Lock()
         self._smtc_data: dict = {"available": False}
         self._cached_source_aumid: str = ""
+        self._preferred_aumid: str = ""
+        self._available_sessions: list[dict] = []
         self._smtc_command_queue: Optional[asyncio.Queue] = None
         self._smtc_loop: Optional[asyncio.AbstractEventLoop] = None
         self._smtc_wake_event: Optional[asyncio.Event] = None
@@ -148,6 +152,7 @@ class MediaService(QObject):
         self._last_thumb_cache: tuple[str, Optional[QImage]] = ("", None)
 
         self._smtc_updated.connect(self._on_smtc_updated)
+        self._smtc_sessions_updated.connect(self._on_smtc_sessions_updated)
 
         # Timer de tick en hilo UI solo cuando hay reproducción activa (0% CPU en reposo)
         self._ui_tick = QTimer(self)
@@ -211,6 +216,36 @@ class MediaService(QObject):
         """Devuelve el source_app_user_model_id cacheado sin consultar WinRT."""
         with self._smtc_lock:
             return self._cached_source_aumid
+
+    @property
+    def available_sessions(self) -> list[dict]:
+        """Devuelve una copia de las sesiones SMTC activas."""
+        with self._smtc_lock:
+            return [dict(s) for s in self._available_sessions]
+
+    def select_session(self, aumid: str = "") -> None:
+        """Fija la sesión SMTC preferida (o '' para modo automático de Windows)."""
+        clean = (aumid or "").strip()
+        with self._smtc_lock:
+            self._preferred_aumid = clean
+        if self._smtc_loop and self._smtc_command_queue:
+            self._send_smtc_command(("select_session", clean))
+
+    def _safe_emit_sessions_updated(self) -> None:
+        if self._stop_flag:
+            return
+        try:
+            self._smtc_sessions_updated.emit()
+        except RuntimeError:
+            pass
+
+    def _on_smtc_sessions_updated(self) -> None:
+        if self._stop_flag:
+            return
+        try:
+            self.sessions_changed.emit(self.available_sessions)
+        except RuntimeError:
+            pass
 
     @staticmethod
     def system_volume(action: str) -> None:
@@ -388,9 +423,11 @@ class MediaService(QObject):
 
         manager = None
         mgr_token = None
+        sessions_token = None
         bound_session = None
         bound_session_aumid = ""
         session_tokens: list[tuple[str, object]] = []
+        last_sessions_emitted: list[dict] = []
 
         def _unbind_session() -> None:
             nonlocal bound_session, bound_session_aumid, session_tokens
@@ -458,12 +495,79 @@ class MediaService(QObject):
                             mgr_token = manager.add_current_session_changed(_signal_media_wake)
                         except Exception:
                             mgr_token = None
+                        try:
+                            sessions_token = manager.add_sessions_changed(_signal_media_wake)
+                        except Exception:
+                            sessions_token = None
 
-                    session = manager.get_current_session()
-                    events_active = _bind_session(session)
+                    raw_sessions = []
+                    try:
+                        raw_sessions = list(manager.get_sessions() or [])
+                    except Exception:
+                        raw_sessions = []
 
+                    # Procesar selección explícita de sesión antes de resolverla
+                    pending_cmds: list = []
                     while self._smtc_command_queue and not self._smtc_command_queue.empty():
                         cmd = self._smtc_command_queue.get_nowait()
+                        if isinstance(cmd, tuple) and cmd[0] == "select_session":
+                            with self._smtc_lock:
+                                self._preferred_aumid = (cmd[1] or "").strip()
+                            media_props_dirty = True
+                            read_media_props = True
+                        else:
+                            pending_cmds.append(cmd)
+
+                    with self._smtc_lock:
+                        pref_aumid = self._preferred_aumid
+
+                    session = None
+                    if pref_aumid and raw_sessions:
+                        for cand in raw_sessions:
+                            try:
+                                cand_aumid = (cand.source_app_user_model_id or "").strip()
+                            except Exception:
+                                cand_aumid = ""
+                            if cand_aumid == pref_aumid:
+                                session = cand
+                                break
+                        if session is None:
+                            with self._smtc_lock:
+                                self._preferred_aumid = ""
+                            session = manager.get_current_session()
+                    else:
+                        session = manager.get_current_session()
+
+                    events_active = _bind_session(session)
+
+                    active_aumid = bound_session_aumid
+                    seen_aumids: set[str] = set()
+                    session_list: list[dict] = []
+                    for s_item in raw_sessions:
+                        try:
+                            sa = (s_item.source_app_user_model_id or "").strip()
+                            if not sa or sa in seen_aumids:
+                                continue
+                            seen_aumids.add(sa)
+                            pi = s_item.get_playback_info()
+                            s_playing = bool(pi and pi.playback_status == PlaybackStatus.PLAYING)
+                            session_list.append(
+                                {
+                                    "aumid": sa,
+                                    "app_name": normalize_media_app_name(sa),
+                                    "is_playing": s_playing,
+                                    "is_current": sa == active_aumid,
+                                }
+                            )
+                        except Exception:
+                            continue
+                    if session_list != last_sessions_emitted:
+                        last_sessions_emitted = [dict(x) for x in session_list]
+                        with self._smtc_lock:
+                            self._available_sessions = [dict(x) for x in session_list]
+                        self._safe_emit_sessions_updated()
+
+                    for cmd in pending_cmds:
                         if session is not None:
                             if cmd == "toggle":
                                 await session.try_toggle_play_pause_async()
@@ -624,8 +728,14 @@ class MediaService(QObject):
                             manager.remove_current_session_changed(mgr_token)
                         except Exception:
                             pass
+                    if manager is not None and sessions_token is not None:
+                        try:
+                            manager.remove_sessions_changed(sessions_token)
+                        except Exception:
+                            pass
                     manager = None
                     mgr_token = None
+                    sessions_token = None
                     thumb_pending_until = 0.0
                     media_props_dirty = True
 
@@ -653,6 +763,11 @@ class MediaService(QObject):
             if manager is not None and mgr_token is not None:
                 try:
                     manager.remove_current_session_changed(mgr_token)
+                except Exception:
+                    pass
+            if manager is not None and sessions_token is not None:
+                try:
+                    manager.remove_sessions_changed(sessions_token)
                 except Exception:
                     pass
 

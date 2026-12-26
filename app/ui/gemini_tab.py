@@ -1,14 +1,13 @@
-"""Pestaña de Gemini API: interfaz amplia, selector de modelo compacto tipo web y conversor integrado."""
+"""Pestaña de Gemini API: Markdown con bloques de código, Detener streaming, Ctrl+V imagen y conversor."""
 
 from __future__ import annotations
 
-import html
-import re
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QAction, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -21,24 +20,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.config import DEMO_DIR
 from app.icons import get_icon
 from app.services.converter_service import ConversionResult, SmartConverterService
 from app.services.gemini_service import GeminiService
 from app.themes import ThemeSpec, accent_foreground_color, build_stylesheet
 from app.ui.design_widgets import make_h_divider
+from app.ui.markdown_view import MarkdownMessageWidget
 
-
-def _md_to_rich_html(text: str) -> str:
-    esc = html.escape(text or "")
-    esc = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", esc)
-    esc = re.sub(r"`([^`]+?)`", r"<code>\1</code>", esc)
-    lines = []
-    for ln in esc.splitlines():
-        if ln.lstrip().startswith(("- ", "* ")):
-            lines.append("• " + ln.lstrip()[2:])
-        else:
-            lines.append(ln)
-    return "<br>".join(lines)
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
 class GeminiTab(QWidget):
@@ -60,12 +50,18 @@ class GeminiTab(QWidget):
         self._on_open_settings = on_open_settings
         self._on_toast = on_toast
         self._attached_image_path = ""
+        self._paste_dir: Optional[Path] = None
+        self._temp_pasted_paths: set[str] = set()
         self._theme: Optional[ThemeSpec] = None
         self._loading_bubble: Optional[QFrame] = None
         self._loading_tag_lbl: Optional[QLabel] = None
-        self._loading_body_lbl: Optional[QLabel] = None
+        self._loading_body_lbl: Optional[MarkdownMessageWidget] = None
         self._last_conv: Optional[ConversionResult] = None
         self._rendered_count = 0
+        self._active_request_id: int = 0
+        self._cancelled_current: bool = False
+        self._last_stream_text: str = ""
+        self._bubbles: list[tuple[str, QFrame]] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(2, 2, 2, 2)
@@ -107,7 +103,6 @@ class GeminiTab(QWidget):
 
         self.key_missing_banner = QFrame(self)
         self.key_missing_banner.setObjectName("FlatRow")
-        self.key_missing_banner.setStyleSheet("QFrame#FlatRow { background: transparent; border-bottom: 1px solid rgba(255,255,255,18); border-radius: 0px; }")
         kbl = QHBoxLayout(self.key_missing_banner)
         kbl.setContentsMargins(6, 6, 6, 6)
         kbl.setSpacing(8)
@@ -137,10 +132,9 @@ class GeminiTab(QWidget):
         self.scroll.setWidget(self.msgs_container)
         root.addWidget(self.scroll, 1)
 
-        # ── Banda de Conversor Instantáneo (estilo Nusa) + Adjunto ───────────
+        # ── Banda de Conversor Instantáneo + Chip de adjunto removible ───────
         self.conv_strip = QFrame()
         self.conv_strip.setObjectName("FlatRow")
-        self.conv_strip.setStyleSheet("QFrame#FlatRow { background: transparent; border-top: 1px solid rgba(255,255,255,18); border-radius: 0px; }")
         self.conv_strip.setVisible(False)
         csl = QHBoxLayout(self.conv_strip)
         csl.setContentsMargins(8, 6, 8, 6)
@@ -157,10 +151,29 @@ class GeminiTab(QWidget):
         csl.addWidget(btn_copy_conv)
         root.addWidget(self.conv_strip)
 
+        self.attach_chip = QFrame()
+        self.attach_chip.setObjectName("AttachChip")
+        self.attach_chip.setVisible(False)
+        acl = QHBoxLayout(self.attach_chip)
+        acl.setContentsMargins(10, 3, 4, 3)
+        acl.setSpacing(6)
         self.attach_lbl = QLabel("")
-        self.attach_lbl.setObjectName("Badge")
-        self.attach_lbl.setVisible(False)
-        root.addWidget(self.attach_lbl)
+        self.attach_lbl.setObjectName("Muted")
+        self.attach_lbl.setStyleSheet("background: transparent; border: none;")
+        self.btn_remove_attach = QPushButton("×")
+        self.btn_remove_attach.setObjectName("GhostBtn")
+        self.btn_remove_attach.setFixedSize(20, 20)
+        self.btn_remove_attach.setStyleSheet("padding: 0px; border-radius: 10px; font-weight: 700;")
+        self.btn_remove_attach.setToolTip("Quitar adjunto")
+        self.btn_remove_attach.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_remove_attach.clicked.connect(lambda: self.clear_attached_image(delete_temp=True))
+        acl.addWidget(self.attach_lbl)
+        acl.addWidget(self.btn_remove_attach)
+        acl_wrap = QHBoxLayout()
+        acl_wrap.setContentsMargins(2, 0, 2, 0)
+        acl_wrap.addWidget(self.attach_chip)
+        acl_wrap.addStretch()
+        root.addLayout(acl_wrap)
 
         # ── Cápsula inferior de entrada + botón pequeño de modelo tipo web ───
         input_card = QFrame()
@@ -172,15 +185,27 @@ class GeminiTab(QWidget):
         self.prompt_in = QLineEdit()
         def_cur = self.converter.get_default_currency().lower()
         sample_conv = f"1usd to {def_cur}=" if def_cur != "usd" else "10eur to usd="
-        self.prompt_in.setPlaceholderText(f"Pregunta a Gemini o escribe una conversión (ej. {sample_conv}, 15% of 840=)...")
+        self.prompt_in.setPlaceholderText(
+            f"Pregunta a Gemini, pega imagen (Ctrl+V) o convierte ({sample_conv}, #FF5733=)..."
+        )
         self.prompt_in.setStyleSheet("border: none; background: transparent; padding: 4px 2px;")
         self.prompt_in.textChanged.connect(self._on_prompt_text_changed)
         self.prompt_in.returnPressed.connect(self._send_prompt)
+        self.prompt_in.installEventFilter(self)
 
         self.btn_model = QPushButton(GeminiService.short_model_label(self.gemini.get_model()))
         self.btn_model.setObjectName("ChipBtn")
         self.btn_model.setToolTip("Seleccionar modelo de Gemini")
         self.btn_model.clicked.connect(self._open_model_menu)
+
+        self.btn_stop = QPushButton("Detener")
+        self.btn_stop.setObjectName("ChipBtn")
+        self.btn_stop.setFixedHeight(30)
+        self.btn_stop.setStyleSheet("border-radius: 15px; padding: 0px 14px;")
+        self.btn_stop.setToolTip("Cancelar respuesta en curso")
+        self.btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_stop.setVisible(False)
+        self.btn_stop.clicked.connect(self._cancel_active_request)
 
         self.btn_send = QPushButton(" Enviar")
         self.btn_send.setObjectName("AccentBtn")
@@ -190,6 +215,7 @@ class GeminiTab(QWidget):
 
         il.addWidget(self.prompt_in, 1)
         il.addWidget(self.btn_model)
+        il.addWidget(self.btn_stop)
         il.addWidget(self.btn_send)
         root.addWidget(input_card)
 
@@ -204,18 +230,112 @@ class GeminiTab(QWidget):
                 "para conversar aquí o usa **Ctrl+Alt+Espacio** para consultas rápidas y conversiones instantáneas.",
             )
 
+    def _apply_surface_styles(self) -> None:
+        border = self._theme.border_color if self._theme else "rgba(255,255,255,18)"
+        surf_alt = self._theme.surface_alt if self._theme else "rgba(255,255,255,14)"
+        self.key_missing_banner.setStyleSheet(
+            f"QFrame#FlatRow {{ background: transparent; border-bottom: 1px solid {border}; border-radius: 0px; }}"
+        )
+        self.conv_strip.setStyleSheet(
+            f"QFrame#FlatRow {{ background: transparent; border-top: 1px solid {border}; border-radius: 0px; }}"
+        )
+        self.attach_chip.setStyleSheet(
+            f"QFrame#AttachChip {{ background: {surf_alt}; border: 1px solid {border}; border-radius: 11px; }}"
+        )
+
     def apply_theme(self, theme: ThemeSpec) -> None:
         self._theme = theme
         btn_on_accent = accent_foreground_color(theme)
         self.btn_send.setIcon(get_icon("gemini", 14, btn_on_accent))
-        fg_sec = "rgba(255,255,255,165)" if theme.is_dark else theme.text_secondary
-        self.btn_model.setIcon(get_icon("chevron_down", 12, fg_sec))
+        self.btn_model.setIcon(get_icon("chevron_down", 12, theme.text_secondary))
+        self._apply_surface_styles()
+        for role, card in self._bubbles:
+            if role == "user":
+                card.setStyleSheet(
+                    f"QFrame {{ background: transparent; border: none; border-left: 2px solid {theme.accent}; border-radius: 0px; }}"
+                )
+            body = getattr(card, "_body_lbl", None)
+            if isinstance(body, MarkdownMessageWidget):
+                body.apply_theme(theme)
         missing = not bool(self.gemini.get_api_key())
         self.btn_key_warn.setVisible(missing)
         self.key_missing_banner.setVisible(missing)
 
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.prompt_in and event.type() == QEvent.Type.KeyPress:
+            if event.matches(QKeySequence.StandardKey.Paste) or (
+                event.key() == Qt.Key.Key_V
+                and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            ):
+                if self._try_paste_image_from_clipboard():
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _try_paste_image_from_clipboard(self) -> bool:
+        cb = QGuiApplication.clipboard()
+        if cb is None:
+            return False
+        mime = cb.mimeData()
+        if mime is None:
+            return False
+        if mime.hasImage():
+            img = cb.image()
+            if img is not None and not img.isNull():
+                paste_dir = self._paste_dir or (DEMO_DIR / "gemini_pasted")
+                paste_dir.mkdir(parents=True, exist_ok=True)
+                out_path = paste_dir / f"paste_{int(time.time() * 1000)}.png"
+                if img.save(str(out_path), "PNG"):
+                    self.set_attached_image(
+                        str(out_path),
+                        label=f"Portapapeles ({img.width()}×{img.height()})",
+                        temp_file=True,
+                    )
+                    self._on_toast("Imagen adjuntada", f"{img.width()}×{img.height()} px")
+                    return True
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    p = Path(url.toLocalFile())
+                    if p.is_file() and p.suffix.lower() in _IMAGE_EXTS:
+                        if self.set_attached_image(str(p)):
+                            self._on_toast("Imagen adjuntada", p.name)
+                            return True
+        return False
+
+    def set_attached_image(
+        self,
+        image_path: str,
+        label: str = "",
+        *,
+        temp_file: bool = False,
+    ) -> bool:
+        p = Path(image_path) if image_path else None
+        if p is None or not p.is_file():
+            return False
+        self.clear_attached_image(delete_temp=True)
+        resolved = str(p)
+        self._attached_image_path = resolved
+        if temp_file:
+            self._temp_pasted_paths.add(resolved)
+        disp = label or p.name
+        self.attach_lbl.setText(f"Adjunto: {disp}")
+        self.attach_chip.setVisible(True)
+        return True
+
+    def clear_attached_image(self, *, delete_temp: bool = True) -> None:
+        old = self._attached_image_path
+        self._attached_image_path = ""
+        self.attach_lbl.setText("")
+        self.attach_chip.setVisible(False)
+        if delete_temp and old and old in self._temp_pasted_paths:
+            self._temp_pasted_paths.discard(old)
+            try:
+                Path(old).unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def sync_history_from_service(self) -> None:
-        """Sincroniza intercambios guardados o hechos desde la píldora rápida sin duplicar burbujas."""
+        """Sincroniza intercambios guardados sin duplicar burbujas."""
         missing = not bool(self.gemini.get_api_key())
         self.btn_key_warn.setVisible(missing)
         self.key_missing_banner.setVisible(missing)
@@ -283,12 +403,9 @@ class GeminiTab(QWidget):
     def _attach_latest_image(self) -> None:
         ctx = self._get_context()
         img_path = ctx.get("latest_image_path", "")
-        if img_path and Path(img_path).exists():
-            self._attached_image_path = img_path
-            self.attach_lbl.setText(f"Adjunto: {Path(img_path).name}")
-            self.attach_lbl.setVisible(True)
-        else:
-            self._on_toast("Sin captura reciente", "Haz una captura primero o arrastra una imagen.")
+        if img_path and self.set_attached_image(img_path):
+            return
+        self._on_toast("Sin captura reciente", "Haz una captura primero o pega una imagen con Ctrl+V.")
 
     def _quick_action(self, label: str, base_prompt: str) -> None:
         ctx = self._get_context()
@@ -297,13 +414,37 @@ class GeminiTab(QWidget):
         self.prompt_in.setText(base_prompt)
         self._send_prompt(extra_ctx=ctx)
 
+    def _set_streaming_ui(self, active: bool) -> None:
+        self.btn_stop.setVisible(active)
+        self.btn_send.setVisible(not active)
+
+    def _cancel_active_request(self) -> None:
+        req_id = self._active_request_id
+        if req_id > 0:
+            self.gemini.cancel_request(req_id)
+        partial = self._last_stream_text
+        self._active_request_id = 0
+        self._cancelled_current = True
+        self._last_stream_text = ""
+        self._show_loading(False)
+        self._set_streaming_ui(False)
+        if partial:
+            self._append_bubble("model", partial, model_tag="Cancelado", count_history=False)
+        else:
+            self._append_bubble("model", "Generación cancelada.", model_tag="Cancelado", count_history=False)
+        self._rendered_count = len(self.gemini.history)
+
     def _send_prompt(self, extra_ctx: Optional[dict] = None) -> None:
         text = self.prompt_in.text().strip()
         if not text:
             return
         if self._last_conv is not None and text.endswith("="):
             self._append_bubble("user", text)
-            self._append_bubble("model", f"**{self._last_conv.result_text}**\n{self._last_conv.detail}", model_tag="Conversor")
+            self._append_bubble(
+                "model",
+                f"**{self._last_conv.result_text}**\n{self._last_conv.detail}",
+                model_tag="Conversor",
+            )
             self.prompt_in.clear()
             return
 
@@ -326,16 +467,20 @@ class GeminiTab(QWidget):
             sys_parts.append(f"Tareas pendientes:\n{ctx['todos_summary']}")
 
         self.prompt_in.clear()
+        self._cancelled_current = False
+        self._last_stream_text = ""
         self._append_bubble("user", text)
         self._rendered_count = len(self.gemini.history) + 1
         self._show_loading(True)
         img = self._attached_image_path
-        self._attached_image_path = ""
-        self.attach_lbl.setVisible(False)
-        self.gemini.ask(text, image_path=img, system_context="\n\n".join(sys_parts))
+        self.clear_attached_image(delete_temp=False)
+        req_id = self.gemini.ask(text, image_path=img, system_context="\n\n".join(sys_parts))
+        self._active_request_id = int(req_id or 0)
+        self._set_streaming_ui(self._active_request_id > 0)
 
     def _show_loading(self, active: bool) -> None:
         if self._loading_bubble is not None:
+            self._bubbles = [(r, c) for r, c in self._bubbles if c is not self._loading_bubble]
             self._loading_bubble.hide()
             self._loading_bubble.setParent(None)
             self._loading_bubble.deleteLater()
@@ -351,19 +496,32 @@ class GeminiTab(QWidget):
             self._scroll_bottom()
 
     def on_stream_chunk(self, partial_text: str, model: str) -> None:
+        if self._cancelled_current:
+            return
         if self._loading_bubble is None or self._loading_body_lbl is None:
             return
+        self._last_stream_text = partial_text
         if self._loading_tag_lbl is not None:
             self._loading_tag_lbl.setText(GeminiService.short_model_label(model))
-        self._loading_body_lbl.setText(_md_to_rich_html(partial_text))
+        self._loading_body_lbl.set_markdown(partial_text)
         self._scroll_bottom()
 
     def on_response(self, reply: str, model: str) -> None:
+        if self._cancelled_current:
+            return
+        self._active_request_id = 0
+        self._last_stream_text = ""
+        self._set_streaming_ui(False)
         self._show_loading(False)
         self._rendered_count = len(self.gemini.history)
         self._append_bubble("model", reply, model_tag=GeminiService.short_model_label(model))
 
     def on_error(self, message: str) -> None:
+        if self._cancelled_current:
+            return
+        self._active_request_id = 0
+        self._last_stream_text = ""
+        self._set_streaming_ui(False)
         self._show_loading(False)
         missing = not bool(self.gemini.get_api_key())
         self.btn_key_warn.setVisible(missing)
@@ -371,8 +529,16 @@ class GeminiTab(QWidget):
         self._append_bubble("error", message)
 
     def _clear_chat(self) -> None:
+        self._active_request_id = 0
+        self._cancelled_current = False
+        self._last_stream_text = ""
+        self._set_streaming_ui(False)
         self.gemini.clear_history()
         self._rendered_count = 0
+        self._bubbles.clear()
+        self._loading_bubble = None
+        self._loading_tag_lbl = None
+        self._loading_body_lbl = None
         while self.msgs_layout.count() > 1:
             it = self.msgs_layout.takeAt(0)
             w = it.widget()
@@ -416,17 +582,17 @@ class GeminiTab(QWidget):
 
         vl.addLayout(hdr)
 
-        body = QLabel(_md_to_rich_html(text))
-        body.setWordWrap(True)
-        body.setTextFormat(Qt.TextFormat.RichText)
-        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        if role == "error" and self._theme:
-            body.setStyleSheet(f"color: {self._theme.danger}; background: transparent; border: none;")
-        else:
-            body.setStyleSheet("background: transparent; border: none;")
+        body = MarkdownMessageWidget(
+            text=text,
+            theme=self._theme,
+            on_copy_code=self._on_code_copied,
+            is_error=(role == "error"),
+            parent=card,
+        )
         vl.addWidget(body)
         card._tag_lbl = tag  # type: ignore[attr-defined]
         card._body_lbl = body  # type: ignore[attr-defined]
+        self._bubbles.append((role, card))
         return card
 
     def _copy_bubble_text(self, text: str) -> None:
@@ -434,6 +600,9 @@ class GeminiTab(QWidget):
         if cb is not None:
             cb.setText(text)
             self._on_toast("Copiado", f"{len(text)} caracteres copiados")
+
+    def _on_code_copied(self, code: str) -> None:
+        self._on_toast("Código copiado", f"{len(code)} caracteres")
 
     def _append_bubble(self, role: str, text: str, model_tag: str = "", count_history: bool = True) -> None:
         if self.msgs_layout.count() > 1:
@@ -447,3 +616,12 @@ class GeminiTab(QWidget):
     def _scroll_bottom(self) -> None:
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
+
+    def cleanup(self) -> None:
+        """Limpia adjuntos temporales creados desde el portapapeles."""
+        for p_str in list(self._temp_pasted_paths):
+            try:
+                Path(p_str).unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._temp_pasted_paths.clear()

@@ -23,7 +23,7 @@
 > El paquete `--onedir` incluye `LICENSE` y `THIRD_PARTY_NOTICES.md` junto a `Ailand.exe`, y mantiene las librerías de Qt/PySide6 separadas en el directorio de la aplicación para cumplir con la licencia LGPL-3.0 y acelerar el arranque.
 
 ### Opción B — Instalador para usuario (Inno Setup 6)
-Si compilas el paquete localmente con PyInstaller (`build_scripts\build_release.ps1`) y tienes **Inno Setup 6**, puedes compilar `build_scripts\Ailand.iss` para generar el instalador por usuario (`Ailand-4.8.1-Setup.exe`, sin requerir privilegios de administrador).
+Si compilas el paquete localmente con PyInstaller (`build_scripts\build_release.ps1`) y tienes **Inno Setup 6**, puedes compilar `build_scripts\Ailand.iss` para generar el instalador por usuario (`Ailand-4.9.0-Setup.exe`, sin requerir privilegios de administrador).
 
 ### Opción C — Ejecutar desde el código fuente
 Requiere **Windows 10/11** y **Python 3.12**:
@@ -66,7 +66,7 @@ python -m venv .venv
 - **Perfiles de pantalla genéricos y HDR condicional**: Captura, renombra, sobrescribe, ordena y elimina perfiles de monitores desde **Ajustes → Pantallas** o el asistente inicial, con emparejamiento compatible incluso con varios monitores idénticos.
 - **Consulta rápida y Gemini + Conversor local (`Ctrl+Alt+Espacio`)**: Conversión instantánea de divisas (con moneda predeterminada detectada según tu sistema y soporte para `MXN`, `USD`, `EUR`, etc.), unidades y zonas horarias, además de integración opcional con tu clave de Gemini.
 - **Portapapeles, capturas y Estante de archivos**: Historial rápido de texto/imágenes con arrastre nativo (*drag & drop*) de imágenes capturadas y botón **Editar** directo, capturas hacia `%USERPROFILE%\Pictures\Ailand_Capturas` y zona de arrastrar y soltar archivos temporales.
-- **Barra de juego, biblioteca y rendimiento**: Detección automática de juegos en pantalla completa, acceso rápido a Playnite/Steam, ajuste de brillo OLED, overlay de rendimiento (`Ctrl+Alt+O`) y cierre de launchers **desactivado por defecto** (totalmente opt-in).
+- **Barra de juego y biblioteca ligera**: Detección automática de juegos en pantalla completa, acceso rápido a Playnite/Steam, ajuste de brillo OLED, perfiles de pantalla/HDR, música y Discord (sin overlay ni alertas de telemetría), y cierre de launchers **desactivado por defecto** (totalmente opt-in).
 - **Lectura de códigos OTP (2FA) por correo (IMAP IDLE) y notificaciones**: Conexión persistente IMAP IDLE nativa sin dependencias externas ni cliente de correo abierto (`Gmail`, `iCloud Mail`, `Yahoo Mail` o servidor IMAP personalizado; sin necesidad de navegador al frente para detectar). Al detectar un código, aparece en la isla con su origen y botón **Pegar**, también operable haciendo clic sobre la isla o con el atajo global configurable (`Ctrl + Alt + Shift + V`), sin robar el foco ni guardar nada en `Win+V`.
 - **Mascota y ojos eficientes**: En reposo solo redibuja cuando cambia el cursor o hay una animación activa, e incluye interruptor **"Animación de mascota y ojos"** en **Ajustes → Apariencia** (`0 FPS` al desactivarlo).
 - **Asistente inicial omitible**: En el primer arranque permite configurar arranque con Windows, ciudad/moneda, clave de Gemini, perfiles de pantalla, privacidad/notificaciones y correo OTP opcional en 5 pasos (todos omitibles).
@@ -81,7 +81,6 @@ python -m venv .venv
 | `Alt + Shift + S` | Captura de pantalla rápida |
 | `Ctrl + Alt + V` | Alternar entre Hub completo y modo Minimalista |
 | `Ctrl + Alt + S` | Alternar **Modo Orbe** flotante |
-| `Ctrl + Alt + O` | Mostrar/ocultar overlay de rendimiento |
 | `Ctrl + Alt + D` | Abrir/cerrar **Discord Voice HUD** (mute, ensordecer, colgar o unirte incluso en Modo Juego) |
 | `Ctrl + Alt + Shift + 1..5` | Activar perfil de pantalla #1 a #5 (si está configurado) |
 | `Ctrl + Alt + Shift + H` | Alternar HDR (cuando hay un monitor HDR compatible) |

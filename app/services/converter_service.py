@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -226,12 +226,22 @@ _UNIT_DEFS: dict[str, tuple[str, float, str]] = {
     "taza": ("vol", 0.2365882365, "cup"),
     "tazas": ("vol", 0.2365882365, "cup"),
     "floz": ("vol", 0.0295735296, "fl oz"),
-    # Datos (base = B, binario 1024)
+    # Datos (base = B; SI decimal 1000 y binario IEC 1024)
+    "bit": ("data", 0.125, "bit"),
+    "bits": ("data", 0.125, "bit"),
     "b": ("data", 1.0, "B"),
-    "kb": ("data", 1024.0, "KB"),
-    "mb": ("data", 1024.0 ** 2, "MB"),
-    "gb": ("data", 1024.0 ** 3, "GB"),
-    "tb": ("data", 1024.0 ** 4, "TB"),
+    "byte": ("data", 1.0, "B"),
+    "bytes": ("data", 1.0, "B"),
+    "kb": ("data", 1000.0, "KB"),
+    "mb": ("data", 1000.0 ** 2, "MB"),
+    "gb": ("data", 1000.0 ** 3, "GB"),
+    "tb": ("data", 1000.0 ** 4, "TB"),
+    "pb": ("data", 1000.0 ** 5, "PB"),
+    "kib": ("data", 1024.0, "KiB"),
+    "mib": ("data", 1024.0 ** 2, "MiB"),
+    "gib": ("data", 1024.0 ** 3, "GiB"),
+    "tib": ("data", 1024.0 ** 4, "TiB"),
+    "pib": ("data", 1024.0 ** 5, "PiB"),
     # Velocidad (base = m/s)
     "ms": ("spd", 1.0, "m/s"),
     "m/s": ("spd", 1.0, "m/s"),
@@ -322,7 +332,7 @@ class ConversionResult:
     query: str
     result_text: str
     detail: str
-    kind: str  # "currency" | "unit" | "math" | "percent" | "timezone"
+    kind: str  # "currency" | "unit" | "math" | "percent" | "timezone" | "color" | "datetime"
 
 
 def _fmt_num(val: float, max_dec: int = 4) -> str:
@@ -397,6 +407,61 @@ _TZ_RE = re.compile(
     r"^\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s+([a-zA-Z]+)\s+(?:to|a|en|in|->)\s+([a-zA-Z]+)\s*=?\s*$",
     re.IGNORECASE,
 )
+_HEX_COLOR_CONV_RE = re.compile(
+    r"^\s*#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?:\s+(?:to|a|en|in|->|→)\s*rgba?)?\s*$",
+    re.IGNORECASE,
+)
+_RGB_FUNC_CONV_RE = re.compile(
+    r"^\s*rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)"
+    r"(?:\s+(?:to|a|en|in|->|→)\s*hex)?\s*$",
+    re.IGNORECASE,
+)
+_RGB_PLAIN_CONV_RE = re.compile(
+    r"^\s*(?:rgb\s+)?(\d{1,3})[\s,]+(\d{1,3})[\s,]+(\d{1,3})\s+(?:to|a|en|in|->|→)\s*hex\s*$",
+    re.IGNORECASE,
+)
+_TIME_DIFF_RE = re.compile(
+    r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(-|to|a|->|→)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$",
+    re.IGNORECASE,
+)
+_DATE_TOKEN_PAT = r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|hoy|today)"
+_DATE_DIFF_RE = re.compile(
+    rf"^\s*({_DATE_TOKEN_PAT})\s*(-|to|a|->|→)\s*({_DATE_TOKEN_PAT})\s*$",
+    re.IGNORECASE,
+)
+_DATE_SHIFT_RE = re.compile(
+    rf"^\s*({_DATE_TOKEN_PAT})\s*([+-])\s*(\d+)\s*(d|dia|dias|día|días|sem|semana|semanas|w|week|weeks)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_date_token(tok: str) -> Optional[date]:
+    low = tok.strip().lower()
+    if low in ("hoy", "today"):
+        return date.today()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(tok.strip(), fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _fmt_duration_seconds(total_sec: int) -> str:
+    sign = "-" if total_sec < 0 else ""
+    rem = abs(total_sec)
+    hrs, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hrs:
+        parts.append(f"{hrs}h")
+    if mins:
+        parts.append(f"{mins} min")
+    if secs and not hrs:
+        parts.append(f"{secs}s")
+    if not parts:
+        return "0 min"
+    return sign + " ".join(parts)
 
 
 class SmartConverterService(QObject):
@@ -570,11 +635,133 @@ class SmartConverterService(QObject):
                 detail = f"{_fmt_num(amt)} {src_u[2]} = {out_txt}"
                 return ConversionResult(raw, out_txt, detail, "unit")
 
-        # 4) Expresión matemática pura (ej. "250*1.16=", "(45+15)/3")
+        # 4) Conversión de color (#HEX ↔ RGB)
+        color_res = self._eval_color(raw, body)
+        if color_res is not None:
+            return color_res
+
+        # 5) Diferencias simples de fechas y horas (antes de la calculadora matemática)
+        dt_res = self._eval_datetime(raw, body)
+        if dt_res is not None:
+            return dt_res
+
+        # 6) Expresión matemática pura (ej. "250*1.16=", "(45+15)/3")
         if has_eq or re.search(r"[\d)]\s*[+\-*/^%]\s*[\d(]", body):
             val = _safe_eval_math(body)
             if val is not None:
                 return ConversionResult(raw, f"= {_fmt_num(val, 6)}", body, "math")
+
+        return None
+
+    @staticmethod
+    def _eval_color(raw: str, body: str) -> Optional[ConversionResult]:
+        m_hex = _HEX_COLOR_CONV_RE.match(body)
+        if m_hex:
+            hx = m_hex.group(1)
+            if len(hx) == 3:
+                r, g, b = (int(ch * 2, 16) for ch in hx)
+                canon = f"#{''.join(ch * 2 for ch in hx).upper()}"
+                res = f"rgb({r}, {g}, {b})"
+            elif len(hx) == 6:
+                r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+                canon = f"#{hx.upper()}"
+                res = f"rgb({r}, {g}, {b})"
+            else:
+                r, g, b, a_byte = (
+                    int(hx[0:2], 16),
+                    int(hx[2:4], 16),
+                    int(hx[4:6], 16),
+                    int(hx[6:8], 16),
+                )
+                a_f = round(a_byte / 255.0, 2)
+                canon = f"#{hx.upper()}"
+                res = f"rgba({r}, {g}, {b}, {a_f})"
+            return ConversionResult(raw, res, f"{canon} → {res}", "color")
+
+        m_rgb = _RGB_FUNC_CONV_RE.match(body)
+        if m_rgb:
+            r, g, b = int(m_rgb.group(1)), int(m_rgb.group(2)), int(m_rgb.group(3))
+            if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255):
+                return None
+            a_raw = m_rgb.group(4)
+            if a_raw is not None:
+                a_val = float(a_raw)
+                if not (0.0 <= a_val <= 1.0):
+                    return None
+                a_byte = int(round(a_val * 255.0))
+                hx_out = f"#{r:02X}{g:02X}{b:02X}{a_byte:02X}"
+                canon_rgb = f"rgba({r}, {g}, {b}, {round(a_val, 2)})"
+            else:
+                hx_out = f"#{r:02X}{g:02X}{b:02X}"
+                canon_rgb = f"rgb({r}, {g}, {b})"
+            return ConversionResult(raw, hx_out, f"{canon_rgb} → {hx_out}", "color")
+
+        m_plain = _RGB_PLAIN_CONV_RE.match(body)
+        if m_plain:
+            r, g, b = int(m_plain.group(1)), int(m_plain.group(2)), int(m_plain.group(3))
+            if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255):
+                return None
+            hx_out = f"#{r:02X}{g:02X}{b:02X}"
+            return ConversionResult(raw, hx_out, f"rgb({r}, {g}, {b}) → {hx_out}", "color")
+
+        return None
+
+    @staticmethod
+    def _eval_datetime(raw: str, body: str) -> Optional[ConversionResult]:
+        m_time = _TIME_DIFF_RE.match(body)
+        if m_time:
+            h1, mn1, s1 = int(m_time.group(1)), int(m_time.group(2)), int(m_time.group(3) or 0)
+            op = m_time.group(4).lower()
+            h2, mn2, s2 = int(m_time.group(5)), int(m_time.group(6)), int(m_time.group(7) or 0)
+            if not (0 <= h1 <= 23 and 0 <= mn1 <= 59 and 0 <= s1 <= 59):
+                return None
+            if not (0 <= h2 <= 23 and 0 <= mn2 <= 59 and 0 <= s2 <= 59):
+                return None
+            t1 = h1 * 3600 + mn1 * 60 + s1
+            t2 = h2 * 3600 + mn2 * 60 + s2
+            if op == "-":
+                diff = t1 - t2
+            else:
+                diff = t2 - t1
+                if diff < 0:
+                    diff += 86400
+            out = _fmt_duration_seconds(diff)
+            total_mins = diff / 60.0
+            total_hrs = diff / 3600.0
+            detail = f"{_fmt_num(total_mins, 1)} min ({_fmt_num(total_hrs, 2)} h)"
+            return ConversionResult(raw, out, detail, "datetime")
+
+        m_date = _DATE_DIFF_RE.match(body)
+        if m_date:
+            d1 = _parse_date_token(m_date.group(1))
+            op = m_date.group(2).lower()
+            d2 = _parse_date_token(m_date.group(3))
+            if d1 is not None and d2 is not None:
+                days = (d1 - d2).days if op == "-" else (d2 - d1).days
+                abs_days = abs(days)
+                unit_lbl = "día" if abs_days == 1 else "días"
+                out = f"{days} {unit_lbl}"
+                weeks, rem_d = divmod(abs_days, 7)
+                if weeks:
+                    w_lbl = "sem" if weeks == 1 else "sems"
+                    detail = f"{weeks} {w_lbl} y {rem_d} d ({abs_days * 24:,} h)"
+                else:
+                    detail = f"{abs_days * 24:,} h"
+                return ConversionResult(raw, out, detail, "datetime")
+
+        m_shift = _DATE_SHIFT_RE.match(body)
+        if m_shift:
+            base_d = _parse_date_token(m_shift.group(1))
+            if base_d is not None:
+                sign = 1 if m_shift.group(2) == "+" else -1
+                amount = int(m_shift.group(3))
+                unit_tok = m_shift.group(4).lower()
+                mult = 7 if unit_tok.startswith(("sem", "w")) else 1
+                delta_days = sign * amount * mult
+                target = base_d + timedelta(days=delta_days)
+                out = target.isoformat()
+                detail = f"{base_d.isoformat()} {m_shift.group(2)} {amount * mult} días"
+                return ConversionResult(raw, out, detail, "datetime")
 
         return None
 

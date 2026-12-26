@@ -14,15 +14,17 @@ from app.ui.gamer_hub.widgets import _round_cover_rect
 
 
 class GamesPage(QWidget):
-    """Galería horizontal de juegos detectados con navegación D-Pad."""
+    """Galería horizontal de juegos detectados con navegación D-Pad y acceso a Playnite."""
 
     def __init__(
         self,
         on_launch_game: Optional[Callable[[object], None]] = None,
+        on_open_playnite: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._on_launch_game = on_launch_game
+        self._on_open_playnite = on_open_playnite
         self._games_entries: list = []
         self._game_card_btns: set[QPushButton] = set()
         self._nav_entries: list[tuple[QPushButton, Callable[[], None]]] = []
@@ -37,9 +39,21 @@ class GamesPage(QWidget):
         t_lbl.setStyleSheet("font-size: 14px; font-weight: 600; color: #F5F5F7; background: transparent;")
         self.games_sub_lbl = QLabel("Selecciona para abrir al instante", self)
         self.games_sub_lbl.setStyleSheet("color: rgba(255,255,255,118); font-size: 11px; background: transparent;")
+
+        self.btn_playnite = QPushButton("Playnite", self)
+        self.btn_playnite.setFixedHeight(26)
+        self.btn_playnite.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_playnite.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_playnite.setToolTip("Abrir o enfocar Playnite")
+        if self._on_open_playnite is not None:
+            self.btn_playnite.clicked.connect(self._on_open_playnite)
+        else:
+            self.btn_playnite.setVisible(False)
+
         hdr.addWidget(t_lbl)
         hdr.addStretch()
         hdr.addWidget(self.games_sub_lbl)
+        hdr.addWidget(self.btn_playnite)
         vl.addLayout(hdr)
 
         self.games_scroll = QScrollArea(self)
@@ -85,7 +99,7 @@ class GamesPage(QWidget):
         nav_list: list[tuple[QPushButton, Callable[[], None]]] = []
         if not self._games_entries:
             empty_lbl = QLabel(
-                "No se detectaron juegos instalados de Steam.\nPuedes abrir Playnite desde Rendimiento.",
+                "No se detectaron juegos instalados de Steam.\nPuedes abrir Playnite desde el botón superior.",
                 self._games_container,
             )
             empty_lbl.setObjectName("Muted")
@@ -144,5 +158,7 @@ class GamesPage(QWidget):
                 self._games_lay.insertWidget(max(0, self._games_lay.count() - 1), btn)
                 nav_list.append((btn, cb))
 
+        if self._on_open_playnite is not None:
+            nav_list.append((self.btn_playnite, self._on_open_playnite))
         self._nav_entries = nav_list
         return True

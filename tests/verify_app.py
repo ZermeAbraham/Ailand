@@ -21,7 +21,7 @@ from PySide6.QtCore import QEasingCurve, QMimeData, QPointF, QPropertyAnimation,
 from PySide6.QtGui import QColor, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QEnterEvent, QFont, QImage, QLinearGradient, QPainter, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
-from app.config import MAX_CLIPBOARD_TEXT_CHARS, QA_SNAPSHOTS_DIR, VRAM_ALERT_DURATION_MS, ensure_directories
+from app.config import MAX_CLIPBOARD_TEXT_CHARS, QA_SNAPSHOTS_DIR, ensure_directories
 from app.glass import extract_album_palette_and_wash, make_blurred_backdrop
 from app.http_client import _build_url
 from app.services.audio_meter_service import AudioMeterService
@@ -1206,12 +1206,12 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         island.collapse()
         _wait_morph(island)
 
-        # 3) Gaming Mode + OLED (activa vram_guard, opacidad 0.30, pixel shift, acento ámbar)
+        # 3) Gaming Mode + OLED (ligero sin VramGuard, opacidad 0.30, pixel shift)
         island.game_tracker.gaming_mode_changed.emit(True, "PCSX2")
         _wait_morph(island)
         assert island._gaming_mode_active
         assert not hasattr(island, "_eyes_timer")
-        assert island.vram_guard.is_active
+        assert not hasattr(island, "vram_guard")
         assert island._pixel_shift_timer.isActive()
         assert "oled_gaming" in island._effective_theme().id
         assert island._opacity_anim.endValue() == 0.30 or abs(island.windowOpacity() - 0.30) < 0.02
@@ -1246,24 +1246,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert "60%" in island._game_bar_widget.audio_pct_lbl.text()
         assert "1 BT" in island._game_bar_widget.bt_count_lbl.text()
 
-        # L1/R1 entre las 5 pestañas: perf -> games -> display -> devices -> media -> perf
-        assert island._game_bar_widget.current_tab() == "perf"
-        island._game_bar_widget.update_metrics(
-            {
-                "gpu_name": "RX 9060 XT",
-                "gpu_usage_percent": 52.0,
-                "gpu_temp_c": 49.0,
-                "gpu_hotspot_temp_c": 54.0,
-                "cpu_usage_percent": 31.0,
-                "cpu_temp_c": 62.0,
-                "vram_percent": 40.0,
-                "ram_percent": 48.0,
-                "gpu_power_w": 95.0,
-            }
-        )
-        assert "49°C" in island._game_bar_widget._temp_badges["gpu"].text()
-        assert "62°C" in island._game_bar_widget._temp_badges["cpu"].text()
-        island.gamepad_monitor.dpad_action.emit("tab_next")
+        # L1/R1 entre las 5 pestañas: games -> display -> devices -> media -> discord -> games
         assert island._game_bar_widget.current_tab() == "games"
         island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "display"
@@ -1287,7 +1270,7 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         island.gamepad_monitor.dpad_action.emit("tab_next")
         assert island._game_bar_widget.current_tab() == "discord"
         island.gamepad_monitor.dpad_action.emit("tab_next")
-        assert island._game_bar_widget.current_tab() == "perf"
+        assert island._game_bar_widget.current_tab() == "games"
         island.gamepad_monitor.dpad_action.emit("tab_prev")
         assert island._game_bar_widget.current_tab() == "discord"
         island.gamepad_monitor.dpad_action.emit("tab_prev")
@@ -1298,55 +1281,21 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert island._state == "compact"
         assert not island.gamepad_monitor.navigation_mode
 
-        # 5) Alerta de cuello de botella + térmicos + layout completo de recursos
-        island.vram_guard.resource_alert.emit(
-            {
-                "type": "vram",
-                "reasons": ["VRAM 93%", "GPU 87°C"],
-                "percent": 93.4,
-                "cpu_usage_percent": 74.0,
-                "cpu_temp_c": 79.0,
-                "gpu_usage_percent": 98.0,
-                "gpu_temp_c": 87.0,
-                "vram_percent": 93.4,
-                "ram_percent": 68.0,
-                "fps": 58.0,
-                "top_process": {"name": "chrome.exe", "pid": 99999999, "ram_mb": 1420.0},
-            }
-        )
-        _wait_morph(island)
-        assert island._state == "vram_alert"
-        assert island.geometry() == stage_geom
-        assert island._vram_alert_timer.isActive()
-        assert island._vram_alert_timer.interval() == VRAM_ALERT_DURATION_MS
-        assert "VRAM 93%" in island._vram_alert_widget.metric_badge.text()
-        assert "GPU 87°C" in island._vram_alert_widget.metric_badge.text()
-        assert "74%" in island._vram_alert_widget.chip_cpu.text()
-        assert "98%" in island._vram_alert_widget.chip_gpu.text()
-        assert "58 FPS" in island._vram_alert_widget.chip_fps.text()
-        assert "chrome.exe" in island._vram_alert_widget.proc_lbl.text()
         ok_self, _ = close_process_cleanly(os.getpid())
         assert not ok_self, "Nunca debe cerrar el propio proceso"
-        island._dismiss_vram_alert()
-        _wait_morph(island)
-        assert island._state == "compact"
 
-        # Salida de gaming mode (vuelve a escritorio con ojitos activos y vram_guard en vigilancia pasiva)
+        # Salida de gaming mode (vuelve a escritorio)
         island.media.inject_preview(MediaSnapshot(), None)
         island.game_tracker.gaming_mode_changed.emit(False, "")
         QApplication.processEvents()
         assert not island._gaming_mode_active
-        assert not island.vram_guard.is_active
-        assert island.vram_guard._poll_timer.isActive()
         assert island._pixel_shift_timer.isActive() == island._oled_care_active
         exp_op = 0.72 if (island._oled_care_active and island._oled_idle_sleep) else 1.0
         assert abs(float(island._opacity_anim.endValue() or exp_op) - exp_op) < 0.02 or abs(island.windowOpacity() - exp_op) < 0.02
-        assert island.vram_guard._poll_timer.isActive(), "Agente VramGuard debe permanecer activo en escritorio"
 
         # 5b) Desactivar gaming_hub y monitors -> 0% consumo de background timers/workers
         island.set_module_enabled("gaming_hub", False)
         island.set_module_enabled("monitors", False)
-        assert not island.vram_guard._poll_timer.isActive()
         assert island.game_tracker._hook_handle is None
         assert not island.game_tracker._fallback_alive_timer.isActive()
         assert not island.game_tracker._packaged_window_timer.isActive()
@@ -1354,7 +1303,6 @@ def test_gaming_integration_and_fluidity(tmp_dir: Path) -> None:
         assert not island.gamepad_monitor._bt_audio_timer.isActive()
         island.set_module_enabled("gaming_hub", True)
         island.set_module_enabled("monitors", True)
-        assert island.vram_guard._poll_timer.isActive()
 
         # 6) Caché AUMID sin WinRT al hacer clic + pulso táctil 120 ms
         island.media.inject_preview(
@@ -1465,7 +1413,6 @@ def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
     from app.services.download_monitor import DownloadMonitorService, parse_steam_acf
     from modules.display_audio import is_oled_monitor_name
     from modules.game_library import parse_steam_localconfig_playtimes
-    from modules.vram_guard import VramGuard
 
     acf_parsed = parse_steam_acf(
         '"AppState"\n{\n  "appid" "1593500"\n  "name" "God of War"\n  "StateFlags" "1026"\n  "BytesToDownload" "1000"\n  "BytesDownloaded" "400"\n}\n'
@@ -1490,19 +1437,6 @@ def test_v32_toasts_mascot_borderless_updater(tmp_dir: Path) -> None:
 
     assert is_oled_monitor_name("LG ULTRAGEAR+", r"DISPLAY\GSM5CE9")
     assert not is_oled_monitor_name("Dell P2422H", r"DISPLAY\DEL41A0")
-
-    vg = VramGuard()
-    no_vram_alert = vg._evaluate_and_alert(
-        {"vram_percent": 96.0, "ram_percent": 91.0, "gpu_temp_c": 62.0, "cpu_temp_c": 64.0},
-        now=100.0,
-    )
-    assert no_vram_alert is None, "No debe alertar por desbordamiento de VRAM/RAM"
-    th_alert = vg._evaluate_and_alert(
-        {"vram_percent": 40.0, "ram_percent": 45.0, "gpu_temp_c": 93.0, "cpu_temp_c": 70.0},
-        now=105.0,
-    )
-    assert th_alert is not None and th_alert["type"] == "thermal"
-    vg.stop()
 
     # 5) Two-phase controller toast + borderless game hide/peek over paused game
     db_path = tmp_dir / "v32_test.db"
@@ -1646,7 +1580,7 @@ def test_v34_features(tmp_dir: Path) -> None:
     assert len(combo_hits) == 1
     gm.stop()
 
-    # 5) Gamer Isolation, OLED Dinámico live accent & PerfOverlayWindow / Scrollable Thermal UI
+    # 5) Gamer Isolation, OLED Dinámico live accent & Game Bar sin overlay de telemetría
     db_path = tmp_dir / "v34_test.db"
     st = StorageManager(db_path)
     island = IslandWindow(st)
@@ -1659,20 +1593,12 @@ def test_v34_features(tmp_dir: Path) -> None:
         island._update_album_aura_from_art(_generate_demo_artwork())
         assert island._theme.window_bg == "#000000"
 
-        island.toggle_perf_overlay()
-        assert island._perf_overlay_enabled and island._perf_overlay is not None
-        assert len(island._perf_overlay.children()) == 0
-        assert island._perf_overlay.isVisible()
-        assert island.vram_guard._live_hud
-        island.collapse()
-        assert island.vram_guard._live_hud
-
         island.open_game_bar()
         _wait_morph(island)
         gb = island._game_bar_widget
-        assert gb is not None and hasattr(gb, "perf_scroll")
-        assert "gpu" in gb._temp_cards and "cpu" in gb._temp_cards
-        assert gb.btn_perf_overlay.isChecked()
+        assert gb is not None and gb.current_tab() == "games"
+        assert hasattr(gb.games_page, "btn_playnite")
+        assert not hasattr(island, "_perf_overlay")
 
         island._on_gaming_mode_changed(True, "Cyberpunk 2077")
         QApplication.processEvents()
@@ -1691,14 +1617,11 @@ def test_v34_features(tmp_dir: Path) -> None:
         assert not island.notifications._game_suspended
         assert not island.otp_reader.is_suspended
         assert not island.download_monitor.is_suspended
-
-        island.toggle_perf_overlay()
-        assert not island._perf_overlay_enabled and island._perf_overlay is None
     finally:
         island.shutdown()
         island.close()
         QApplication.processEvents()
-    print("[PASS] v3.4.0: Aislamiento Gamer, OLED Dinámico, Descargas 250ms, OTP, Guide y Overlay")
+    print("[PASS] v3.4.0: Aislamiento Gamer, OLED Dinámico, Descargas 250ms, OTP y Guide")
 
 
 def test_v341_fixes(tmp_dir: Path) -> None:
@@ -2911,7 +2834,7 @@ def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
         mascot_mod.get_idle_seconds = orig_idle_m
         m.close()
 
-    # 2) IslandWindow sin Ailo (ojos/avatar), con VramGuard activo y aura homogénea en TODAS las pestañas
+    # 2) IslandWindow sin Ailo (ojos/avatar), sin VramGuard/PerfOverlay y aura homogénea en TODAS las pestañas
     st = StorageManager(tmp_dir / "fase4_mascot.db")
     island = IslandWindow(st)
     island.media.inject_preview(MediaSnapshot(), None)
@@ -2922,8 +2845,8 @@ def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
     QApplication.processEvents()
     try:
         assert not hasattr(island, "_eyes_timer")
-        assert island.vram_guard is not None
-        assert island.vram_guard._poll_timer.isActive()
+        assert not hasattr(island, "vram_guard")
+        assert not hasattr(island, "_perf_overlay")
 
         # Aura homogénea en todas las pestañas para album_aura y oled_dynamic
         for tid in ("album_aura", "oled_dynamic"):
@@ -2957,7 +2880,7 @@ def test_fase4_mascot_idle_and_readme(tmp_dir: Path) -> None:
     assert "IMAP IDLE" in readme_txt
     assert "BODY.PEEK" in readme_txt
     assert "DPAPI" in readme_txt
-    print("[PASS] Fase 4: Idle limpio sin Ailo, VramGuard activo, aura homogénea en todas las pestañas y README")
+    print("[PASS] Fase 4: Idle limpio sin Ailo, Modo Gaming ligero, aura homogénea en todas las pestañas y README")
 
 
 def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
@@ -2977,7 +2900,7 @@ def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
     from app.ui.island_window import IslandWindow
     from modules.gamepad_monitor import _XINPUT_GAMEPAD, _parse_xinput_state, parse_dualsense_report
 
-    assert APP_VERSION == "4.8.1"
+    assert APP_VERSION == "4.9.0"
     assert (MINIMAL_HUB_W, MINIMAL_HUB_H) == (524, 188)
     assert (GAME_BAR_W, GAME_BAR_H) == (740, 348)
     assert len(THEMES) == 6
@@ -3094,33 +3017,8 @@ def test_v431_visual_system_and_hud(tmp_dir: Path) -> None:
     )
     gb.resize(GAME_BAR_W, GAME_BAR_H)
     gb.apply_theme(get_theme("oled_dynamic"))
-    gb.update_metrics(
-        {
-            "cpu_usage_percent": 32.0,
-            "gpu_usage_percent": 45.0,
-            "gpu_temp_c": 42.0,
-            "gpu_hotspot_temp_c": 48.0,
-            "vram_percent": 40.0,
-            "ram_percent": 50.0,
-            "refresh_rate_hz": 200.0,
-            "gpu_power_w": 22.0,
-            "gpu_fan_rpm": 0,
-        }
-    )
-    assert gb.gpu_thermo_icon is not None
-    assert "N/D" not in gb._temp_badges["cpu"].text()
-    assert "Carga" in gb._temp_badges["cpu"].text()
-    assert "42°C" in gb._temp_badges["gpu"].text()
-
     gb.show()
     QApplication.processEvents()
-    gb.switch_tab("perf")
-    QApplication.processEvents()
-    perf_vbar = gb.perf_scroll.verticalScrollBar()
-    if perf_vbar.maximum() > 0:
-        before_y = perf_vbar.value()
-        gb.scroll_by_right_stick(0.0, 0.9)
-        assert perf_vbar.value() > before_y
 
     games_dummy = [
         SimpleNamespace(title=f"Juego Largo Título Número {i}", playtime_label=f"{i}h", cover_path="")
@@ -4025,49 +3923,23 @@ def test_p1_architecture_storage_and_versioning(tmp_dir: Path) -> None:
         on_open_playnite=lambda: None,
         on_close=lambda: None,
     )
-    sample_metrics = {
-        "cpu_usage_percent": 32.0,
-        "cpu_temp_c": 58.0,
-        "gpu_usage_percent": 61.0,
-        "gpu_temp_c": 66.0,
-        "gpu_hotspot_temp_c": 74.0,
-        "vram_percent": 45.0,
-        "vram_used_mb": 3600.0,
-        "vram_total_mb": 8192.0,
-        "ram_percent": 50.0,
-        "ram_used_mb": 8192.0,
-        "ram_total_mb": 16384.0,
-        "gpu_fan_rpm": 1200,
-        "gpu_clock_mhz": 2100,
-        "gpu_power_w": 110.0,
-        "fps": 120.0,
-        "refresh_rate_hz": 144.0,
-        "gpu_name": "TestGPU",
-    }
-    gb.update_metrics(sample_metrics)
     gb._refresh_focus_styles()
 
-    bar_widget = gb._metric_rows["gpu"][1]
-    card_widget = gb._temp_cards["gpu"]
-    tab_btn = gb._tab_buttons["perf"]
-    style_calls = {"bar": 0, "card": 0, "tab": 0}
-    orig_bar_ss = bar_widget.setStyleSheet
-    orig_card_ss = card_widget.setStyleSheet
+    playnite_btn = gb.games_page.btn_playnite
+    tab_btn = gb._tab_buttons["games"]
+    style_calls = {"btn": 0, "tab": 0}
+    orig_btn_ss = playnite_btn.setStyleSheet
     orig_tab_ss = tab_btn.setStyleSheet
-    bar_widget.setStyleSheet = lambda q: (style_calls.__setitem__("bar", style_calls["bar"] + 1), orig_bar_ss(q))[1]
-    card_widget.setStyleSheet = lambda q: (style_calls.__setitem__("card", style_calls["card"] + 1), orig_card_ss(q))[1]
+    playnite_btn.setStyleSheet = lambda q: (style_calls.__setitem__("btn", style_calls["btn"] + 1), orig_btn_ss(q))[1]
     tab_btn.setStyleSheet = lambda q: (style_calls.__setitem__("tab", style_calls["tab"] + 1), orig_tab_ss(q))[1]
 
-    gb.update_metrics(sample_metrics)
     gb._refresh_focus_styles()
-    assert style_calls["bar"] == 0, f"setStyleSheet redundante en barra GPU: {style_calls['bar']}"
-    assert style_calls["card"] == 0, f"setStyleSheet redundante en tarjeta térmica GPU: {style_calls['card']}"
+    assert style_calls["btn"] == 0, f"setStyleSheet redundante en botón Playnite: {style_calls['btn']}"
     assert style_calls["tab"] == 0, f"setStyleSheet redundante en tab button: {style_calls['tab']}"
 
-    # Al cambiar GPU a estado crítico (>= 95%), sí debe actualizar el estilo
-    crit_metrics = dict(sample_metrics, gpu_usage_percent=97.0, gpu_temp_c=88.0)
-    gb.update_metrics(crit_metrics)
-    assert style_calls["bar"] == 1, "El cambio de GPU a crítico debió actualizar el estilo de la barra"
+    # Al cambiar de pestaña sí debe actualizar el estilo del tab button
+    gb.switch_tab("display")
+    assert style_calls["tab"] >= 1, "El cambio de pestaña debió actualizar el estilo del tab button"
     gb.close()
 
     # --- P1-B/P1-A: SettingsTab (Integraciones dividida) + transiciones/banners en IslandWindow ---

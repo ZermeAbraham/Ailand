@@ -111,7 +111,6 @@ class LifecycleShutdownIntegrationTests(unittest.TestCase):
                 ok_quick=False,
                 ok_ui=True,
                 ok_orb=False,
-                ok_overlay=True,
                 disp_ok={9001: True, 9002: False},
                 ok_hdr=True,
             )
@@ -120,7 +119,6 @@ class LifecycleShutdownIntegrationTests(unittest.TestCase):
         self.assertNotIn(app_main.HOTKEY_ID_GEMINI_QUICK, called_ids)
         self.assertIn(app_main.HOTKEY_ID_UI_MODE, called_ids)
         self.assertNotIn(app_main.HOTKEY_ID_ORB_MODE, called_ids)
-        self.assertIn(app_main.HOTKEY_ID_PERF_OVERLAY, called_ids)
         self.assertIn(app_main.HOTKEY_ID_HDR_TOGGLE, called_ids)
         self.assertIn(9001, called_ids)
         self.assertNotIn(9002, called_ids)

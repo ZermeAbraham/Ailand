@@ -16,7 +16,6 @@ if str(ROOT_DIR) not in sys.path:
 from app.services import telemetry_service, updater_service, win32_common
 from modules.display import audio_endpoint, display_config, profiles_store
 from modules.gamepad import hid_io
-from modules.vram import dxgi_reader
 
 
 class HardwareCtypesAndDisplayUnitTests(unittest.TestCase):
@@ -34,9 +33,6 @@ class HardwareCtypesAndDisplayUnitTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(display_config._DISPLAYCONFIG_MODE_INFO), 64)
         self.assertEqual(ctypes.sizeof(display_config._DISPLAYCONFIG_DEVICE_INFO_HEADER), 20)
         self.assertEqual(ctypes.sizeof(display_config._DISPLAYCONFIG_TARGET_DEVICE_NAME), 420)
-        # DXGI
-        self.assertEqual(ctypes.sizeof(dxgi_reader._DXGI_QUERY_VIDEO_MEMORY_INFO), 32)
-        self.assertEqual(ctypes.sizeof(dxgi_reader._DXGI_ADAPTER_DESC1), 312 if is_64 else 296)
         # HID / Overlapped
         self.assertEqual(ctypes.sizeof(hid_io._SP_DEVICE_INTERFACE_DATA), 32 if is_64 else 28)
         self.assertEqual(ctypes.sizeof(hid_io._HIDD_ATTRIBUTES), 12)

@@ -156,7 +156,7 @@ class UiTransitionsIntegrationTests(unittest.TestCase):
                     and obj.isWindow()
                 ):
                     name = type(obj).__name__
-                    if name not in ("IslandWindow", "SettingsWindow", "PerfOverlayWindow"):
+                    if name not in ("IslandWindow", "SettingsWindow"):
                         popups.append((str(ev.type()).split(".")[-1], name, obj.objectName()))
                 return False
 
